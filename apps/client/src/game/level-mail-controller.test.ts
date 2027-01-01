@@ -141,7 +141,7 @@ describe('LevelController 等级、联网升级、十级解锁与“新”标签
     expect(levelUp).not.toHaveBeenCalled();
     expect(session.getState().level).toBe(1);
 
-    // 2) 联网升到 2 级（第一座城首次发奖）：仪式解锁排除内河码头（showInRitual=false），且 2 级不生成“新”标签
+    // 2) 联网升到 2 级（第一座城首次发奖）：仪式解锁排除内河码头（showInRitual=false），内河码头改由托盘“新”角标提示
     isOnline = true;
     const lv2Outcome = await ctrl.requestLevelUp();
     expect(lv2Outcome.ok).toBe(true);
@@ -151,7 +151,19 @@ describe('LevelController 等级、联网升级、十级解锁与“新”标签
     expect(lv2Outcome.rewardMailId).toBe('level_reward_p1_2');
     expect(lv2Outcome.ritualUnlocks.some((item) => item.id === 'four_lane')).toBe(true);
     expect(lv2Outcome.ritualUnlocks.some((item) => item.id === 'riverPort')).toBe(false);
-    expect(lv2Outcome.newUnseenTags).toEqual([]);
+    expect(lv2Outcome.newUnseenTags).toEqual(['river_port']);
+    expect(ctrl.getItemUnlockState('river_port')).toMatchObject({
+      unlocked: true,
+      requiredLevel: 2,
+      isNew: true,
+    });
+    expect(ctrl.getItemUnlockState('four_lane').isNew).toBe(false);
+    expect(ctrl.hasCategoryUnseenNewTag('hubs')).toBe(true);
+    expect(ctrl.hasAnyUnseenNewTag()).toBe(true);
+    // 点看 river_port 后消退“新”角标与建造按钮金色小星
+    expect(ctrl.markItemNewTagSeen('river_port')).toBe(true);
+    expect(ctrl.getItemUnlockState('river_port').isNew).toBe(false);
+    expect(ctrl.hasCategoryUnseenNewTag('hubs')).toBe(false);
     expect(ctrl.hasAnyUnseenNewTag()).toBe(false);
     expect(onLevelUpSuccess).toHaveBeenCalledTimes(1);
 
@@ -1512,6 +1524,7 @@ describe('经济/等级/站内信正确性回归测试', () => {
       money: 5_000_000,
     });
     const state = session.getState();
+    state.seenNewTags.add('river_port');
     state.seenNewTags.add('domestic_airport');
     state.seenNewTags.add('international_airport');
 

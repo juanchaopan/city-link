@@ -461,4 +461,101 @@ describe('边界业务状态机与当场确认控制器（border-controller）',
     });
     expect(subRes.quotas).toEqual({ borderDeadline: 1, bankruptDeadline: 1 });
   });
+
+  it('首次“去接上”两段轻引导：打开可接 G2 进入 g2_button，进 G3/D4b 切换 g3_d4b_place，确认或关闭 × 完成并回写/离线登记待回写', async () => {
+    const storage = makeMemoryStorage();
+    const session = makeBorderTestSession({ level: 3, money: 3_500_000 });
+    let isOnline = true;
+    const onCompleteConnectGuide = vi.fn(() => Promise.resolve(true));
+    const listBorderPorts = vi.fn(() =>
+      Promise.resolve({
+        serverTime: BASE_TIME,
+        portsVersion: 1,
+        runningPort: { pairId: 'c_1_1_1_c_1_1_2', kind: 'highway' as const, side: 'a' as const },
+        pairs: [makeSamplePair()],
+      }),
+    );
+
+    const ctrl = createBorderController({
+      cityId: 'p1_1',
+      session,
+      client: { listBorderPorts, checkBorderEdge: vi.fn() },
+      storage,
+      getPlayerId: () => 'player_guide_1',
+      getIsOnline: () => isOnline,
+      onCompleteConnectGuide,
+      now: () => BASE_TIME,
+    });
+    await ctrl.refreshBorderPorts();
+    expect(ctrl.getFirstConnectGuideState()).toEqual({ stage: 'idle', pairId: null, kind: null });
+
+    // 离线时打开气泡不可接，不进入 g2_button
+    isOnline = false;
+    expect(ctrl.openPortBubbleForGuide('c_1_1_1_c_1_1_2', 'highway', BASE_TIME).stage).toBe('idle');
+
+    // 在线打开可接 G2 气泡 → g2_button
+    isOnline = true;
+    expect(ctrl.openPortBubbleForGuide('c_1_1_1_c_1_1_2', 'highway', BASE_TIME)).toEqual({
+      stage: 'g2_button',
+      pairId: 'c_1_1_1_c_1_1_2',
+      kind: 'highway',
+    });
+
+    // 点击“去接上”进入 G3/D4b 放置模式 → g3_d4b_place
+    expect(ctrl.enterConnectPlacementForGuide('c_1_1_1_c_1_1_2', 'highway')).toEqual({
+      stage: 'g3_d4b_place',
+      pairId: 'c_1_1_1_c_1_1_2',
+      kind: 'highway',
+    });
+
+    // 主动点击关闭 × → 置 done、落本地 seen 并回调上层持久化（待回写队列由 start-flow-onboarding 统一维护）
+    ctrl.dismissFirstConnectGuide();
+    await Promise.resolve();
+    expect(ctrl.getFirstConnectGuideState()).toEqual({ stage: 'done', pairId: null, kind: null });
+    expect(ctrl.shouldShowFirstConnectStubGuide()).toBe(false);
+    expect(onCompleteConnectGuide).toHaveBeenCalledTimes(1);
+
+    // 另一玩家退出接线模式或切换至禁用线头时退回 idle 且不误标已完成
+    const storage2 = makeMemoryStorage();
+    const onComplete2 = vi.fn(() => Promise.resolve(false));
+    const ctrl2 = createBorderController({
+      cityId: 'p2_1',
+      session,
+      client: { listBorderPorts, checkBorderEdge: vi.fn() },
+      storage: storage2,
+      getPlayerId: () => 'player_guide_2',
+      getIsOnline: () => isOnline,
+      onCompleteConnectGuide: onComplete2,
+      now: () => BASE_TIME,
+    });
+    isOnline = true;
+    await ctrl2.refreshBorderPorts();
+    expect(ctrl2.openPortBubbleForGuide('c_1_1_1_c_1_1_2', 'highway', BASE_TIME).stage).toBe(
+      'g2_button',
+    );
+    expect(ctrl2.enterConnectPlacementForGuide('c_1_1_1_c_1_1_2', 'highway').stage).toBe(
+      'g3_d4b_place',
+    );
+
+    // 退出接线模式退回 idle，不标 done、不写本地 seen
+    ctrl2.resetFirstConnectGuideToIdle();
+    expect(ctrl2.getFirstConnectGuideState()).toEqual({ stage: 'idle', pairId: null, kind: null });
+    expect(ctrl2.shouldShowFirstConnectStubGuide()).toBe(true);
+    expect(onComplete2).not.toHaveBeenCalled();
+
+    // 再次进入 g2_button 后切到不可接/离线线头 → 自动退回 idle
+    expect(ctrl2.openPortBubbleForGuide('c_1_1_1_c_1_1_2', 'highway', BASE_TIME).stage).toBe(
+      'g2_button',
+    );
+    isOnline = false;
+    expect(ctrl2.openPortBubbleForGuide('c_1_1_1_c_1_1_2', 'highway', BASE_TIME).stage).toBe(
+      'idle',
+    );
+    expect(ctrl2.shouldShowFirstConnectStubGuide()).toBe(true);
+
+    // 离线点击关闭 ×：落本地 seen 并统一交由 onCompleteConnectGuide 决定待回写
+    ctrl2.dismissFirstConnectGuide();
+    expect(ctrl2.shouldShowFirstConnectStubGuide()).toBe(false);
+    expect(onComplete2).toHaveBeenCalledTimes(1);
+  });
 });

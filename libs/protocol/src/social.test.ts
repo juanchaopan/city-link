@@ -203,12 +203,12 @@ function buildCityVisitResult(overrides: Partial<CityVisitResult> = {}): CityVis
 }
 
 describe('协议 v15：邀请、好友、地区全国地图与参观（social.ts）', () => {
-  it('协议版本为 15、兼容 v14 并拒绝 v13，5 个新错误码均不可重试', () => {
-    expect(PROTOCOL_VERSION).toBe(15);
-    expect(MIN_PROTOCOL_VERSION).toBe(14);
+  it('协议版本为 16、兼容 v15 并拒绝 v14，5 个新错误码均不可重试', () => {
+    expect(PROTOCOL_VERSION).toBe(16);
+    expect(MIN_PROTOCOL_VERSION).toBe(15);
+    expect(isSupportedProtocolVersion(16)).toBe(true);
     expect(isSupportedProtocolVersion(15)).toBe(true);
-    expect(isSupportedProtocolVersion(14)).toBe(true);
-    expect(isSupportedProtocolVersion(13)).toBe(false);
+    expect(isSupportedProtocolVersion(14)).toBe(false);
 
     const newCodes = [
       'HOLD_LIMIT_REACHED',

@@ -1,11 +1,13 @@
 import { CONFIG_VERSION } from '@city-link/sim';
 import {
+  accountCompleteConnectGuideResultSchema,
   enterResultSchema,
   MAX_SYNC_REQUEST_BYTES,
   MAX_SYNC_RESPONSE_BYTES,
   MIN_PROTOCOL_VERSION,
   PROTOCOL_VERSION,
   REQUIRED_PRIVACY_VERSION,
+  sessionResumeResultSchema,
   type ActiveCityBootstrap,
   type CityListResult,
   type CityNeighborsResult,
@@ -55,6 +57,7 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
       }
     },
     isNewPlayerPaused: () => Promise.resolve(false),
+    isTutorialEnabled: () => Promise.resolve(true),
     getSyncIntervalSec: () => Promise.resolve(120),
     getRateLimitPerMin: () => Promise.resolve(60),
     getMaintenanceStatus: () => Promise.resolve({ active: false }),
@@ -109,6 +112,9 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     findPlayersByIds: () => Promise.resolve([samplePlayer]),
     agreePrivacy: (_openid, version) =>
       Promise.resolve({ privacyVersion: version, agreedAt: 42, serverTime: 42 }),
+    completeConnectGuide: vi.fn(() =>
+      Promise.resolve({ serverTime: 42, guideConnectDone: true as const }),
+    ),
     updateProfile: vi.fn(() =>
       Promise.resolve({
         serverTime: 42,
@@ -571,6 +577,7 @@ describe('入口路由与滑窗限流、维护模式', () => {
       { action: 'ad.complete', protocolVersion: PROTOCOL_VERSION, adGrantId: 'g1' },
       { action: 'ad.freeClaim', protocolVersion: PROTOCOL_VERSION, purpose: 'video_money' },
       { action: 'ad.status', protocolVersion: PROTOCOL_VERSION, adGrantId: 'g1' },
+      { action: 'account.completeConnectGuide', protocolVersion: PROTOCOL_VERSION },
       {
         action: 'offline.collect',
         protocolVersion: PROTOCOL_VERSION,
@@ -1371,16 +1378,16 @@ describe('入口路由与滑窗限流、维护模式', () => {
       });
     const handle = createRouter(services);
 
-    // v13 客户端低于 MIN_PROTOCOL_VERSION（14），直接返回 CLIENT_OUTDATED
-    const enterV13 = await handle({ action: 'enter', protocolVersion: 13 }, caller);
-    expect(enterV13).toEqual({
+    // v14 客户端低于 MIN_PROTOCOL_VERSION（15），直接返回 CLIENT_OUTDATED
+    const enterV14 = await handle({ action: 'enter', protocolVersion: 14 }, caller);
+    expect(enterV14).toEqual({
       ok: false,
       code: 'CLIENT_OUTDATED',
       requestId: caller.requestId,
     });
 
-    // v14 / v15 客户端：完整保留 violated 状态
-    for (const protocolVersion of [14, 15] as const) {
+    // v15 / v16 客户端：完整保留 violated 状态
+    for (const protocolVersion of [15, 16] as const) {
       const enterRes = await handle({ action: 'enter', protocolVersion }, caller);
       expect(enterRes).toMatchObject({
         ok: true,
@@ -1674,5 +1681,155 @@ describe('入口路由与滑窗限流、维护模式', () => {
     );
     expect(newRes.ok).toBe(true);
     expect(newBootstrapSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('account.completeConnectGuide 仅使用调用上下文 openid，透传领域错误并拒绝多余字段', async () => {
+    const services = createStubServices();
+    const completeSpy = vi.spyOn(services.identity, 'completeConnectGuide');
+    const handle = createRouter(services);
+
+    const okRes = await handle(
+      { action: 'account.completeConnectGuide', protocolVersion: PROTOCOL_VERSION },
+      caller,
+    );
+    expect(okRes.ok).toBe(true);
+    if (!okRes.ok) return;
+    expect(accountCompleteConnectGuideResultSchema.parse(okRes.data)).toEqual({
+      serverTime: 42,
+      guideConnectDone: true,
+    });
+    expect(completeSpy).toHaveBeenCalledWith(caller.openid);
+
+    // 严格 schema 拒绝客户端伪造 playerId 等额外字段
+    await expect(
+      handle(
+        {
+          action: 'account.completeConnectGuide',
+          protocolVersion: PROTOCOL_VERSION,
+          playerId: 'other-player',
+        },
+        caller,
+      ),
+    ).resolves.toEqual({ ok: false, code: 'BAD_REQUEST', requestId: 'request-1' });
+
+    completeSpy.mockRejectedValueOnce(new AppError('UNAUTHORIZED', '玩家尚未进入游戏'));
+    await expect(
+      handle({ action: 'account.completeConnectGuide', protocolVersion: PROTOCOL_VERSION }, caller),
+    ).resolves.toEqual({ ok: false, code: 'UNAUTHORIZED', requestId: 'request-1' });
+
+    completeSpy.mockRejectedValueOnce(new AppError('ACCOUNT_RESTRICTED', '账号状态受限'));
+    await expect(
+      handle({ action: 'account.completeConnectGuide', protocolVersion: PROTOCOL_VERSION }, caller),
+    ).resolves.toEqual({ ok: false, code: 'ACCOUNT_RESTRICTED', requestId: 'request-1' });
+  });
+
+  it('enter 全状态分支与 session.resume 均返回 guideConnectDone 与 tutorialEnabled', async () => {
+    const activeCityStub: ActiveCityBootstrap = {
+      cityId: 'p1_1',
+      slotId: 'c_1_1_1',
+      regionId: 'c_1_1',
+      regionName: '平原',
+      countryId: 'c_1',
+      countryName: '华夏',
+      climate: 'temperate',
+      name: '青川市',
+      nameStatus: 'approved',
+      level: 1,
+      xp: 0,
+      money: 3_500_000,
+      creditsApplied: 0,
+      pendingCredits: [],
+      protectedUntil: 1_000,
+      createdAt: 42,
+      clockOrigin: 42,
+      syncSeq: 0,
+      terrainFileId: 'terrain/c1/v1/c_1_1_1.bin.gz',
+      terrainCacheKey: 'c1_v1_c_1_1_1',
+      terrainVersion: 1,
+      slotX: 0,
+      slotY: 0,
+    };
+
+    const states = [
+      {
+        name: 'new',
+        player: { ...samplePlayer, guide_connect_done: false },
+        tutorialEnabled: true,
+        bootstrap: { kind: 'none' as const },
+        expectedState: 'new' as const,
+      },
+      {
+        name: 'active_city',
+        player: { ...samplePlayer, city_id: 'p1_1', city_count: 1, guide_connect_done: true },
+        tutorialEnabled: false,
+        bootstrap: {
+          kind: 'active_city' as const,
+          sessionId: 'sess-1',
+          city: activeCityStub,
+          verifiedTaxByClass: { residential: 0, commercial: 0, industrial: 0, agricultural: 0 },
+          verifiedHoursMilli: 0,
+        },
+        expectedState: 'active_city' as const,
+      },
+      {
+        name: 'city_ended',
+        player: { ...samplePlayer, guide_connect_done: true },
+        tutorialEnabled: true,
+        bootstrap: {
+          kind: 'city_ended' as const,
+          endedCity: { cityId: 'p1_1', name: '旧城', endReason: 'bankrupt', endedAt: 40 },
+        },
+        expectedState: 'city_ended' as const,
+      },
+      {
+        name: 'account_restricted',
+        player: { ...samplePlayer, status: 'restricted' as const, guide_connect_done: false },
+        tutorialEnabled: false,
+        bootstrap: { kind: 'none' as const },
+        expectedState: 'account_restricted' as const,
+      },
+    ];
+
+    for (const item of states) {
+      const services = createStubServices();
+      vi.spyOn(services.identity, 'resolveOrCreatePlayer').mockResolvedValue({
+        player: item.player,
+        serverTime: 42,
+      });
+      vi.spyOn(services.ops, 'isTutorialEnabled').mockResolvedValue(item.tutorialEnabled);
+      vi.spyOn(services.city, 'enterCityBootstrap').mockResolvedValue(item.bootstrap);
+      const handle = createRouter(services);
+
+      const enterRes = await handle({ action: 'enter', protocolVersion: PROTOCOL_VERSION }, caller);
+      expect(enterRes.ok).toBe(true);
+      if (!enterRes.ok) return;
+      const parsed = enterResultSchema.parse(enterRes.data);
+      expect(parsed.state).toBe(item.expectedState);
+      expect(parsed.guideConnectDone).toBe(item.player.guide_connect_done);
+      expect(parsed.tutorialEnabled).toBe(item.tutorialEnabled);
+    }
+
+    const resumeServices = createStubServices();
+    vi.spyOn(resumeServices.identity, 'requireExistingPlayer').mockResolvedValue({
+      ...samplePlayer,
+      guide_connect_done: true,
+    });
+    vi.spyOn(resumeServices.ops, 'isTutorialEnabled').mockResolvedValue(false);
+    const resumeHandle = createRouter(resumeServices);
+    const resumeRes = await resumeHandle(
+      {
+        action: 'session.resume',
+        protocolVersion: PROTOCOL_VERSION,
+        cityId: 'p1_1',
+        sessionId: 'sess-1',
+        forceTakeover: false,
+      },
+      caller,
+    );
+    expect(resumeRes.ok).toBe(true);
+    if (!resumeRes.ok) return;
+    const resumed = sessionResumeResultSchema.parse(resumeRes.data);
+    expect(resumed.guideConnectDone).toBe(true);
+    expect(resumed.tutorialEnabled).toBe(false);
   });
 });

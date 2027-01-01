@@ -116,6 +116,7 @@ export interface MailControllerOptions {
 export interface MailController {
   readonly store: Store<MailViewModel>;
   getMailViewModel(nowMs?: number): MailViewModel;
+  hasLoadedServerMails(): boolean;
   observeMailVersion(nextVersion: number): Promise<void>;
   notifyOnline(): Promise<void>;
   openMailbox(nowMs?: number): Promise<void>;
@@ -583,6 +584,7 @@ export function createMailController(options: MailControllerOptions): MailContro
   return {
     store: rt.store,
     getMailViewModel: (nowMs) => buildMailViewModel(rt, nowMs ?? now()),
+    hasLoadedServerMails: () => rt.loadedMailVersion !== null,
     async observeMailVersion(nextVersion: number): Promise<void> {
       const safeNext = Math.max(0, Math.trunc(nextVersion));
       const needsFetch =

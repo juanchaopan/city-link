@@ -28,7 +28,6 @@ function creditTax(state: CitySimState, totalHourlyTax: number, deps: HourlySimP
   if (deps.creditHourlyTax === false || totalHourlyTax <= 0) return;
   state.money += totalHourlyTax;
   state.localNetSinceAck += totalHourlyTax;
-  state.firstTaxReported = true;
 }
 
 function debitMaintenance(

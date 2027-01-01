@@ -15,7 +15,11 @@ import {
   type BuildCategoryId,
   isFacilityPlaceTool,
   isRailStationTool,
+  isRoadBuildTool,
   isTransportHubTool,
+  isZoneBuildTool,
+  resolveFacilityPlaceToolSpec,
+  toolToBrushZoneType,
 } from '../../game/build-catalog';
 import {
   type BuildController,
@@ -30,6 +34,7 @@ import {
 } from '../../game/city-sim-bridge';
 import type { EconomyOverlayData } from '../../game/economy-controller';
 import { resolveHelpPageForBuildTool } from '../../game/help-catalog';
+import type { OnboardingSpotlightTarget } from '../../game/onboarding-controller';
 import type { CityScreenState } from '../../game/start-flow';
 import type { CityMapView } from '../../render/city-map-view';
 import type { MapStrokeEvent, MapTapEvent } from '../../render/map-gesture';
@@ -65,6 +70,8 @@ import { computeCityDockTopY } from './city-dock';
 import { resolveConnectionStatus, resolveDisplayMoney } from './city-hud';
 import { computeDemolishAnchorTile } from './demolish-anchor';
 import { createDemolishBubbleContent } from './demolish-bubble';
+import type { OnboardingTargetRect } from './onboarding-draw';
+import type { FirstConnectGuideAnchors } from './onboarding-overlay';
 import { createUndoCountdownButton, type UndoCountdownHandle } from './undo-countdown';
 import { simSatisfactionTierToUi } from './zone-icons';
 
@@ -98,6 +105,10 @@ export interface CityBuildHostHandle {
   getPopulationSummary(): CityPopulationSummary;
   getSatisfactionBreakdown(): CitySatisfactionBreakdown;
   getWasteStatus(): CityWasteStatus;
+  getOnboardingTrayTargetRect(target: OnboardingSpotlightTarget): OnboardingTargetRect | null;
+  getTrayTopY(): number | null;
+  hasActiveBuildPreview(): boolean;
+  getBorderConnectGuideAnchors(): FirstConnectGuideAnchors | null;
   showNotice(message: string): void;
   cancelActiveHold(): void;
   onCameraChange(): void;
@@ -311,6 +322,57 @@ function syncTrayOrModeLayer(
   }
 }
 
+function syncOnboardingUiContext(
+  rt: BuildHostRuntime,
+  snapshot: ReadonlyBuildStateSnapshot,
+): boolean {
+  const ctrl = rt.onboardingController;
+  if (!ctrl) return false;
+  const trayOpen = snapshot.mode === 'tray';
+  const activeCategory = trayOpen ? snapshot.selectedCategory : null;
+  const activeTool =
+    snapshot.mode === 'build' || snapshot.mode === 'demolish' ? snapshot.activeTool : null;
+  return ctrl.setUiContext({ trayOpen, activeCategory, activeTool });
+}
+
+function notifyOnboardingAfterBuildConfirm(
+  rt: BuildHostRuntime,
+  snapshot: ReadonlyBuildStateSnapshot,
+): boolean {
+  const ctrl = rt.onboardingController;
+  const tool = snapshot.activeTool;
+  if (!ctrl || !tool) return false;
+  if (isRoadBuildTool(tool)) {
+    return ctrl.onRoadBuilt(tool);
+  }
+  if (isFacilityPlaceTool(tool)) {
+    const spec = resolveFacilityPlaceToolSpec(tool);
+    return spec?.kind === 'utility_plant' ? ctrl.onUtilityBuilt(spec.subtype) : false;
+  }
+  if (isZoneBuildTool(tool)) {
+    return ctrl.onZonePainted(toolToBrushZoneType(tool));
+  }
+  return false;
+}
+
+function syncTransportHubHighlightIfNeeded(
+  rt: BuildHostRuntime,
+  snapshot: ReadonlyBuildStateSnapshot,
+  nowMs: number,
+): boolean {
+  if (
+    !rt.mapView ||
+    snapshot.mode !== 'build' ||
+    snapshot.facilityValidHighlightTiles.length > 0 ||
+    !isTransportHubTool(snapshot.activeTool)
+  ) {
+    return false;
+  }
+  const prevVersion = snapshot.version;
+  rt.buildController.setFacilityHighlightViewport(rt.mapView.getVisibleTileBounds());
+  return rt.buildController.getSnapshot(nowMs).version !== prevVersion;
+}
+
 function syncBuildUiFromController(
   rt: BuildHostRuntime,
   prebuiltSnapshot?: ReadonlyBuildStateSnapshot,
@@ -320,27 +382,20 @@ function syncBuildUiFromController(
   const simSnap = rt.simSession.getRenderSnapshot(nowMs);
   const hudDelta = absorbHudDelta(rt, simSnap);
 
-  if (
-    rt.mapView &&
-    snapshot.mode === 'build' &&
-    snapshot.facilityValidHighlightTiles.length === 0 &&
-    isTransportHubTool(snapshot.activeTool)
-  ) {
-    const prevVersion = snapshot.version;
-    rt.buildController.setFacilityHighlightViewport(rt.mapView.getVisibleTileBounds());
-    if (rt.buildController.getSnapshot(nowMs).version !== prevVersion) return;
-  }
+  if (syncTransportHubHighlightIfNeeded(rt, snapshot, nowMs)) return;
   syncMapPreviewAndSnapshot(rt, snapshot, simSnap);
   syncTrayOrModeLayer(rt, snapshot, simSnap);
   syncDemolishBubbleFromSnapshot(rt, snapshot, simSnap);
   syncUndoButtonView(rt, nowMs, snapshot.mode);
+  const uiCtxChanged = syncOnboardingUiContext(rt, snapshot);
   rt.callbacks.onModeOrStateChanged({
     mode: snapshot.mode,
     ...hudDelta,
-    hasNewBuildCards: rt.levelController
-      ? rt.levelController.hasAnyUnseenNewTag()
-      : snapshot.hasAnyNewTag,
+    hasNewBuildCards: resolveHasNewBuildCards(rt, snapshot),
   });
+  if (!uiCtxChanged) {
+    rt.callbacks.onOnboardingUiChanged?.();
+  }
   rt.callbacks.onSimSnapshotUpdated?.(simSnap);
 }
 
@@ -400,7 +455,11 @@ function createHostModeUi(rt: BuildHostRuntime): BuildModeUiHandle {
       const snapshot = rt.buildController.getSnapshot(nowMs);
       if (rt.borderBridge?.confirmBorderPreview(snapshot, nowMs)) return;
       const res = rt.buildController.confirmPreview(nowMs);
-      if (!res.ok && res.errorCode === 'INSUFFICIENT_FUNDS') {
+      if (res.ok) {
+        if (notifyOnboardingAfterBuildConfirm(rt, snapshot)) {
+          rt.buildController.exitBuildMode();
+        }
+      } else if (res.errorCode === 'INSUFFICIENT_FUNDS') {
         showToastMessage(rt, '资金不足，可拖动把手缩短路线');
       }
     },
@@ -408,6 +467,13 @@ function createHostModeUi(rt: BuildHostRuntime): BuildModeUiHandle {
       triggerBuildVideoTopUp(rt);
     },
   });
+}
+
+function resolveHasNewBuildCards(
+  rt: BuildHostRuntime,
+  snapshot: ReadonlyBuildStateSnapshot,
+): boolean {
+  return rt.levelController ? rt.levelController.hasAnyUnseenNewTag() : snapshot.hasAnyNewTag;
 }
 
 /** 模拟推进后更新顶栏；资金变了或过了一小时，建造模式的顶栏也跟着刷新。 */
@@ -422,15 +488,14 @@ function emitLiveHudUpdateFromSim(
     rt.callbacks.onModeOrStateChanged({
       mode: snapshot.mode,
       ...hudDelta,
-      hasNewBuildCards: rt.levelController
-        ? rt.levelController.hasAnyUnseenNewTag()
-        : snapshot.hasAnyNewTag,
+      hasNewBuildCards: resolveHasNewBuildCards(rt, snapshot),
     });
   }
   const isBuildBarOpen = snapshot.mode === 'build' || snapshot.mode === 'demolish';
   if (isBuildBarOpen && (hasStepped || hudDelta.moneyFen !== undefined)) {
     syncTrayOrModeLayer(rt, snapshot, simSnap);
   }
+  if (hasStepped) rt.onboardingController?.onSimulationTick();
   rt.callbacks.onSimSnapshotUpdated?.(simSnap);
 }
 
@@ -553,6 +618,7 @@ function createBuildHostRuntime(options: CityBuildHostOptions): BuildHostRuntime
     simSession,
     levelController: options.levelController,
     borderController: options.borderController,
+    onboardingController: options.onboardingController,
     adController: options.adController,
     borderBridge: null,
     buildController: null as unknown as BuildController,
@@ -711,6 +777,81 @@ function createBuildHostModeHandlers(rt: BuildHostRuntime) {
   };
 }
 
+const TRAY_SPOTLIGHT_CATEGORY_MAP: Readonly<
+  Partial<Record<OnboardingSpotlightTarget, BuildCategoryId>>
+> = {
+  category_roads: 'roads',
+  category_utilities: 'utilities',
+  category_zones: 'zones',
+};
+
+const TRAY_SPOTLIGHT_CARD_MAP: Readonly<Partial<Record<OnboardingSpotlightTarget, string>>> = {
+  tool_two_lane: 'two_lane',
+  tool_water_plant: 'water_plant',
+  tool_thermal_power_plant: 'thermal_power_plant',
+  tool_zone_residential: 'zone_residential',
+  tool_zone_industrial: 'zone_industrial',
+};
+
+function resolveOnboardingTrayTargetRect(
+  rt: BuildHostRuntime,
+  target: OnboardingSpotlightTarget,
+): OnboardingTargetRect | null {
+  if (!rt.tray) return null;
+  const cat = TRAY_SPOTLIGHT_CATEGORY_MAP[target];
+  if (cat) return rt.tray.getCategoryRect(cat);
+  const cardId = TRAY_SPOTLIGHT_CARD_MAP[target];
+  if (cardId) return rt.tray.ensureCardVisible(cardId);
+  return null;
+}
+
+function isBorderBubbleConnectableForGuide(
+  rt: BuildHostRuntime,
+  borderPort: {
+    readonly pairId: string;
+    readonly kind: BorderPortKind;
+    readonly connectEnabled: boolean;
+  },
+): boolean {
+  const guide = rt.borderController?.getFirstConnectGuideState();
+  if (
+    guide?.stage !== 'g2_button' ||
+    guide.pairId !== borderPort.pairId ||
+    guide.kind !== borderPort.kind
+  ) {
+    return false;
+  }
+  const latest = rt.borderController?.getPortDisplay(
+    borderPort.pairId,
+    borderPort.kind,
+    resolveSimNowMs(rt),
+  );
+  if (latest) return latest.connectButton.visible && latest.connectButton.enabled;
+  return borderPort.connectEnabled;
+}
+
+function resolveBorderConnectGuideAnchors(rt: BuildHostRuntime): FirstConnectGuideAnchors | null {
+  const bubble = rt.activeBubble;
+  if (bubble?.kind !== 'border_port' || !bubble.borderPort) return null;
+  if (!isBorderBubbleConnectableForGuide(rt, bubble.borderPort)) return null;
+  const placement = bubble.overlay.getPlacement();
+  const btnWrap = bubble.content.children.find(
+    (child) => child.label === 'border-connect-action-wrap',
+  );
+  if (!btnWrap) return null;
+  return {
+    bubbleRect: { x: placement.x, y: placement.y, width: bubble.width, height: bubble.height },
+    connectButtonRect: {
+      x: placement.x + btnWrap.x,
+      y: placement.y + btnWrap.y,
+      width: Math.max(44, bubble.width - btnWrap.x * 2),
+      height: 44,
+      shape: 'roundRect',
+      radius: 12,
+    },
+  };
+}
+
 function createBuildHostQueryMethods(rt: BuildHostRuntime) {
   const readSimSnapshot = () => rt.simSession.getRenderSnapshot(resolveSimNowMs(rt));
   return {
@@ -738,6 +879,12 @@ function createBuildHostQueryMethods(rt: BuildHostRuntime) {
     getPopulationSummary: () => readSimSnapshot().populationSummary,
     getSatisfactionBreakdown: () => readSimSnapshot().satisfactionBreakdown,
     getWasteStatus: () => readSimSnapshot().wasteStatus,
+    getOnboardingTrayTargetRect: (target: OnboardingSpotlightTarget) =>
+      resolveOnboardingTrayTargetRect(rt, target),
+    getTrayTopY: () => rt.tray?.trayTopY ?? null,
+    hasActiveBuildPreview: () =>
+      hasAnyBuildPreview(rt.buildController.getSnapshot(resolveSimNowMs(rt))),
+    getBorderConnectGuideAnchors: () => resolveBorderConnectGuideAnchors(rt),
     showNotice: (message: string) => {
       showToastMessage(rt, message);
     },

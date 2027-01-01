@@ -13,6 +13,7 @@ import type { EconomyController, EconomyOverlayCategory } from '../../game/econo
 import { computeGameClock, type GameClockSnapshot } from '../../game/game-clock';
 import type { LevelController } from '../../game/level-controller';
 import type { MailController } from '../../game/mail-controller';
+import type { OnboardingController } from '../../game/onboarding-controller';
 import type { RewardedAdController } from '../../game/rewarded-ad-controller';
 import type { SocialMapController } from '../../game/social-map-controller';
 import type { CityScreenState } from '../../game/start-flow';
@@ -44,6 +45,7 @@ export interface CityScreenLayers {
   readonly view: Container;
   readonly backdrop: Graphics;
   readonly mapLayer: Container;
+  readonly onboardingMapLayer: Container;
   readonly hudLayer: Container;
   readonly offlineCatchUpLayer: Container;
   readonly populationViewLayer: Container;
@@ -52,6 +54,7 @@ export interface CityScreenLayers {
   readonly trafficFlowLayer: Container;
   readonly adPendingFxLayer: Container;
   readonly offlineCollectFxLayer: Container;
+  readonly onboardingHudLayer: Container;
   readonly ritualLayer: Container;
   readonly offlineCardLayer: Container;
   readonly myCityFlowLayer: Container;
@@ -83,6 +86,7 @@ export interface CityScreenRuntime {
   levelController: LevelController | null;
   mailController: MailController | null;
   borderController: BorderController | null;
+  onboardingController: OnboardingController | null;
   adController: RewardedAdController | null;
   socialMapController: SocialMapController | null;
   adPendingFx: AdPendingFxHandle | null;
@@ -112,6 +116,7 @@ export interface CityScreenRuntime {
   lastC4SummaryKey: string;
   freightOverlayCache: FreightOverlayCacheKey | null;
   onOfflineGateChanged?: () => void;
+  onOnboardingUiChanged?: () => void;
   isOfflineMoneyRollActive?: () => boolean;
   isOfflineInteractionLocked?: () => boolean;
   isOfflineMapInputBlocked?: () => boolean;
@@ -184,6 +189,7 @@ export function createCityScreenRuntime(
     levelController: null,
     mailController: null,
     borderController: null,
+    onboardingController: null,
     adController: null,
     socialMapController: null,
     adPendingFx: null,
@@ -226,6 +232,7 @@ export function createCityScreenLayers(metrics: UiLayoutMetrics): CityScreenLaye
       .rect(0, 0, metrics.width, metrics.height)
       .fill(tokens.color.mapBackdrop),
     mapLayer: createLayer('city-map-layer'),
+    onboardingMapLayer: createLayer('city-onboarding-map-layer'),
     hudLayer: createLayer('city-hud-layer'),
     offlineCatchUpLayer: createLayer('city-offline-catchup-layer'),
     populationViewLayer: createLayer('city-population-view-layer'),
@@ -234,6 +241,7 @@ export function createCityScreenLayers(metrics: UiLayoutMetrics): CityScreenLaye
     trafficFlowLayer: createLayer('city-traffic-flow-layer'),
     adPendingFxLayer: createLayer('city-ad-pending-fx-layer'),
     offlineCollectFxLayer: createLayer('city-offline-collect-fx-layer'),
+    onboardingHudLayer: createLayer('city-onboarding-hud-layer'),
     ritualLayer: createLayer('city-level-up-ritual-layer'),
     offlineCardLayer: createLayer('city-offline-card-layer'),
     myCityFlowLayer: createLayer('city-my-city-flow-layer'),

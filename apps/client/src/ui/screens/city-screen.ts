@@ -62,6 +62,10 @@ import {
 } from './city-my-city-bindings';
 import { type CityOfflineBindings, createCityOfflineBindings } from './city-offline-bindings';
 import {
+  attachCityOnboardingBindings,
+  type CityOnboardingBindings,
+} from './city-onboarding-bindings';
+import {
   type CityMiniCardKind,
   type CityOverlayHost,
   type CityOverlayMeta,
@@ -126,6 +130,9 @@ export interface CityScreenView extends ScreenView {
   openBorderPortById(pairId: string, kind: BorderPortKind): boolean;
   setBorderFrozenTime(timeMs: number | null, pulsePhase01?: number | null): void;
   setFreightAnimationPhase(phase01: number | null): void;
+  setOnboardingPointerPhase(phase01: number | null): void;
+  setOnboardingOutroProgress(progress01: number): void;
+  setOnboardingOutroPaused(paused: boolean): void;
   getBorderOverlayStats(): BorderOverlayStats | null;
   getFreightOverlayStats(): FreightOverlayStats | null;
   openPopulationCard(): void;
@@ -156,15 +163,16 @@ function openRegionScreenFromHud(rt: CityScreenRuntime, overlayStack: OverlaySta
   overlayStack.pushFullScreen({ id: 'region', title: rt.state.city.regionName });
 }
 
+function closeBuildOverlays(rt: CityScreenRuntime): void {
+  rt.buildHost?.closeTray();
+  if (rt.buildHost?.hasBlockingOverlay()) rt.buildHost.dismissOverlay();
+}
+
 function createHudActionHandlers(
   rt: CityScreenRuntime,
   overlayStack: OverlayStack,
   featureBindings: CityFeatureBindings,
 ): CityHudCallbacks {
-  const closeBuild = () => {
-    rt.buildHost?.closeTray();
-    if (rt.buildHost?.hasBlockingOverlay()) rt.buildHost.dismissOverlay();
-  };
   const ifUnlocked =
     <TArgs extends unknown[]>(fn: (...args: TArgs) => void) =>
     (...args: TArgs) => {
@@ -172,27 +180,30 @@ function createHudActionHandlers(
     };
   const unlockedMini = (id: CityMiniCardKind) =>
     ifUnlocked((anchor?: Point2D) => {
-      closeBuild();
+      closeBuildOverlays(rt);
       overlayStack.togglePrimary({ kind: 'mini-card', id, meta: anchor ? { anchor } : undefined });
     });
   return {
     onPressLevel: ifUnlocked((anchor: Point2D) => {
-      closeBuild();
+      closeBuildOverlays(rt);
       featureBindings.handlePressLevelBadge(anchor);
     }),
     onPressTime: ifUnlocked((anchor: Point2D) => {
-      closeBuild();
+      closeBuildOverlays(rt);
       overlayStack.togglePrimary({ kind: 'bubble', id: 'game-date', meta: { anchor } });
     }),
     onPressMoney: unlockedMini('money'),
     onPressPopulation: unlockedMini('population'),
     onPressSatisfaction: unlockedMini('satisfaction'),
     onPressMail: ifUnlocked(() => {
-      closeBuild();
+      closeBuildOverlays(rt);
       featureBindings.handlePressMail();
     }),
+    onPressSkipOnboarding: ifUnlocked(() => {
+      rt.onboardingController?.requestSkip();
+    }),
     onPressMyCities: ifUnlocked(() => {
-      closeBuild();
+      closeBuildOverlays(rt);
       overlayStack.dismissPrimaryOverlay();
       rt.myCityFlow?.openMyCities();
     }),
@@ -206,7 +217,7 @@ function createHudActionHandlers(
     }),
     onPressView: unlockedMini('view'),
     onPressRegion: ifUnlocked(() => {
-      closeBuild();
+      closeBuildOverlays(rt);
       openRegionScreenFromHud(rt, overlayStack);
     }),
     onPressOverview: () => {
@@ -379,6 +390,7 @@ function stepCityScreenFrame(
     overlayHost: CityOverlayHost;
     featureBindings: CityFeatureBindings;
     offlineBindings: CityOfflineBindings;
+    onboardingBindings: CityOnboardingBindings;
     onProtectionDaysChanged: (daysLeft: number) => void;
     nowFn?: () => number;
   },
@@ -392,6 +404,7 @@ function stepCityScreenFrame(
   deps.overlayHost.step(deltaMs);
   deps.featureBindings.stepFrame(deltaMs);
   deps.offlineBindings.stepFrame(deltaMs);
+  deps.onboardingBindings.step(deltaMs);
   stepCityClockTick(rt, deltaMs, deps);
 }
 
@@ -502,10 +515,25 @@ function applyHudVisuals(
   for (const child of deps.hudLayer.removeChildren()) child.destroy({ children: true });
   rt.hud = createCityHud(deps.metrics, aligned, rt.clock, deps.hudCallbacks);
   rt.hud.setTrayFocusMode(rt.trayFocusActive);
+  const onboardingVm = rt.onboardingController?.getViewModel();
+  rt.hud.setOnboardingSkipVisible(Boolean(onboardingVm?.active && onboardingVm.showSkipButton));
   rt.hud.setPendingMoneySpinner(
     rt.adPendingStaticPreview || rt.adController?.getPendingMoney()?.phase === 'pending',
   );
   deps.hudLayer.addChild(rt.hud.view);
+  rt.onOnboardingUiChanged?.();
+}
+
+function syncBuildHostHudState(rt: CityScreenRuntime, aligned: CityScreenState): void {
+  const { buildHost } = rt;
+  if (!buildHost) return;
+  buildHost.setInteractionLocked(Boolean(aligned.cityInteractionLocked));
+  if (aligned.inBankruptcyProtection !== undefined) {
+    buildHost.syncBankruptcyHud(
+      aligned.inBankruptcyProtection,
+      aligned.bankruptcyRemainingSec ?? 0,
+    );
+  }
 }
 
 function syncHudSideEffects(
@@ -513,23 +541,17 @@ function syncHudSideEffects(
   prevState: CityScreenState,
   aligned: CityScreenState,
 ): void {
-  const { buildHost, mapView, borderController } = rt;
-  if (buildHost) {
-    buildHost.setInteractionLocked(Boolean(aligned.cityInteractionLocked));
-    if (aligned.inBankruptcyProtection !== undefined) {
-      buildHost.syncBankruptcyHud(
-        aligned.inBankruptcyProtection,
-        aligned.bankruptcyRemainingSec ?? 0,
-      );
-    }
-  }
+  syncBuildHostHudState(rt, aligned);
   if (resolveUpdateOverlayMode(aligned) !== 'none') {
-    mapView?.cancelPointer(null);
-    buildHost?.cancelActiveHold();
+    rt.mapView?.cancelPointer(null);
+    rt.buildHost?.cancelActiveHold();
   }
   if (aligned.neighbors !== prevState.neighbors) {
-    mapView?.setNeighbors(aligned.neighbors);
-    borderController?.setNeighbors(aligned.neighbors);
+    rt.mapView?.setNeighbors(aligned.neighbors);
+    rt.borderController?.setNeighbors(aligned.neighbors);
+  }
+  if (resolveConnectionStatus(aligned) !== resolveConnectionStatus(prevState)) {
+    rt.onboardingController?.setOnline(resolveConnectionStatus(aligned) === 'online');
   }
 }
 
@@ -582,6 +604,7 @@ function destroyCityScreenResources(params: {
   readonly overlayHost: CityOverlayHost;
   readonly featureBindings: CityFeatureBindings;
   readonly offlineBindings: CityOfflineBindings;
+  readonly onboardingBindings: CityOnboardingBindings;
   readonly wheelListeners: Set<(event: WheelZoomInput) => void>;
   readonly unsubscribeOverlay: () => void;
   readonly unsubscribeQuality: () => void;
@@ -589,6 +612,7 @@ function destroyCityScreenResources(params: {
   params.unsubscribeQuality();
   params.unsubscribeOverlay();
   params.wheelListeners.clear();
+  params.onboardingBindings.dispose();
   params.offlineBindings.dispose();
   params.featureBindings.dispose();
   params.rt.s2Modal?.handle.destroy();
@@ -692,6 +716,32 @@ function createDataViewAccessors(
   };
 }
 
+function createOnboardingAndOfflinePreviewMethods(
+  offlineBindings: CityOfflineBindings,
+  onboardingBindings: CityOnboardingBindings,
+) {
+  return {
+    setOnboardingPointerPhase: (phase01: number | null) => {
+      onboardingBindings.setPointerPhase(phase01);
+    },
+    setOnboardingOutroProgress: (progress01: number) => {
+      onboardingBindings.setOutroProgress(progress01);
+    },
+    setOnboardingOutroPaused: (paused: boolean) => {
+      onboardingBindings.setOutroPaused(paused);
+    },
+    setOfflineCatchUpPreview: (progressPercent: number | null) => {
+      offlineBindings.setCatchUpPreview(progressPercent);
+    },
+    setOfflineCardPreview: (vm: OfflineCardViewModel | null) => {
+      offlineBindings.setCardPreview(vm);
+    },
+    setOfflineCollectFxPreview: (options: OfflineCollectFxStaticFrameOptions | null) => {
+      offlineBindings.setCollectFxPreview(options);
+    },
+  };
+}
+
 function createCityScreenViewMethods(params: {
   readonly rt: CityScreenRuntime;
   readonly overlayStack: OverlayStack;
@@ -701,6 +751,7 @@ function createCityScreenViewMethods(params: {
   readonly economyViewCtrl: EconomyViewController;
   readonly featureBindings: CityFeatureBindings;
   readonly offlineBindings: CityOfflineBindings;
+  readonly onboardingBindings: CityOnboardingBindings;
 }) {
   const {
     rt,
@@ -711,6 +762,7 @@ function createCityScreenViewMethods(params: {
     economyViewCtrl,
     featureBindings,
     offlineBindings,
+    onboardingBindings,
   } = params;
   const openPrimaryCard = (id: 'money' | 'level' | 'population' | 'satisfaction' | 'view') => {
     popViewCtrl.close(false);
@@ -721,15 +773,7 @@ function createCityScreenViewMethods(params: {
   return {
     ...createEconomyViewMethods(rt, overlayStack, overlayHost, economyViewCtrl, featureBindings),
     ...createDataViewAccessors(rt, popViewCtrl, serviceViewCtrl),
-    setOfflineCatchUpPreview: (progressPercent: number | null) => {
-      offlineBindings.setCatchUpPreview(progressPercent);
-    },
-    setOfflineCardPreview: (vm: OfflineCardViewModel | null) => {
-      offlineBindings.setCardPreview(vm);
-    },
-    setOfflineCollectFxPreview: (options: OfflineCollectFxStaticFrameOptions | null) => {
-      offlineBindings.setCollectFxPreview(options);
-    },
+    ...createOnboardingAndOfflinePreviewMethods(offlineBindings, onboardingBindings),
     openEconomyCard: () => {
       openPrimaryCard('money');
     },
@@ -761,6 +805,7 @@ interface CityScreenHandleParams {
   readonly economyViewCtrl: EconomyViewController;
   readonly featureBindings: CityFeatureBindings;
   readonly offlineBindings: CityOfflineBindings;
+  readonly onboardingBindings: CityOnboardingBindings;
   readonly wheelListeners: Set<(event: WheelZoomInput) => void>;
   readonly unsubscribeOverlay: () => void;
   readonly unsubscribeQuality: () => void;
@@ -768,8 +813,33 @@ interface CityScreenHandleParams {
   readonly nowFn?: () => number;
 }
 
+function createScreenInputHandlers(
+  rt: CityScreenRuntime,
+  wheelListeners: Set<(event: WheelZoomInput) => void>,
+) {
+  return {
+    handleWheelZoom: (event: WheelZoomInput) => {
+      if (rt.socialMapFlow?.isOpen()) {
+        rt.socialMapFlow.handleWheelZoom(event);
+        return;
+      }
+      if (rt.myCityFlow?.isOpen()) {
+        rt.myCityFlow.handleWheelZoom(event);
+        return;
+      }
+      for (const listener of wheelListeners) listener(event);
+    },
+    handlePointerCancel: (pointerId: number | null) => {
+      rt.mapView?.cancelPointer(pointerId);
+      rt.buildHost?.cancelActiveHold();
+      rt.myCityFlow?.handlePointerCancel(pointerId);
+      rt.socialMapFlow?.handlePointerCancel(pointerId);
+    },
+  };
+}
+
 function createCityScreenHandle(params: CityScreenHandleParams): CityScreenView {
-  const { rt, overlayHost, featureBindings, offlineBindings } = params;
+  const { rt, overlayHost, featureBindings, offlineBindings, onboardingBindings } = params;
   const hudDeps = {
     metrics: params.metrics,
     hudLayer: params.hudLayer,
@@ -802,27 +872,12 @@ function createCityScreenHandle(params: CityScreenHandleParams): CityScreenView 
         overlayHost,
         featureBindings,
         offlineBindings,
+        onboardingBindings,
         onProtectionDaysChanged,
         nowFn: params.nowFn,
       });
     },
-    handleWheelZoom: (event) => {
-      if (rt.socialMapFlow?.isOpen()) {
-        rt.socialMapFlow.handleWheelZoom(event);
-        return;
-      }
-      if (rt.myCityFlow?.isOpen()) {
-        rt.myCityFlow.handleWheelZoom(event);
-        return;
-      }
-      for (const listener of params.wheelListeners) listener(event);
-    },
-    handlePointerCancel: (pointerId) => {
-      rt.mapView?.cancelPointer(pointerId);
-      rt.buildHost?.cancelActiveHold();
-      rt.myCityFlow?.handlePointerCancel(pointerId);
-      rt.socialMapFlow?.handlePointerCancel(pointerId);
-    },
+    ...createScreenInputHandlers(rt, params.wheelListeners),
     destroy: () => {
       destroyCityScreenResources(params);
     },
@@ -875,6 +930,7 @@ type CityScreenActions = Pick<
   | 'getNotifySubscribeController'
   | 'getRewardedAdController'
   | 'getOfflineReturnController'
+  | 'getOnboardingController'
   | 'getMyCityController'
   | 'getSocialMapController'
   | 'getClientSettingsStore'
@@ -890,6 +946,7 @@ type CityScreenActions = Pick<
   | 'notifySubscribeController'
   | 'adController'
   | 'offlineReturnController'
+  | 'onboardingController'
   | 'myCityController'
   | 'socialMapController'
   | 'clientSettingsStore'
@@ -1157,7 +1214,17 @@ function buildCityBuildHostCallbacks(params: MountBuildHostParams): CityBuildHos
     onOfflineGateChanged: () => {
       rt.onOfflineGateChanged?.();
     },
+    onOnboardingUiChanged: () => {
+      rt.onOnboardingUiChanged?.();
+    },
   };
+}
+
+function resolveOptionalController<T>(
+  direct: T | undefined,
+  getter?: () => T | undefined,
+): T | undefined {
+  return direct ?? getter?.();
 }
 
 function mountCityBuildHostIfTerrainReady(
@@ -1169,9 +1236,13 @@ function mountCityBuildHostIfTerrainReady(
     metrics: params.metrics,
     initialState: rt.state,
     terrain: rt.state.terrain,
-    simSession: actions.simSession ?? actions.getSimSession?.(),
+    simSession: resolveOptionalController(actions.simSession, actions.getSimSession),
     levelController: rt.levelController ?? undefined,
     borderController: rt.borderController ?? undefined,
+    onboardingController: resolveOptionalController(
+      actions.onboardingController,
+      actions.getOnboardingController,
+    ),
     adController: rt.adController ?? undefined,
     buildController: actions.buildController,
     syncSink: actions.getBuildSyncSink?.(),
@@ -1193,6 +1264,7 @@ function subscribeCityOverlays(
     }
     overlayHost.syncFromStack(rt.state, rt.clock, rt.hud.row2BottomY);
     rt.onOfflineGateChanged?.();
+    rt.onOnboardingUiChanged?.();
   });
 }
 
@@ -1234,6 +1306,7 @@ function assembleCityScreenLayers(
   view.addChild(
     layers.backdrop,
     layers.mapLayer,
+    layers.onboardingMapLayer,
     layers.hudLayer,
     layers.offlineCatchUpLayer,
     layers.populationViewLayer,
@@ -1248,6 +1321,7 @@ function assembleCityScreenLayers(
     layers.adPendingFxLayer,
     layers.offlineCollectFxLayer,
     overlayHost.primaryLayer,
+    layers.onboardingHudLayer,
     overlayHost.fullScreenLayer,
     layers.ritualLayer,
     layers.offlineCardLayer,
@@ -1405,9 +1479,31 @@ function attachCitySocialMapFlow(
         rt.buildHost?.cancelActiveHold();
       }
       rt.onOfflineGateChanged?.();
+      rt.onOnboardingUiChanged?.();
     },
   });
   layers.socialMapLayer.addChild(rt.socialMapFlow.view);
+}
+
+function mountHudAndAdPendingFx(
+  metrics: UiLayoutMetrics,
+  rt: CityScreenRuntime,
+  layers: CityScreenLayers,
+  hudCallbacks: CityHudCallbacks,
+): void {
+  rt.hud = createCityHud(metrics, rt.state, rt.clock, hudCallbacks);
+  layers.hudLayer.addChild(rt.hud.view);
+  rt.adPendingFx = createAdPendingFxLayer(metrics, () => rt.hud.getMoneyPillTargetPoint(), {
+    onFadeFinished: () => {
+      rt.adController?.clearPendingMoney();
+    },
+  });
+  layers.adPendingFxLayer.addChild(rt.adPendingFx.view);
+  const initialPending = rt.adController?.getPendingMoney() ?? null;
+  if (initialPending) {
+    rt.hud.setPendingMoneySpinner(initialPending.phase === 'pending');
+    rt.adPendingFx.syncState(initialPending);
+  }
 }
 
 function setupCityScreenControllers(deps: DataViewDeps, actions: CityScreenActions) {
@@ -1424,19 +1520,7 @@ function setupCityScreenControllers(deps: DataViewDeps, actions: CityScreenActio
   const hudCallbacks = createHudActionHandlers(rt, overlayStack, featureBindings);
   refs.overlayHost = overlayHost;
   refs.hudCallbacks = hudCallbacks;
-  rt.hud = createCityHud(metrics, rt.state, rt.clock, hudCallbacks);
-  layers.hudLayer.addChild(rt.hud.view);
-  rt.adPendingFx = createAdPendingFxLayer(metrics, () => rt.hud.getMoneyPillTargetPoint(), {
-    onFadeFinished: () => {
-      rt.adController?.clearPendingMoney();
-    },
-  });
-  layers.adPendingFxLayer.addChild(rt.adPendingFx.view);
-  const initialPending = rt.adController?.getPendingMoney() ?? null;
-  if (initialPending) {
-    rt.hud.setPendingMoneySpinner(initialPending.phase === 'pending');
-    rt.adPendingFx.syncState(initialPending);
-  }
+  mountHudAndAdPendingFx(metrics, rt, layers, hudCallbacks);
   rt.buildHost = mountCityBuildHostIfTerrainReady({
     metrics,
     rt,
@@ -1453,6 +1537,16 @@ function setupCityScreenControllers(deps: DataViewDeps, actions: CityScreenActio
   attachCityMyCityFlow({ metrics, rt, layers, actions });
   attachCitySocialMapFlow(deps, actions);
   const offlineBindings = attachOfflineBindingsToScreen(deps, actions, hudCallbacks, overlayHost);
+  const onboardingBindings = attachCityOnboardingBindings({
+    metrics,
+    rt,
+    layers,
+    overlayStack,
+    actions,
+  });
+  rt.onOnboardingUiChanged = () => {
+    onboardingBindings.sync();
+  };
   assembleCityScreenLayers(layers, rt.buildHost, overlayHost);
   syncForcedRenameOverlay({ metrics, rt, layers, actions });
   return {
@@ -1461,6 +1555,7 @@ function setupCityScreenControllers(deps: DataViewDeps, actions: CityScreenActio
     economyViewCtrl,
     featureBindings,
     offlineBindings,
+    onboardingBindings,
     overlayHost,
     hudCallbacks,
   };
@@ -1489,9 +1584,11 @@ export function createCityScreen(
     onCameraChange: () => {
       syncNeighborAnchorForRuntime(rt, overlayStack, overlayHost);
       rt.buildHost?.onCameraChange();
+      controllers.onboardingBindings.onCameraChange();
     },
   });
   rt.buildHost?.bindMapView(rt.mapView);
+  controllers.onboardingBindings.sync();
   const unsubscribeQuality = bindGraphicsQualitySetting(rt, actions);
   return createCityScreenHandle({
     ...controllers,

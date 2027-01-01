@@ -112,12 +112,23 @@ export interface BorderEdgeCheckState {
   readonly blockReason: BorderCheckEdgeBlockReason | null;
 }
 
+/** 首次“去接上”两段轻引导状态（按玩家持久化，跨设备与开新城不重复）。 */
+export type FirstConnectGuideStage = 'idle' | 'g2_button' | 'g3_d4b_place' | 'done';
+
+/** 首次“去接上”轻引导只读状态快照（供 G2 / G3 / D4b 展示与关闭）。 */
+export interface FirstConnectGuideState {
+  readonly stage: FirstConnectGuideStage;
+  readonly pairId: string | null;
+  readonly kind: BorderPortKind | null;
+}
+
 /** 边界状态机面向 render / ui 的只读视图模型。 */
 export interface BorderViewModel {
   readonly portsVersion: number;
   readonly runningPort: RunningPortRef | null;
   readonly pairs: readonly BorderPairView[];
   readonly edgeSummaries: readonly BorderEdgeSummary[];
+  readonly firstConnectGuide: FirstConnectGuideState;
   readonly isLoading: boolean;
   readonly isOnline: boolean;
   readonly errorMessage: string | null;
@@ -207,6 +218,7 @@ export interface BorderControllerOptions {
   readonly initialRunningPort?: RunningPortRef | null;
   readonly initialNeighbors?: readonly NeighborMapEntry[];
   readonly saveManager?: { markDirty(): void };
+  readonly onCompleteConnectGuide?: () => Promise<boolean>;
   readonly onServerError?: (error: GameClientError) => void;
   readonly onUiEvent?: (event: BorderUiEvent) => void;
   readonly now?: () => number;
@@ -268,6 +280,16 @@ export interface BorderController {
   submitCancelConnect(input: SubmitCancelConnectInput): Promise<BorderImmediateOpOutcome>;
   shouldShowFirstConnectStubGuide(): boolean;
   markFirstConnectStubGuideSeen(): void;
+  getFirstConnectGuideState(): FirstConnectGuideState;
+  openPortBubbleForGuide(
+    pairId: string,
+    kind: BorderPortKind,
+    nowMs?: number,
+  ): FirstConnectGuideState;
+  enterConnectPlacementForGuide(pairId: string, kind: BorderPortKind): FirstConnectGuideState;
+  resetFirstConnectGuideToIdle(): void;
+  dismissFirstConnectGuide(): void;
+  syncServerConnectGuideDone(done: boolean): void;
   subscribeUiEvents(listener: (event: BorderUiEvent) => void): () => void;
   dispose(): void;
 }
@@ -305,6 +327,7 @@ interface BorderRuntime {
   readonly edgeInFlight: Map<string, Promise<BorderEdgeCheckState>>;
   readonly reconciledCancelledIds: Set<number>;
   readonly seenGuideCache: Map<string, boolean>;
+  firstConnectGuide: FirstConnectGuideState;
   pairs: BorderPairView[];
   neighbors: NeighborMapEntry[];
   portsVersion: number;
@@ -341,6 +364,13 @@ function readHasSeenGuide(rt: BorderRuntime): boolean {
   return seen;
 }
 
+function resolveFirstConnectGuideState(rt: BorderRuntime): FirstConnectGuideState {
+  if (readHasSeenGuide(rt)) {
+    return { stage: 'done', pairId: null, kind: null };
+  }
+  return rt.firstConnectGuide;
+}
+
 function buildViewModel(rt: BorderRuntime, nowMs: number): BorderViewModel {
   const state = rt.options.session.getState();
   const isOnline = rt.options.getIsOnline();
@@ -359,6 +389,7 @@ function buildViewModel(rt: BorderRuntime, nowMs: number): BorderViewModel {
     runningPort: rt.runningPort,
     pairs: rt.pairs.slice(),
     edgeSummaries,
+    firstConnectGuide: resolveFirstConnectGuideState(rt),
     isLoading: rt.isLoading,
     isOnline,
     errorMessage: rt.errorMessage,
@@ -990,8 +1021,16 @@ function createImmediateSubmitters(rt: BorderRuntime) {
   return {
     submitBuildBorder: (input: SubmitBuildBorderInput) =>
       executeImmediateBorderOps(rt, [buildBuildOrConnectOp(rt, input, 'build_border')], input),
-    submitConnectBorder: (input: SubmitConnectBorderInput) =>
-      executeImmediateBorderOps(rt, [buildBuildOrConnectOp(rt, input, 'connect_border')], input),
+    submitConnectBorder: (input: SubmitConnectBorderInput) => {
+      if (!readHasSeenGuide(rt)) {
+        completeFirstConnectGuideInRuntime(rt);
+      }
+      return executeImmediateBorderOps(
+        rt,
+        [buildBuildOrConnectOp(rt, input, 'connect_border')],
+        input,
+      );
+    },
     submitDemolishBorder: (input: SubmitDemolishOrCancelBorderInput) =>
       submitDemolishBorders({
         ...input,
@@ -1107,6 +1146,7 @@ function initBorderRuntime(options: BorderControllerOptions): BorderRuntime {
     edgeInFlight: new Map(),
     reconciledCancelledIds: new Set(),
     seenGuideCache: new Map(),
+    firstConnectGuide: { stage: 'idle', pairId: null, kind: null },
     pairs: [],
     neighbors: (options.initialNeighbors ?? []).slice(),
     portsVersion: Math.max(0, Math.trunc(options.initialPortsVersion ?? 0)),
@@ -1126,16 +1166,104 @@ function initBorderRuntime(options: BorderControllerOptions): BorderRuntime {
   return rt;
 }
 
+function completeFirstConnectGuideInRuntime(rt: BorderRuntime): void {
+  const playerId = rt.options.getPlayerId();
+  rt.firstConnectGuide = { stage: 'done', pairId: null, kind: null };
+  if (playerId) {
+    rt.seenGuideCache.set(playerId, true);
+    markFirstConnectStubGuideSeen(rt.options.storage, playerId);
+    void rt.options.onCompleteConnectGuide?.();
+  }
+  publishView(rt);
+}
+
+function resetFirstConnectGuideToIdleInRuntime(rt: BorderRuntime, nowMs?: number): void {
+  if (readHasSeenGuide(rt)) return;
+  if (rt.firstConnectGuide.stage !== 'g2_button' && rt.firstConnectGuide.stage !== 'g3_d4b_place') {
+    return;
+  }
+  rt.firstConnectGuide = { stage: 'idle', pairId: null, kind: null };
+  publishView(rt, nowMs);
+}
+
+function findPortDisplayInSummaries(
+  summaries: readonly BorderEdgeSummary[],
+  pairId: string,
+  kind: BorderPortKind,
+): BorderPortDisplayItem | null {
+  for (const edge of summaries) {
+    const hit = edge.ports.find((p) => p.pairId === pairId && p.kind === kind);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function openPortBubbleForGuideInRuntime(
+  rt: BorderRuntime,
+  pairId: string,
+  kind: BorderPortKind,
+  nowMs?: number,
+): FirstConnectGuideState {
+  if (readHasSeenGuide(rt)) {
+    rt.firstConnectGuide = { stage: 'done', pairId: null, kind: null };
+    return rt.firstConnectGuide;
+  }
+  const vm = buildViewModel(rt, nowMs ?? rt.now());
+  const port = findPortDisplayInSummaries(vm.edgeSummaries, pairId, kind);
+  if (port?.connectButton.visible && port.connectButton.enabled) {
+    rt.firstConnectGuide = { stage: 'g2_button', pairId, kind };
+    publishView(rt, nowMs);
+  } else {
+    resetFirstConnectGuideToIdleInRuntime(rt, nowMs);
+  }
+  return resolveFirstConnectGuideState(rt);
+}
+
+function enterConnectPlacementForGuideInRuntime(
+  rt: BorderRuntime,
+  pairId: string,
+  kind: BorderPortKind,
+): FirstConnectGuideState {
+  if (readHasSeenGuide(rt)) {
+    rt.firstConnectGuide = { stage: 'done', pairId: null, kind: null };
+    return rt.firstConnectGuide;
+  }
+  rt.firstConnectGuide = { stage: 'g3_d4b_place', pairId, kind };
+  publishView(rt);
+  return rt.firstConnectGuide;
+}
+
+function syncServerConnectGuideDoneInRuntime(rt: BorderRuntime, done: boolean): void {
+  if (!done) return;
+  if (rt.firstConnectGuide.stage === 'done' && readHasSeenGuide(rt)) return;
+  const playerId = rt.options.getPlayerId();
+  rt.firstConnectGuide = { stage: 'done', pairId: null, kind: null };
+  if (playerId) {
+    rt.seenGuideCache.set(playerId, true);
+    markFirstConnectStubGuideSeen(rt.options.storage, playerId);
+  }
+  publishView(rt);
+}
+
 function createBorderGuideAndEventActions(rt: BorderRuntime) {
-  const { options } = rt;
   return {
     shouldShowFirstConnectStubGuide: () => !readHasSeenGuide(rt),
     markFirstConnectStubGuideSeen() {
-      const playerId = options.getPlayerId();
-      if (!playerId) return;
-      rt.seenGuideCache.set(playerId, true);
-      markFirstConnectStubGuideSeen(options.storage, playerId);
-      publishView(rt);
+      completeFirstConnectGuideInRuntime(rt);
+    },
+    getFirstConnectGuideState: () => resolveFirstConnectGuideState(rt),
+    openPortBubbleForGuide: (pairId: string, kind: BorderPortKind, nowMs?: number) =>
+      openPortBubbleForGuideInRuntime(rt, pairId, kind, nowMs),
+    enterConnectPlacementForGuide: (pairId: string, kind: BorderPortKind) =>
+      enterConnectPlacementForGuideInRuntime(rt, pairId, kind),
+    resetFirstConnectGuideToIdle() {
+      resetFirstConnectGuideToIdleInRuntime(rt);
+    },
+    dismissFirstConnectGuide() {
+      completeFirstConnectGuideInRuntime(rt);
+    },
+    syncServerConnectGuideDone(done: boolean) {
+      syncServerConnectGuideDoneInRuntime(rt, done);
     },
     subscribeUiEvents(listener: (event: BorderUiEvent) => void) {
       rt.uiListeners.add(listener);
@@ -1161,12 +1289,11 @@ export function createBorderController(options: BorderControllerOptions): Border
     getViewModel: (nowMs) => buildViewModel(rt, nowMs ?? rt.now()),
     getEdgeSummaries: (nowMs) => buildViewModel(rt, nowMs ?? rt.now()).edgeSummaries,
     getPortDisplay(pairId, kind, nowMs) {
-      const summaries = buildViewModel(rt, nowMs ?? rt.now()).edgeSummaries;
-      for (const edge of summaries) {
-        const hit = edge.ports.find((p) => p.pairId === pairId && p.kind === kind);
-        if (hit) return hit;
-      }
-      return null;
+      return findPortDisplayInSummaries(
+        buildViewModel(rt, nowMs ?? rt.now()).edgeSummaries,
+        pairId,
+        kind,
+      );
     },
     getMainRoadHighlightTiles: (includeConstructingRoads = false) =>
       selectMainRoadHighlightTiles(options.session.getState(), includeConstructingRoads),

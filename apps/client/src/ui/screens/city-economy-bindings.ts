@@ -14,6 +14,7 @@ import type {
   NoticeMailViewItem,
   PendingMailViewItem,
 } from '../../game/mail-controller';
+import { TUTORIAL_STEP } from '../../game/onboarding-controller';
 import { formatCardMoney } from '../format';
 import type { OverlayStack } from '../overlay';
 import { readAdTouchpointSnapshot } from './ad-touchpoint-ui';
@@ -113,6 +114,7 @@ function closeRitualIfOpen(rt: CityScreenRuntime, layers: CityScreenLayers): voi
   rt.levelUpRitual = null;
   layers.ritualLayer.removeChildren();
   rt.onOfflineGateChanged?.();
+  rt.onOnboardingUiChanged?.();
 }
 
 function openRitualOnLayer(
@@ -138,11 +140,15 @@ function openRitualOnLayer(
     paused: params.paused ?? Boolean(deps.actions.frozenSim),
     onClose: () => {
       closeRitualIfOpen(rt, layers);
+      if (params.level === 2) {
+        rt.onboardingController?.onLevelUpRitualClosed(params.rewardGranted);
+      }
     },
   });
   rt.levelUpRitual = ritual;
   layers.ritualLayer.addChild(ritual.view);
   rt.onOfflineGateChanged?.();
+  rt.onOnboardingUiChanged?.();
   return ritual;
 }
 
@@ -352,12 +358,26 @@ function handleBorderStubPressed(deps: CityFeatureBindingDeps, item: PendingMail
   else rt.mapView?.flyToOverview();
 }
 
+function completeLevel2RewardOnboardingAndCloseMail(
+  deps: CityFeatureBindingDeps,
+  wasWaitingLevel2Reward: boolean,
+): void {
+  const { rt, overlayStack } = deps;
+  const triggered = rt.onboardingController?.onLevel2RewardClaimed() === true;
+  const vm = rt.onboardingController?.getViewModel();
+  if (triggered || (wasWaitingLevel2Reward && vm?.outroActive && vm.outroReason === 'completed')) {
+    overlayStack.clearFullScreens();
+  }
+}
+
 function handleClaimMailReward(
   deps: CityFeatureBindingDeps,
   guard: DisposalGuard,
   mailId: string,
 ): void {
   const { rt, actions } = deps;
+  const wasWaitingLevel2Reward =
+    rt.onboardingController?.getViewModel().tutorialStep === TUTORIAL_STEP.CLAIM_LEVEL2_REWARD;
   const pending = rt.mailController?.claimLevelReward(mailId);
   if (!pending) return;
   void pending
@@ -368,6 +388,9 @@ function handleClaimMailReward(
         return;
       }
       deps.onRefreshHudFromControllers();
+      if (res.mail.payload.level === 2) {
+        completeLevel2RewardOnboardingAndCloseMail(deps, wasWaitingLevel2Reward);
+      }
       // start-flow 创建的 mailController 已通过 onLevelRewardClaimed 触发订阅；
       // 仅当外部单独注入 mailController + notifySubscribeController 时由此处兜底触发，避免重复。
       if (!res.alreadyClaimed && actions.mailController && actions.notifySubscribeController) {
@@ -434,16 +457,53 @@ function handleWatchVideoMoney(deps: CityFeatureBindingDeps, guard: DisposalGuar
     });
 }
 
+function isPendingLevel2RewardMail(rt: CityScreenRuntime, mailId: string, nowMs: number): boolean {
+  const item = rt.mailController
+    ?.getMailViewModel(nowMs)
+    .pendingItems.find((entry) => entry.id === mailId);
+  return item?.kind === 'level_reward' && item.rewardLevel === 2;
+}
+
+function applyCompletedDoubleMailReward(
+  deps: CityFeatureBindingDeps,
+  outcome: Extract<
+    Awaited<ReturnType<NonNullable<CityScreenRuntime['adController']>['trigger']>>,
+    { readonly status: 'completed' }
+  >,
+  isTargetLevel2Reward: boolean,
+  wasWaitingLevel2Reward: boolean,
+): void {
+  const { rt, actions } = deps;
+  if (outcome.mail) {
+    rt.mailController?.applyExternalMailUpdate(outcome.mail, outcome.mailVersion);
+  }
+  const isLevel2Reward =
+    isTargetLevel2Reward ||
+    (outcome.mail?.kind === 'level_reward' && outcome.mail.payload.level === 2);
+  if (isLevel2Reward) {
+    completeLevel2RewardOnboardingAndCloseMail(deps, wasWaitingLevel2Reward);
+  }
+  deps.onRefreshHudFromControllers();
+  const sub = pickController(
+    actions.notifySubscribeController,
+    actions.getNotifySubscribeController,
+  );
+  void sub?.triggerSubscribe('claim_level_reward');
+}
+
 function handleDoubleMailReward(
   deps: CityFeatureBindingDeps,
   guard: DisposalGuard,
   mailId: string,
 ): void {
-  const { rt, actions } = deps;
+  const { rt } = deps;
   if (!rt.adController) {
     showNotice(rt, '激励视频服务未就绪');
     return;
   }
+  const wasWaitingLevel2Reward =
+    rt.onboardingController?.getViewModel().tutorialStep === TUTORIAL_STEP.CLAIM_LEVEL2_REWARD;
+  const isTargetLevel2Reward = isPendingLevel2RewardMail(rt, mailId, resolveNowMs(deps));
   const isOnline = resolveConnectionStatus(rt.state) === 'online';
   void rt.adController
     .trigger({
@@ -456,15 +516,7 @@ function handleDoubleMailReward(
     .then((outcome) => {
       if (guard.isDisposed()) return;
       if (outcome.status === 'completed') {
-        if (outcome.mail) {
-          rt.mailController?.applyExternalMailUpdate(outcome.mail, outcome.mailVersion);
-        }
-        deps.onRefreshHudFromControllers();
-        const sub = pickController(
-          actions.notifySubscribeController,
-          actions.getNotifySubscribeController,
-        );
-        void sub?.triggerSubscribe('claim_level_reward');
+        applyCompletedDoubleMailReward(deps, outcome, isTargetLevel2Reward, wasWaitingLevel2Reward);
         return;
       }
       if (outcome.status === 'failed') {

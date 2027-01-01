@@ -3,6 +3,12 @@ import { describe, expect, it } from 'vitest';
 import { BALANCE_CONFIG_V1 } from './config/balance-v1';
 import { registerHourlySimPipeline, runFullHourlyTick } from './hourly-pipeline';
 import { rebuildRoadGridAndGraph } from './road-graph';
+import {
+  decodeCitySave,
+  encodeCitySave,
+  exportCitySave,
+  loadCitySaveIntoState,
+} from './save-codec';
 import { SimScheduler } from './scheduler';
 import {
   addRoadSegment,
@@ -243,5 +249,12 @@ describe('hourly-pipeline', () => {
     expect(state.xpTotal).toBeGreaterThanOrEqual(110);
     expect(state.xp).toBeGreaterThanOrEqual(110);
     expect(state.xpLevelAt[1]).toBeGreaterThan(0);
+    // creditTax 不提前置位 firstTaxReported，仅在调用方上报完成后置位并随 CTSV v7 持久化
+    expect(state.firstTaxReported).toBe(false);
+
+    state.firstTaxReported = true;
+    const encoded = encodeCitySave(exportCitySave(state));
+    const reloaded = loadCitySaveIntoState(decodeCitySave(encoded.bytes), BALANCE_CONFIG_V1, 1);
+    expect(reloaded.firstTaxReported).toBe(true);
   });
 });

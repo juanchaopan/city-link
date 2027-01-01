@@ -50,6 +50,7 @@ import {
   mailMarkReadRequestSchema,
 } from './level-mail';
 import {
+  accountCompleteConnectGuideRequestSchema,
   accountDeleteRequestSchema,
   accountUpdateProfileRequestSchema,
   cityDeleteHistoryRequestSchema,
@@ -264,6 +265,8 @@ export {
 } from './name';
 
 export {
+  accountCompleteConnectGuideRequestSchema,
+  accountCompleteConnectGuideResultSchema,
   accountDeleteRequestSchema,
   accountDeleteResultSchema,
   accountUpdateProfileRequestSchema,
@@ -279,6 +282,8 @@ export {
   cityRenameResultSchema,
   historyCitySummarySchema,
   myCitySummarySchema,
+  type AccountCompleteConnectGuideRequest,
+  type AccountCompleteConnectGuideResult,
   type AccountDeleteRequest,
   type AccountDeleteResult,
   type AccountUpdateProfileRequest,
@@ -495,8 +500,8 @@ export {
 } from './sync';
 
 /** 当前协议版本。服务端兼容当前和上一版，更旧的客户端要提示更新。 */
-export const PROTOCOL_VERSION = 15;
-export const MIN_PROTOCOL_VERSION = 14;
+export const PROTOCOL_VERSION = 16;
+export const MIN_PROTOCOL_VERSION = 15;
 
 /** 判断请求协议版本是否位于服务端兼容窗口 [MIN_PROTOCOL_VERSION, PROTOCOL_VERSION] 内。 */
 export function isSupportedProtocolVersion(version: number): boolean {
@@ -607,6 +612,8 @@ export const enterResultSchema = z.object({
   playerCityCount: nonNegIntSchema.optional(),
   inviteOutcome: inviteOutcomeSchema.optional(),
   invitedSlot: slotPreviewItemSchema.optional(),
+  guideConnectDone: z.boolean().optional(),
+  tutorialEnabled: z.boolean().optional(),
 });
 export type EnterResult = z.infer<typeof enterResultSchema>;
 
@@ -638,6 +645,7 @@ export const cityCreateResultSchema = z.object({
   usedDefaultName: z.boolean(),
   city: activeCityBootstrapSchema,
   replacedTaken: z.boolean().optional(),
+  playerCityCount: nonNegIntSchema.optional(),
 });
 export type CityCreateResult = z.infer<typeof cityCreateResultSchema>;
 
@@ -660,6 +668,8 @@ export const sessionResumeResultSchema = z.object({
   adRuntime: adRuntimeSchema.optional(),
   playerNameStatus: nameStatusSchema.optional(),
   playerCityCount: nonNegIntSchema.optional(),
+  guideConnectDone: z.boolean().optional(),
+  tutorialEnabled: z.boolean().optional(),
 });
 export type SessionResumeResult = z.infer<typeof sessionResumeResultSchema>;
 
@@ -692,6 +702,7 @@ export const gameRequestSchema = z.discriminatedUnion('action', [
   cityRegisterVisitRequestSchema,
   accountUpdateProfileRequestSchema,
   accountDeleteRequestSchema,
+  accountCompleteConnectGuideRequestSchema,
   worldRegionMapRequestSchema,
   worldCountryMapRequestSchema,
   inviteCreateRequestSchema,

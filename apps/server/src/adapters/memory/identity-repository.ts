@@ -11,6 +11,7 @@ import { cloneRecord, compareByIdAsc, createMemoryDatabase, type MemoryDatabase 
 function normalizePlayer(player: PlayerDoc): PlayerDoc {
   const cloned = cloneRecord(player);
   cloned.levels_rewarded = Array.isArray(cloned.levels_rewarded) ? cloned.levels_rewarded : [];
+  cloned.guide_connect_done = Boolean((cloned as Partial<PlayerDoc>).guide_connect_done);
   return cloned;
 }
 
@@ -138,6 +139,7 @@ function buildMemoryIdentityLifecycleMethods(
   db: MemoryDatabase,
 ): Pick<
   IdentityRepository,
+  | 'markConnectGuideDone'
   | 'updatePlayerProfile'
   | 'beginAccountDeleteTransaction'
   | 'deleteOpenidMappingsByPlayerId'
@@ -148,6 +150,14 @@ function buildMemoryIdentityLifecycleMethods(
   | 'reconcilePlayerCityId'
 > {
   return {
+    markConnectGuideDone(playerId) {
+      try {
+        requirePlayerInMemory(db, playerId).guide_connect_done = true;
+        return Promise.resolve();
+      } catch (error) {
+        return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    },
     updatePlayerProfile: (input) => Promise.resolve(updatePlayerProfileInMemory(db, input)),
     beginAccountDeleteTransaction: (input) =>
       Promise.resolve(beginAccountDeleteInMemory(db, input)),
@@ -201,7 +211,7 @@ export function createMemoryIdentityRepository(
       if (db.playerOpenids.has(openidHash)) {
         return Promise.resolve({ created: false, reason: 'openid_exists' });
       }
-      const stored = cloneRecord(player);
+      const stored = normalizePlayer(player);
       db.playerOpenids.set(openidHash, stored.id);
       db.players.set(stored.id, stored);
       return Promise.resolve({ created: true, player: cloneRecord(stored) });

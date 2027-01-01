@@ -141,3 +141,21 @@ export const accountDeleteResultSchema = z.object({
   deleted: z.literal(true),
 });
 export type AccountDeleteResult = z.infer<typeof accountDeleteResultSchema>;
+
+/** 标记玩家已完成首次“去接上”一步引导（按账号持久化，跨设备与开新城不重复）。 */
+export const accountCompleteConnectGuideRequestSchema = requestEnvelopeSchema
+  .extend({
+    action: z.literal('account.completeConnectGuide'),
+  })
+  .strict();
+export type AccountCompleteConnectGuideRequest = z.infer<
+  typeof accountCompleteConnectGuideRequestSchema
+>;
+
+export const accountCompleteConnectGuideResultSchema = z.object({
+  serverTime: z.number(),
+  guideConnectDone: z.literal(true),
+});
+export type AccountCompleteConnectGuideResult = z.infer<
+  typeof accountCompleteConnectGuideResultSchema
+>;

@@ -339,8 +339,14 @@ describe('协议 v14：我的城市、城市结束与账号', () => {
       newPlayerPaused: false,
       state: 'city_ended' as const,
       endedCity: endedFull,
+      guideConnectDone: false,
+      tutorialEnabled: true,
     };
     expect(enterResultSchema.parse(enterV14)).toEqual(enterV14);
+    expect(enterResultSchema.safeParse({ ...enterV14, guideConnectDone: 'true' }).success).toBe(
+      false,
+    );
+    expect(enterResultSchema.safeParse({ ...enterV14, tutorialEnabled: 0 }).success).toBe(false);
 
     const bootstrapV14 = {
       cityId: 'p_1_1',

@@ -548,4 +548,32 @@ describe('运营服务', () => {
     expect(seenDeadlines[1]).toBe(nowMs + 1_500);
     expect(db.jobs.get('city_end_p1_1')?.state).toBe('done');
   });
+
+  it('isTutorialEnabled 默认 true，仅显式配置 false 关闭，并遵守 60 秒开关缓存', async () => {
+    const db = createMemoryDatabase();
+    const switchRepo = createMemoryOpsSwitchRepository(db);
+    const getSpy = vi.spyOn(switchRepo, 'getSwitch');
+    let nowMs = 50_000;
+    const ops = createOpsService({ now: () => nowMs, switchRepository: switchRepo });
+
+    expect(await ops.isTutorialEnabled()).toBe(true);
+    expect(getSpy).toHaveBeenCalledTimes(1);
+
+    await switchRepo.setSwitch('tutorial_enabled', false, nowMs);
+    nowMs += 30_000;
+    expect(await ops.isTutorialEnabled()).toBe(true);
+    expect(getSpy).toHaveBeenCalledTimes(1);
+
+    nowMs += 31_000;
+    expect(await ops.isTutorialEnabled()).toBe(false);
+    expect(getSpy).toHaveBeenCalledTimes(2);
+
+    await switchRepo.setSwitch('tutorial_enabled', 'false', nowMs);
+    ops.invalidateSwitchCache();
+    expect(await ops.isTutorialEnabled()).toBe(true);
+
+    await switchRepo.setSwitch('tutorial_enabled', true, nowMs);
+    ops.invalidateSwitchCache();
+    expect(await ops.isTutorialEnabled()).toBe(true);
+  });
 });

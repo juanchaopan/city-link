@@ -148,4 +148,85 @@ describe('身份服务', () => {
       code: 'UNAUTHORIZED',
     });
   });
+
+  it('completeConnectGuide 首次写入 guide_connect_done，二次调用幂等跳过写库', async () => {
+    const repository = createMemoryIdentityRepository();
+    const markSpy = vi.spyOn(repository, 'markConnectGuideDone');
+    let nowMs = 1_700_000_000_000;
+    const service = makeService(repository, () => nowMs);
+
+    const { player } = await service.resolveOrCreatePlayer('wx-openid-guide');
+    expect(player.guide_connect_done).toBe(false);
+
+    nowMs += 5_000;
+    const first = await service.completeConnectGuide('wx-openid-guide');
+    expect(first).toEqual({ serverTime: nowMs, guideConnectDone: true });
+    expect(markSpy).toHaveBeenCalledTimes(1);
+    expect(markSpy).toHaveBeenCalledWith(player.id);
+
+    const stored = await repository.findPlayerById(player.id);
+    expect(stored?.guide_connect_done).toBe(true);
+
+    nowMs += 5_000;
+    const second = await service.completeConnectGuide('wx-openid-guide');
+    expect(second).toEqual({ serverTime: nowMs, guideConnectDone: true });
+    expect(markSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('completeConnectGuide 对空 openid 或未建档返回 UNAUTHORIZED，对受限或注销中账号返回 ACCOUNT_RESTRICTED', async () => {
+    const repository = createMemoryIdentityRepository();
+    const markSpy = vi.spyOn(repository, 'markConnectGuideDone');
+    const nowMs = 1_700_000_000_000;
+    const service = makeService(repository, () => nowMs);
+
+    await expect(service.completeConnectGuide('   ')).rejects.toMatchObject({
+      code: 'UNAUTHORIZED',
+    });
+    await expect(service.completeConnectGuide('wx-openid-missing')).rejects.toMatchObject({
+      code: 'UNAUTHORIZED',
+    });
+
+    const restrictedOpenid = 'wx-openid-restricted';
+    await repository.createPlayerWithOpenid(memoryHashOpenid(restrictedOpenid), {
+      id: 'player-restricted',
+      kind: 'human',
+      nickname: '',
+      avatar_id: 1,
+      name_status: 'default',
+      privacy_version: 1,
+      privacy_agreed_at: nowMs,
+      created_at: nowMs,
+      last_online_at: nowMs,
+      status: 'restricted',
+      city_id: null,
+      city_count: 0,
+      levels_rewarded: [],
+      guide_connect_done: false,
+    });
+    await expect(service.completeConnectGuide(restrictedOpenid)).rejects.toMatchObject({
+      code: 'ACCOUNT_RESTRICTED',
+    });
+
+    const deletingOpenid = 'wx-openid-deleting';
+    await repository.createPlayerWithOpenid(memoryHashOpenid(deletingOpenid), {
+      id: 'player-deleting',
+      kind: 'human',
+      nickname: '',
+      avatar_id: 2,
+      name_status: 'default',
+      privacy_version: 1,
+      privacy_agreed_at: nowMs,
+      created_at: nowMs,
+      last_online_at: nowMs,
+      status: 'deleting',
+      city_id: null,
+      city_count: 0,
+      levels_rewarded: [],
+      guide_connect_done: false,
+    });
+    await expect(service.completeConnectGuide(deletingOpenid)).rejects.toMatchObject({
+      code: 'ACCOUNT_RESTRICTED',
+    });
+    expect(markSpy).not.toHaveBeenCalled();
+  });
 });

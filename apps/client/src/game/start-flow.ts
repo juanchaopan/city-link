@@ -32,6 +32,7 @@ import {
 import { type BorderController, createBorderController } from './border-controller';
 import { type CitySimSession, createCitySimSession } from './city-sim-bridge';
 import { createEconomyController, type EconomyController } from './economy-controller';
+import type { FirstTaxAnalyticsData, FirstTaxEnvVersion } from './first-tax-reporter';
 import {
   createLevelController,
   type LevelController,
@@ -54,6 +55,7 @@ import {
   buildOfflineCollectedStorageKey,
   type OfflineReturnController,
 } from './offline-return-controller';
+import type { OnboardingController } from './onboarding-controller';
 import {
   type AdSpeedupAppliedEvent,
   createRewardedAdController,
@@ -83,6 +85,10 @@ import {
   createCityOfflineCoordinator,
   isBackgroundHidePastOfflineThreshold,
 } from './start-flow-offline';
+import {
+  createStartFlowOnboardingCoordinator,
+  type StartFlowOnboardingCoordinator,
+} from './start-flow-onboarding';
 import {
   buildInviteOutcomeNotice,
   buildNamingState,
@@ -136,6 +142,8 @@ export interface StartFlowDependencies {
   onReceiveInviteCode?: (listener: (code: string) => void) => () => void;
   shareInviteCard?: (options: SocialInviteShareOptions) => Promise<SocialInviteShareResult>;
   downloadTempFile?: (urlOrFileId: string) => Promise<Uint8Array>;
+  getAppEnvVersion?: () => FirstTaxEnvVersion;
+  reportAnalyticsEvent?: (eventName: string, data: FirstTaxAnalyticsData) => void;
   applyAppUpdate?: () => void;
   now?: () => number;
   monotonicNow?: () => number;
@@ -197,6 +205,7 @@ export interface StartFlowController {
   getNotifySubscribeController(): NotifySubscribeController;
   getRewardedAdController(): RewardedAdController;
   getOfflineReturnController(): OfflineReturnController | null;
+  getOnboardingController(): OnboardingController | null;
   getMyCityController(): MyCityController;
   getSocialMapController(): SocialMapController;
   setUiOfflineCardGate(patch: {
@@ -251,6 +260,7 @@ interface FlowRuntime {
   readonly adController: RewardedAdController;
   readonly myCity: StartFlowMyCityCoordinator;
   readonly socialMap: SocialMapController;
+  readonly onboarding: StartFlowOnboardingCoordinator;
   lastEnter: EnterResult | null;
   lastPreview: PreviewScreenState | null;
   lastEndedCity: EndedCitySummary | null;
@@ -322,6 +332,7 @@ function attachUpdateOverlay<T extends StartFlowState>(rt: FlowRuntime, state: T
 
 function disposeActiveCitySession(rt: FlowRuntime): void {
   if (!rt.activeCitySession) return;
+  rt.onboarding.detachCity();
   rt.activeCitySession.unsubOfflineReturn();
   rt.activeCitySession.unsubMail();
   rt.activeCitySession.offline.dispose();
@@ -455,11 +466,14 @@ function attachCityMailController(
     session,
     client: rt.client,
     cityId: city.cityId,
+    initialMailVersion: city.mailVersion,
     saveManager: syncController?.saveManager,
     now: () => serverNow(rt),
     getIsOnline: () => isCityOnline(rt, city.cityId),
-    onLevelRewardClaimed: () => {
+    onLevelRewardClaimed: (outcome) => {
       void rt.notifySubscribe.triggerSubscribe('claim_level_reward');
+      const level = outcome.mail.payload.level;
+      rt.onboarding.observeLevelRewardClaimed(typeof level === 'number' ? level : undefined);
     },
     onServerError: (error) => {
       handleCityControllerServerError(rt, city, error);
@@ -580,6 +594,9 @@ function attachCityOfflineCoordinator(
     onXpMetaSynced: (xp, xpTotal) => {
       applySyncedXpToCityScreen(rt, city.cityId, xp, xpTotal);
     },
+    onOfflineClaimCollected: (claim) => {
+      rt.onboarding.observeOfflineClaimCollected(claim);
+    },
     onRefreshClaimState: () => {
       void runVerifySession(rt);
     },
@@ -590,30 +607,40 @@ function attachCityOfflineCoordinator(
   });
 }
 
-function createActiveCitySession(
+function attachCityBorderController(
   rt: FlowRuntime,
   city: ActiveCityBootstrap,
   session: CitySimSession,
-  coastal: boolean,
-): ActiveCitySession {
-  const syncController = rt.syncController;
-  const saveManager = syncController?.saveManager;
-  const border = createBorderController({
+): BorderController {
+  return createBorderController({
     cityId: city.cityId,
     session,
     client: rt.client,
-    syncExecutor: syncController ?? undefined,
+    syncExecutor: rt.syncController ?? undefined,
     storage: rt.storage,
     getPlayerId: () => resolvePlayerId(rt),
     getIsOnline: () => isCityOnline(rt, city.cityId),
     initialPortsVersion: city.portsVersion,
     initialRunningPort: city.runningPort,
-    saveManager,
+    saveManager: rt.syncController?.saveManager,
+    onCompleteConnectGuide: () => rt.onboarding.completeConnectGuideToServer(),
     now: () => serverNow(rt),
     onServerError: (error) => {
       handleCityControllerServerError(rt, city, error);
     },
   });
+}
+
+function createActiveCitySession(
+  rt: FlowRuntime,
+  city: ActiveCityBootstrap,
+  terrain: TerrainData,
+  session: CitySimSession,
+  coastal: boolean,
+): ActiveCitySession {
+  const syncController = rt.syncController;
+  const saveManager = syncController?.saveManager;
+  const border = attachCityBorderController(rt, city, session);
   const economy = createEconomyController({
     session,
     syncController: syncController ?? undefined,
@@ -628,6 +655,14 @@ function createActiveCitySession(
   const offline = attachCityOfflineCoordinator(rt, city, session, appliedCreditXpSeqs);
   const unsubOfflineReturn = offline.returnController.store.subscribe(() => {
     rt.myCity.refreshCityProfileAndS2();
+  });
+  rt.onboarding.attachCity({
+    city,
+    terrain,
+    session,
+    mail,
+    saveManager,
+    isOnline: isCityOnline(rt, city.cityId),
   });
   return {
     cityId: city.cityId,
@@ -774,7 +809,7 @@ function ensureCitySimSession(
   if (!useLocalSaveState && syncSnap) {
     session.getState().creditsApplied = syncSnap.creditsApplied;
   }
-  const active = createActiveCitySession(rt, city, session, coastal);
+  const active = createActiveCitySession(rt, city, terrain, session, coastal);
   rt.activeCitySession = active;
   rt.myCity.resetGameDayTracking(city.cityId, session.getState().simTime);
   seedInitialCreditXpState(rt, city, initialSave, active);
@@ -835,6 +870,7 @@ function handleBaselineSaveLoaded(rt: FlowRuntime, cityId: string, save: CitySav
     ...(snap ? { money: snap.money, creditsApplied: snap.creditsApplied } : {}),
   });
   active.mail.syncLocalState();
+  rt.onboarding.getOnboardingController()?.reconcile();
   void active.offline.handleCityEntry({
     reason: 'baseline_loaded',
     bootstrapClaim: consumePendingBootstrapClaim(rt, cityId),
@@ -1241,6 +1277,7 @@ function applySyncSnapshotToCity(rt: FlowRuntime, cityId: string, snap: SyncStat
     rt.lastConsumedInviteCode = null;
   }
   rt.store.set(nextCityState);
+  rt.onboarding.setOnline(snap.connectionStatus === 'online' && nextCityState.sessionId !== null);
   notifyMailOnlineIfReconnected(rt, cityId, wasOnline, snap.connectionStatus);
 }
 
@@ -1482,6 +1519,9 @@ function attachCitySyncController(
     deferBaselineFlush: true,
     onBaselineLoaded: (save) => {
       handleBaselineSaveLoaded(rt, city.cityId, save);
+    },
+    onLocalTaxAccrual: (delta) => {
+      if (delta.moneyDelta > 0) rt.onboarding.observeOnlineTaxAccrual(delta.moneyDelta);
     },
     now: rt.now,
     scheduleTimeout: rt.scheduleTimeout,
@@ -1831,6 +1871,7 @@ async function runStart(rt: FlowRuntime): Promise<void> {
     rt.lastEnter = enter;
     recordEnterInviteOutcome(rt, enter, launchInviteCode);
     rt.myCity.syncProfileFromEnter(enter);
+    rt.onboarding.syncFromEnter(enter);
     rt.serverTimeOffsetMs = enter.serverTime - rt.now();
     rt.adController.updateAdRuntime(enter.adRuntime);
 
@@ -2047,6 +2088,7 @@ async function runSubmitName(rt: FlowRuntime): Promise<void> {
   rt.store.set({ ...cur, submitting: true, canSubmit: false, errorText: null });
   try {
     const result = await rt.client.createCity(cur.slotId, cur.validation.normalized, inviteCode);
+    rt.onboarding.onCityCreated(result.alreadyCreated, result.playerCityCount);
     rt.pendingInviteCode = null;
     rt.lastConsumedInviteCode = null;
     rt.serverTimeOffsetMs = result.serverTime - rt.now();
@@ -2175,6 +2217,7 @@ function applySessionVerifyResult(
   if (rt.activeCitySession?.cityId === latest.city.cityId) {
     notifyActiveCitySessionAfterVerify(rt.activeCitySession, isMaint, res.offlineClaim, deferFlush);
   }
+  rt.onboarding.setOnline(!isMaint);
 }
 
 async function runVerifySession(
@@ -2200,6 +2243,7 @@ async function runVerifySession(
     if (latest) {
       applySessionVerifyResult(rt, latest, res, Boolean(options?.deferFlush));
       rt.myCity.syncProfileFromResume(res);
+      rt.onboarding.syncFromResume(res);
       return res.offlineClaim;
     }
     return undefined;
@@ -2219,6 +2263,7 @@ function applyCityConnectionError(rt: FlowRuntime, cityId: string, error: GameCl
   if (latest.screen !== 'city' || latest.city.cityId !== cityId) return;
   if (error.code === 'MAINTENANCE') {
     rt.syncController?.setExternalConnectionStatus('maintenance', error.maintenanceUntil);
+    rt.onboarding.setOnline(false);
     rt.store.set({
       ...latest,
       offline: true,
@@ -2229,6 +2274,7 @@ function applyCityConnectionError(rt: FlowRuntime, cityId: string, error: GameCl
   }
   if (error.kind === 'network' || error.kind === 'timeout') {
     rt.syncController?.setExternalConnectionStatus('offline');
+    rt.onboarding.setOnline(false);
     rt.store.set({
       ...latest,
       offline: true,
@@ -2366,6 +2412,7 @@ async function resumeSameCityOnline(
     xpForNextLevel: computeXpForNextLevel(enter.city.level),
   });
   syncResumedCityControllers(rt, enter, isMaint);
+  rt.onboarding.setOnline(!isMaint);
   const willRebuildBaseline = stageBaselineBootstrapClaimIfNeeded(
     rt,
     enter.city,
@@ -2393,6 +2440,7 @@ async function applyOfflineReconnectResult(
   rt.lastConsumedInviteCode = null;
   rt.lastEnter = enter;
   rt.myCity.syncProfileFromEnter(enter);
+  rt.onboarding.syncFromEnter(enter);
   rt.serverTimeOffsetMs = enter.serverTime - rt.now();
   rt.adController.updateAdRuntime(enter.adRuntime);
 
@@ -2441,6 +2489,7 @@ async function runTakeoverHere(rt: FlowRuntime): Promise<void> {
     const res = await rt.client.resumeSession({ cityId: cur.cityId, forceTakeover: true });
     rt.serverTimeOffsetMs = res.serverTime - rt.now();
     rt.myCity.syncProfileFromResume(res);
+    rt.onboarding.syncFromResume(res);
     const city = res.city ?? rt.lastCity;
     if (!city) {
       await runStart(rt);
@@ -2990,6 +3039,7 @@ function syncHotInviteEnterMeta(rt: FlowRuntime, res: EnterResult): void {
     rt.lastEnter = res;
   }
   rt.myCity.syncProfileFromEnter(res);
+  rt.onboarding.syncFromEnter(res);
   rt.serverTimeOffsetMs = res.serverTime - rt.now();
   if (res.adRuntime) {
     rt.adController.updateAdRuntime(res.adRuntime);
@@ -3077,6 +3127,7 @@ function createControllerAccessorActions(rt: FlowRuntime) {
     getNotifySubscribeController: () => rt.notifySubscribe,
     getRewardedAdController: () => rt.adController,
     getOfflineReturnController: () => rt.activeCitySession?.offline.returnController ?? null,
+    getOnboardingController: () => rt.onboarding.getOnboardingController(),
     getMyCityController: () => rt.myCity.controller,
     getSocialMapController: () => rt.socialMap,
   };
@@ -3156,6 +3207,7 @@ function createUpdateAndSyncActions(rt: FlowRuntime) {
       rt.unsubReceiveInvite = null;
       rt.socialMap.dispose();
       rt.myCity.dispose();
+      rt.onboarding.dispose();
       rt.adController.dispose();
       resetNeighborLoading(rt);
       disposeSyncController(rt);
@@ -3280,6 +3332,13 @@ function handleAdSlotPreviewUpdated(rt: FlowRuntime, slotPreview: SlotPreviewRes
 
 function handleAdMailUpdated(rt: FlowRuntime, mail: MailItem, mailVersion?: number): void {
   rt.activeCitySession?.mail.applyExternalMailUpdate(mail, mailVersion);
+  const isResolvedLevel2Reward =
+    mail.kind === 'level_reward' &&
+    mail.payload.level === 2 &&
+    (mail.rewardClaimed === true || mail.resolvedAt !== null);
+  if (isResolvedLevel2Reward) {
+    rt.onboarding.observeLevelRewardClaimed(2);
+  }
 }
 
 function handleAdServerFatalOrMaintenance(rt: FlowRuntime, error: GameClientError): void {
@@ -3403,6 +3462,7 @@ function resetRuntimeForAccountRestart(rt: FlowRuntime): void {
   rt.cachedPlayerId = null;
   rt.pendingInviteCode = null;
   rt.inviteNotice = null;
+  rt.onboarding.resetForAccountRestart();
   rt.socialMap.reset();
 }
 
@@ -3480,6 +3540,49 @@ function attachFlowSocialMap(rt: FlowRuntime, deps: StartFlowDependencies): Soci
   });
 }
 
+function createInitialFlowSessionFlags() {
+  return {
+    lastEnter: null,
+    lastPreview: null,
+    lastEndedCity: null,
+    lastCity: null,
+    privacyReturnState: null,
+    cachedTerrain: null,
+    serverTimeOffsetMs: 0,
+    hiddenAtMonoMs: null,
+    terrainLoadToken: 0,
+    neighborLoadToken: 0,
+    selectToken: 0,
+    verifyToken: 0,
+    verifyingSession: false,
+    reconnectingOffline: false,
+    rerollingSlot: false,
+    randomCursor: 0,
+    pendingPrivacyResolvers: [] as ((agreed: boolean) => void)[],
+    updateOverlay: 'none' as UpdateOverlayMode,
+    launchInviteCodeConsumed: false,
+    pendingInviteCode: null,
+    inviteNotice: null,
+    unsubReceiveInvite: null,
+    hotInviteGen: 0,
+    inFlightHotInviteCode: null,
+    lastConsumedInviteCode: null,
+    disposed: false,
+    syncController: null,
+    unsubSync: null,
+    activeCitySession: null,
+    pendingBaselineSave: null,
+    pendingBootstrapClaim: null,
+    pendingEntryReason: null,
+    pendingReconnectAfterCatchUp: false,
+    enteringOnlineCityId: null,
+    uiOfflineCardGate: { hasBlockingUiOverlay: false, isDrawingOnMap: false },
+    pendingRegionResults: new Map<string, Map<number, PendingRegionResultEntry>>(),
+    enteredOfflineFromCache: false,
+    cachedPlayerId: undefined,
+  };
+}
+
 function createInitialFlowRuntimeState(deps: StartFlowDependencies): FlowRuntime {
   return {
     client: deps.client,
@@ -3500,44 +3603,8 @@ function createInitialFlowRuntimeState(deps: StartFlowDependencies): FlowRuntime
     adController: null as unknown as RewardedAdController,
     myCity: null as unknown as StartFlowMyCityCoordinator,
     socialMap: null as unknown as SocialMapController,
-    lastEnter: null,
-    lastPreview: null,
-    lastEndedCity: null,
-    lastCity: null,
-    privacyReturnState: null,
-    cachedTerrain: null,
-    serverTimeOffsetMs: 0,
-    hiddenAtMonoMs: null,
-    terrainLoadToken: 0,
-    neighborLoadToken: 0,
-    selectToken: 0,
-    verifyToken: 0,
-    verifyingSession: false,
-    reconnectingOffline: false,
-    rerollingSlot: false,
-    randomCursor: 0,
-    pendingPrivacyResolvers: [],
-    updateOverlay: 'none',
-    launchInviteCodeConsumed: false,
-    pendingInviteCode: null,
-    inviteNotice: null,
-    unsubReceiveInvite: null,
-    hotInviteGen: 0,
-    inFlightHotInviteCode: null,
-    lastConsumedInviteCode: null,
-    disposed: false,
-    syncController: null,
-    unsubSync: null,
-    activeCitySession: null,
-    pendingBaselineSave: null,
-    pendingBootstrapClaim: null,
-    pendingEntryReason: null,
-    pendingReconnectAfterCatchUp: false,
-    enteringOnlineCityId: null,
-    uiOfflineCardGate: { hasBlockingUiOverlay: false, isDrawingOnMap: false },
-    pendingRegionResults: new Map(),
-    enteredOfflineFromCache: false,
-    cachedPlayerId: undefined,
+    onboarding: null as unknown as StartFlowOnboardingCoordinator,
+    ...createInitialFlowSessionFlags(),
   };
 }
 
@@ -3552,6 +3619,21 @@ function createFlowRuntime(
   (rt as { adController: RewardedAdController }).adController = attachFlowRewardedAd(rt, deps);
   (rt as { myCity: StartFlowMyCityCoordinator }).myCity = attachFlowMyCity(rt);
   (rt as { socialMap: SocialMapController }).socialMap = attachFlowSocialMap(rt, deps);
+  (rt as { onboarding: StartFlowOnboardingCoordinator }).onboarding =
+    createStartFlowOnboardingCoordinator({
+      client: deps.client,
+      storage: deps.storage,
+      notifySubscribe: rt.notifySubscribe,
+      getAppEnvVersion: deps.getAppEnvVersion,
+      reportAnalyticsEvent: deps.reportAnalyticsEvent,
+      getPlayerId: () => resolvePlayerId(rt),
+      getServerNowMs: () => serverNow(rt),
+      isOnline: () => {
+        const cur = rt.store.get();
+        return cur.screen === 'city' ? !cur.offline && cur.sessionId !== null : true;
+      },
+      getActiveBorderController: () => rt.activeCitySession?.border ?? null,
+    });
   if (deps.onReceiveInviteCode) {
     rt.unsubReceiveInvite = deps.onReceiveInviteCode((code) => {
       void runHandleReceiveInviteCode(rt, code);

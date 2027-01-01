@@ -9,6 +9,7 @@ import type { MailController } from '../../game/mail-controller';
 import type { MyCityController } from '../../game/my-city-controller';
 import type { NotifySubscribeController } from '../../game/notify-subscribe';
 import type { OfflineReturnController } from '../../game/offline-return-controller';
+import type { OnboardingController } from '../../game/onboarding-controller';
 import type { RewardedAdController } from '../../game/rewarded-ad-controller';
 import type { SocialMapController } from '../../game/social-map-controller';
 import type { PrivacyDocumentKind } from '../../game/start-flow';
@@ -72,6 +73,7 @@ export interface StartFlowUiActions {
   readonly getNotifySubscribeController?: () => NotifySubscribeController | undefined;
   readonly getRewardedAdController?: () => RewardedAdController | undefined;
   readonly getOfflineReturnController?: () => OfflineReturnController | undefined;
+  readonly getOnboardingController?: () => OnboardingController | undefined;
   readonly getMyCityController?: () => MyCityController | undefined;
   readonly getSocialMapController?: () => SocialMapController | undefined;
   readonly getClientSettingsStore?: () => ClientSettingsStore | undefined;
@@ -92,6 +94,7 @@ export interface StartFlowUiActions {
   readonly notifySubscribeController?: NotifySubscribeController;
   readonly adController?: RewardedAdController;
   readonly offlineReturnController?: OfflineReturnController;
+  readonly onboardingController?: OnboardingController;
   readonly myCityController?: MyCityController;
   readonly socialMapController?: SocialMapController;
   readonly clientSettingsStore?: ClientSettingsStore;

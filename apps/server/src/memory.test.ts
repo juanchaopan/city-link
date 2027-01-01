@@ -1,8 +1,10 @@
 import {
+  accountCompleteConnectGuideResultSchema,
   cityCreateResultSchema,
   enterResultSchema,
   PROTOCOL_VERSION,
   REQUIRED_PRIVACY_VERSION,
+  sessionResumeResultSchema,
   slotPreviewResultSchema,
 } from '@city-link/protocol';
 import { decodeTerrain, MAP_SIZE } from '@city-link/terrain/codec';
@@ -68,5 +70,90 @@ describe('内存后端', () => {
     expect(created.city.name).toBe('青川市');
     expect(created.city.money).toBe(0);
     expect(created.city.pendingCredits).toHaveLength(1);
+  });
+
+  it('全链路验证 account.completeConnectGuide 与 tutorial_enabled 在 enter / session.resume 中的变化', async () => {
+    const server = createMemoryServer();
+
+    const initialEnter = await server.call({ action: 'enter', protocolVersion: PROTOCOL_VERSION });
+    expect(initialEnter.ok).toBe(true);
+    if (!initialEnter.ok) return;
+    const enter0 = enterResultSchema.parse(initialEnter.data);
+    expect(enter0.guideConnectDone).toBe(false);
+    expect(enter0.tutorialEnabled).toBe(true);
+
+    await server.call({
+      action: 'privacy.agree',
+      protocolVersion: PROTOCOL_VERSION,
+      version: REQUIRED_PRIVACY_VERSION,
+    });
+    const previewRes = await server.call({
+      action: 'slot.preview',
+      protocolVersion: PROTOCOL_VERSION,
+    });
+    if (!previewRes.ok) throw new Error('preview failed');
+    const preview = slotPreviewResultSchema.parse(previewRes.data);
+    const createRes = await server.call({
+      action: 'city.create',
+      protocolVersion: PROTOCOL_VERSION,
+      slotId: preview.current.slotId,
+      name: '启明市',
+    });
+    if (!createRes.ok) throw new Error('create failed');
+    const created = cityCreateResultSchema.parse(createRes.data);
+
+    const resumeBefore = await server.call({
+      action: 'session.resume',
+      protocolVersion: PROTOCOL_VERSION,
+      cityId: created.city.cityId,
+      sessionId: created.sessionId,
+      forceTakeover: false,
+    });
+    expect(resumeBefore.ok).toBe(true);
+    if (!resumeBefore.ok) return;
+    expect(sessionResumeResultSchema.parse(resumeBefore.data)).toMatchObject({
+      guideConnectDone: false,
+      tutorialEnabled: true,
+    });
+
+    const complete1 = await server.call({
+      action: 'account.completeConnectGuide',
+      protocolVersion: PROTOCOL_VERSION,
+    });
+    expect(complete1.ok).toBe(true);
+    if (!complete1.ok) return;
+    expect(accountCompleteConnectGuideResultSchema.parse(complete1.data).guideConnectDone).toBe(
+      true,
+    );
+
+    const complete2 = await server.call({
+      action: 'account.completeConnectGuide',
+      protocolVersion: PROTOCOL_VERSION,
+    });
+    expect(complete2.ok).toBe(true);
+
+    server.setOpsSwitch('tutorial_enabled', false);
+
+    const enterAfter = await server.call({ action: 'enter', protocolVersion: PROTOCOL_VERSION });
+    expect(enterAfter.ok).toBe(true);
+    if (!enterAfter.ok) return;
+    const parsedEnterAfter = enterResultSchema.parse(enterAfter.data);
+    expect(parsedEnterAfter.state).toBe('active_city');
+    expect(parsedEnterAfter.guideConnectDone).toBe(true);
+    expect(parsedEnterAfter.tutorialEnabled).toBe(false);
+
+    const resumeAfter = await server.call({
+      action: 'session.resume',
+      protocolVersion: PROTOCOL_VERSION,
+      cityId: created.city.cityId,
+      sessionId: parsedEnterAfter.sessionId,
+      forceTakeover: false,
+    });
+    expect(resumeAfter.ok).toBe(true);
+    if (!resumeAfter.ok) return;
+    expect(sessionResumeResultSchema.parse(resumeAfter.data)).toMatchObject({
+      guideConnectDone: true,
+      tutorialEnabled: false,
+    });
   });
 });

@@ -4,6 +4,7 @@ import {
   type EnterResult,
   RANDOM_CITY_NAMES,
   type RegionMiniMap,
+  REQUIRED_PRIVACY_VERSION,
   type SlotPreviewResult,
 } from '@city-link/protocol';
 import { BALANCE_CONFIG_V1 } from '@city-link/sim';
@@ -33,6 +34,7 @@ import { buildSyncQueueStorageKey } from '../net/sync-queue';
 import {
   buildLocalSaveMetaKey,
   buildLocalSaveSlotKey,
+  createSaveManager,
   type SaveBinaryStorage,
 } from './save-manager';
 import {
@@ -453,6 +455,9 @@ function createMockClient(overrides: Partial<GameClient> = {}): GameClient {
     ),
     deleteAccount: vi.fn<GameClient['deleteAccount']>(() =>
       Promise.resolve({ serverTime: BASE_TIME, deleted: true as const }),
+    ),
+    completeConnectGuide: vi.fn<GameClient['completeConnectGuide']>(() =>
+      Promise.resolve({ serverTime: BASE_TIME, guideConnectDone: true as const }),
     ),
     getRegionMap: vi.fn<GameClient['getRegionMap']>(() => Promise.reject(new Error('unused'))),
     getCountryMap: vi.fn<GameClient['getCountryMap']>(() => Promise.reject(new Error('unused'))),
@@ -3215,6 +3220,384 @@ describe('邀请冷启动与热切前台处理（协议 v15）', () => {
         },
       },
     );
+    flow.dispose();
+  });
+
+  it('guideConnectDone 跨设备同步、待回写静默补发、tutorialEnabled 开关与第一座城首笔税上报集成', async () => {
+    const storage = createMemoryStorage();
+    const analyticsEvents: {
+      eventName: string;
+      data: Record<string, string | number | boolean>;
+    }[] = [];
+
+    // 预置玩家本地待回写标记（上次断网完成了首次“去接上”引导）
+    storage.set('citylink:hint:first_connect_stub:p1', '1');
+    storage.set('citylink:hint:pending_connect_guide_sync:p1', '1');
+
+    const completeConnectGuide = vi.fn(() =>
+      Promise.resolve({ serverTime: BASE_TIME, guideConnectDone: true as const }),
+    );
+    const enter = vi.fn(() =>
+      Promise.resolve(
+        makeEnterResult({
+          state: 'active_city',
+          sessionId: 'sess-1',
+          city: makeCity(),
+          playerCityCount: 1,
+          guideConnectDone: false,
+          tutorialEnabled: true,
+        }),
+      ),
+    );
+    const resumeSession = vi.fn(() =>
+      Promise.resolve({
+        serverTime: BASE_TIME + 10_000,
+        sessionId: 'sess-1',
+        tutorialEnabled: false,
+        guideConnectDone: true,
+      }),
+    );
+
+    const flow = createStartFlow({
+      client: createMockClient({ enter, resumeSession, completeConnectGuide }),
+      storage,
+      getAppEnvVersion: () => 'trial',
+      reportAnalyticsEvent: (eventName, data) => {
+        analyticsEvents.push({ eventName, data });
+      },
+      now: () => BASE_TIME + 120_000,
+    });
+    await flow.start();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // 1) enter 下发 guideConnectDone=false 且本地有待回写标记 → 自动静默补发一次并清除待回写标记
+    expect(completeConnectGuide).toHaveBeenCalledTimes(1);
+    expect(storage.get('citylink:hint:pending_connect_guide_sync:p1')).toBeNull();
+
+    // 2) 新手引导控制器已挂载且初始激活
+    const onboarding = flow.getOnboardingController();
+    expect(onboarding).not.toBeNull();
+    expect(onboarding?.getViewModel().active).toBe(true);
+
+    // 3) 在线整点收到首笔正税 → 上报 first_tax_received 且仅报一次
+    const sync = flow.getSyncController();
+    expect(sync).not.toBeNull();
+    sync?.recordLocalTaxAccrual({
+      moneyDelta: 450,
+      taxByClass: { residential: 300, commercial: 0, industrial: 150, agricultural: 0 },
+    });
+    expect(analyticsEvents).toEqual([
+      {
+        eventName: 'first_tax_received',
+        data: { duration_sec: 0, env_version: 'trial' },
+      },
+    ]);
+    expect(flow.getCitySimSession()?.getState().firstTaxReported).toBe(true);
+
+    // 再次收税不重报
+    sync?.recordLocalTaxAccrual({
+      moneyDelta: 600,
+      taxByClass: { residential: 400, commercial: 0, industrial: 200, agricultural: 0 },
+    });
+    expect(analyticsEvents).toHaveLength(1);
+
+    // 4) session.resume 下发 tutorialEnabled=false → 立即隐藏引导且不篡改 tutorialStep
+    await flow.verifySession();
+    expect(onboarding?.getViewModel().active).toBe(false);
+    expect(flow.getCitySimSession()?.getState().tutorialStep).toBe(0);
+    flow.dispose();
+  });
+
+  it('换设备登录收到服务端 guideConnectDone=true 时同步落本地标记且不重复触发首次接线头引导', async () => {
+    const storage = createMemoryStorage();
+    const enter = vi.fn(() =>
+      Promise.resolve(
+        makeEnterResult({
+          state: 'active_city',
+          sessionId: 'sess-1',
+          city: makeCity(),
+          playerCityCount: 1,
+          guideConnectDone: true,
+        }),
+      ),
+    );
+    const completeConnectGuide = vi.fn(() =>
+      Promise.resolve({ serverTime: BASE_TIME, guideConnectDone: true as const }),
+    );
+    const flow = createStartFlow({
+      client: createMockClient({ enter, completeConnectGuide }),
+      storage,
+      now: () => BASE_TIME,
+    });
+    await flow.start();
+
+    expect(storage.get('citylink:hint:first_connect_stub:p1')).toBe('1');
+    expect(flow.getBorderController()?.shouldShowFirstConnectStubGuide()).toBe(false);
+    expect(completeConnectGuide).not.toHaveBeenCalled();
+    flow.dispose();
+  });
+
+  it('首城离线收益收下含正税触发 first_tax_received，第二座城（playerCityCount=2）不上报', async () => {
+    const analyticsEvents: {
+      eventName: string;
+      data: Record<string, string | number | boolean>;
+    }[] = [];
+    const offlineClaim = {
+      id: 'oc-first-tax',
+      fromTime: BASE_TIME,
+      toTime: BASE_TIME + 120_000,
+      capHours: 12,
+      taxByClass: { residential: 250, commercial: 0, industrial: 150, agricultural: 0 },
+      maintenance: 50,
+      tollsShown: 0,
+      doubled: false,
+      extended: false,
+      extraHours: 0,
+    };
+
+    // 第一座城：离线收益收下含正税 → 上报 first_tax_received
+    const flow1 = createStartFlow({
+      client: createMockClient({
+        enter: vi.fn(() =>
+          Promise.resolve(
+            makeEnterResult({
+              state: 'active_city',
+              sessionId: 'sess-1',
+              city: makeCity(),
+              playerCityCount: 1,
+              serverTime: BASE_TIME + 120_000,
+              offlineClaim,
+            }),
+          ),
+        ),
+      }),
+      storage: createMemoryStorage(),
+      getAppEnvVersion: () => 'release',
+      reportAnalyticsEvent: (eventName, data) => {
+        analyticsEvents.push({ eventName, data });
+      },
+      now: () => BASE_TIME + 120_000,
+    });
+    await flow1.start();
+    const offlineCtrl1 = flow1.getOfflineReturnController();
+    expect(offlineCtrl1?.getSnapshot().visibleCard?.claimId).toBe('oc-first-tax');
+    await offlineCtrl1?.collect();
+    expect(analyticsEvents).toEqual([
+      {
+        eventName: 'first_tax_received',
+        data: { duration_sec: 120, env_version: 'release' },
+      },
+    ]);
+    flow1.dispose();
+
+    // 第二座城（playerCityCount=2）：收下正税离线收益绝不上报
+    const flow2 = createStartFlow({
+      client: createMockClient({
+        enter: vi.fn(() =>
+          Promise.resolve(
+            makeEnterResult({
+              state: 'active_city',
+              sessionId: 'sess-1',
+              city: makeCity(),
+              playerCityCount: 2,
+              serverTime: BASE_TIME + 120_000,
+              offlineClaim: { ...offlineClaim, id: 'oc-second-city' },
+            }),
+          ),
+        ),
+      }),
+      storage: createMemoryStorage(),
+      getAppEnvVersion: () => 'release',
+      reportAnalyticsEvent: (eventName, data) => {
+        analyticsEvents.push({ eventName, data });
+      },
+      now: () => BASE_TIME + 120_000,
+    });
+    await flow2.start();
+    await flow2.getOfflineReturnController()?.collect();
+    expect(analyticsEvents).toHaveLength(1);
+    flow2.dispose();
+  });
+
+  it('云端基线加载后补 reconcile（老城 Lv2+ 自动归 COMPLETED），且首城升 2 级异步站内信回来后准确恢复至领奖步骤', async () => {
+    // 场景 A：#41 前 2 级以上老城云端基线存档（tutorialStep=0）晚于进城下载完成 → 自动收敛为 COMPLETED (8)
+    const legacySim = createCitySimState({ level: 3, money: 5_000_000, simTime: 7_200 });
+    legacySim.tutorialStep = 0;
+    const legacyBytes = encodeCitySave(exportCitySave(legacySim)).bytes;
+
+    let resolveCloudDownload: ((bytes: Uint8Array) => void) | undefined;
+    const cloudStorage = {
+      downloadCloudFile: vi.fn(
+        () =>
+          new Promise<Uint8Array>((resolve) => {
+            resolveCloudDownload = resolve;
+          }),
+      ),
+      uploadCloudFile: vi.fn(() => Promise.resolve('cloud-save-1')),
+    };
+
+    const flowA = createStartFlow({
+      client: createMockClient({
+        enter: vi.fn(() =>
+          Promise.resolve(
+            makeEnterResult({
+              state: 'active_city',
+              sessionId: 'sess-legacy',
+              city: makeCity({
+                level: 3,
+                saveFile: 'cloud-legacy-save',
+                needsBaselineRebuild: true,
+                mailVersion: 0,
+              }),
+              playerCityCount: 1,
+            }),
+          ),
+        ),
+      }),
+      storage: createMemoryStorage(),
+      cloudStorage,
+      now: () => BASE_TIME,
+    });
+    await flowA.start();
+    resolveCloudDownload?.(legacyBytes);
+    await vi.waitFor(() => {
+      expect(flowA.getCitySimSession()?.getState().tutorialStep).toBe(8);
+    });
+    expect(flowA.getOnboardingController()?.getViewModel().active).toBe(false);
+    flowA.dispose();
+
+    // 场景 B：首城升 2 级未领奖强退重进（tutorialStep=6, mailVersion=1），站内信异步返回前不误跳过
+    const saveLv2Sim = createCitySimState({ level: 2, money: 3_500_000, simTime: 3_600 });
+    saveLv2Sim.tutorialStep = 6;
+    const saveLv2 = exportCitySave(saveLv2Sim);
+    const binaryMapB = new Map<string, Uint8Array>();
+    const binaryStorage: SaveBinaryStorage = {
+      readLocalBytes: (k) => binaryMapB.get(k)?.slice() ?? null,
+      writeLocalBytes: (k, bytes) => {
+        binaryMapB.set(k, bytes.slice());
+      },
+      removeLocalBytes: (k) => {
+        binaryMapB.delete(k);
+      },
+    };
+    const storageB = createMemoryStorage();
+    const saveMgrB = createSaveManager({
+      cityId: 'p1_1',
+      kvStorage: storageB,
+      binaryStorage,
+      now: () => BASE_TIME,
+    });
+    saveMgrB.saveLocal(saveLv2);
+
+    let resolveMailList: ((res: Awaited<ReturnType<GameClient['listMails']>>) => void) | undefined;
+    const listMails = vi.fn(
+      () =>
+        new Promise<Awaited<ReturnType<GameClient['listMails']>>>((resolve) => {
+          resolveMailList = resolve;
+        }),
+    );
+
+    const flowB = createStartFlow({
+      client: createMockClient({
+        enter: vi.fn(() =>
+          Promise.resolve(
+            makeEnterResult({
+              state: 'active_city',
+              sessionId: 'sess-lv2',
+              city: makeCity({ level: 2, mailVersion: 1 }),
+              playerCityCount: 1,
+            }),
+          ),
+        ),
+        listMails,
+      }),
+      storage: storageB,
+      binaryStorage,
+      now: () => BASE_TIME,
+    });
+    await flowB.start();
+
+    // 站内信尚未返回：保持挂起（tutorialStep 仍为 6 而非误置 8，且不弹遮罩）
+    expect(flowB.getCitySimSession()?.getState().tutorialStep).toBe(6);
+    expect(flowB.getOnboardingController()?.getViewModel().active).toBe(false);
+
+    // 站内信返回含未领 2 级升级奖励 → 自动推进至 CLAIM_LEVEL2_REWARD (7)
+    resolveMailList?.({
+      serverTime: BASE_TIME,
+      mailVersion: 1,
+      pendingCount: 1,
+      unreadNoticeCount: 0,
+      items: [
+        {
+          id: 'mail-lv2-reward',
+          category: 'pending',
+          kind: 'level_reward',
+          payload: { level: 2, money: 500_000 },
+          createdAt: BASE_TIME - 5_000,
+          readAt: null,
+          resolvedAt: null,
+          expiresAt: null,
+          rewardClaimed: false,
+        },
+      ],
+    });
+    await vi.waitFor(() => {
+      expect(flowB.getCitySimSession()?.getState().tutorialStep).toBe(7);
+    });
+    expect(flowB.getOnboardingController()?.getViewModel().active).toBe(true);
+    expect(flowB.getOnboardingController()?.getViewModel().spotlightTarget).toBe('mail_button');
+    flowB.dispose();
+  });
+
+  it('第 2 座城 city.create 幂等重试（alreadyCreated=true, playerCityCount=2）收正税绝不上报 first_tax_received', async () => {
+    const analyticsEvents: {
+      eventName: string;
+      data: Record<string, string | number | boolean>;
+    }[] = [];
+    const flow = createStartFlow({
+      client: createMockClient({
+        enter: vi.fn(() =>
+          Promise.resolve(
+            makeEnterResult({
+              state: 'new',
+              privacyVersion: REQUIRED_PRIVACY_VERSION,
+              playerCityCount: 1,
+            }),
+          ),
+        ),
+        createCity: vi.fn(() =>
+          Promise.resolve({
+            serverTime: BASE_TIME,
+            sessionId: 'sess-city-2',
+            alreadyCreated: true,
+            usedDefaultName: false,
+            playerCityCount: 2,
+            city: makeCity({ cityId: 'p1_2', createdAt: BASE_TIME - 60_000 }),
+          }),
+        ),
+      }),
+      storage: createMemoryStorage(),
+      getAppEnvVersion: () => 'release',
+      reportAnalyticsEvent: (eventName, data) => {
+        analyticsEvents.push({ eventName, data });
+      },
+      now: () => BASE_TIME,
+    });
+
+    await flow.start();
+    flow.confirmSlot();
+    flow.setInputText('第二座城');
+    await flow.submitName();
+
+    const sync = flow.getSyncController();
+    expect(sync).not.toBeNull();
+    sync?.recordLocalTaxAccrual({
+      moneyDelta: 600,
+      taxByClass: { residential: 400, commercial: 0, industrial: 200, agricultural: 0 },
+    });
+    expect(analyticsEvents).toEqual([]);
+    expect(flow.getCitySimSession()?.getState().firstTaxReported).toBe(false);
     flow.dispose();
   });
 });

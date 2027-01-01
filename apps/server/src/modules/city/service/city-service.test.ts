@@ -690,4 +690,71 @@ describe('城市服务：取名校验、并发开新城事务、双设备会话�
       1,
     );
   });
+
+  it('第 2 座城 city.create 及幂等重试（alreadyCreated=true）均返回准确 playerCityCount=2', async () => {
+    const nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs });
+    const first = await enterAgreeAndPreview(server, 'openid-second-city');
+
+    const c1 = await server.call(
+      {
+        action: 'city.create',
+        protocolVersion: PROTOCOL_VERSION,
+        slotId: first.slotId,
+        name: '第一城',
+      },
+      'openid-second-city',
+    );
+    expect(c1.ok).toBe(true);
+    if (!c1.ok) return;
+    const d1 = cityCreateResultSchema.parse(c1.data);
+    expect(d1.alreadyCreated).toBe(false);
+    expect(d1.playerCityCount).toBe(1);
+
+    // 结束第 1 座城后开第 2 座城
+    simulateCityEndedToHistory(
+      server,
+      { playerId: first.playerId, cityId: d1.city.cityId, slotId: first.slotId },
+      nowMs + 100_000,
+    );
+    const secondPreviewRes = await server.call(
+      { action: 'slot.preview', protocolVersion: PROTOCOL_VERSION },
+      'openid-second-city',
+    );
+    expect(secondPreviewRes.ok).toBe(true);
+    if (!secondPreviewRes.ok) return;
+    const secondSlotId = slotPreviewResultSchema.parse(secondPreviewRes.data).current.slotId;
+
+    const c2 = await server.call(
+      {
+        action: 'city.create',
+        protocolVersion: PROTOCOL_VERSION,
+        slotId: secondSlotId,
+        name: '第二城',
+      },
+      'openid-second-city',
+    );
+    expect(c2.ok).toBe(true);
+    if (!c2.ok) return;
+    const d2 = cityCreateResultSchema.parse(c2.data);
+    expect(d2.alreadyCreated).toBe(false);
+    expect(d2.playerCityCount).toBe(2);
+
+    // 幂等重试第 2 座城 city.create → alreadyCreated=true 且 playerCityCount 仍为 2
+    const c2Retry = await server.call(
+      {
+        action: 'city.create',
+        protocolVersion: PROTOCOL_VERSION,
+        slotId: secondSlotId,
+        name: '第二城',
+      },
+      'openid-second-city',
+    );
+    expect(c2Retry.ok).toBe(true);
+    if (!c2Retry.ok) return;
+    const d2Retry = cityCreateResultSchema.parse(c2Retry.data);
+    expect(d2Retry.alreadyCreated).toBe(true);
+    expect(d2Retry.city.cityId).toBe(d2.city.cityId);
+    expect(d2Retry.playerCityCount).toBe(2);
+  });
 });

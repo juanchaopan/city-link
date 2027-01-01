@@ -83,6 +83,7 @@ export interface BubbleOverlayOptions {
 export interface BubbleOverlayHandle {
   readonly view: Container;
   updateAnchor(screenX: number, screenY: number): BubblePlacement;
+  getPlacement(): BubblePlacement;
   isOutOfView(): boolean;
   step(deltaMs: number): void;
   destroy(): void;
@@ -352,6 +353,7 @@ export function createBubbleOverlay(options: BubbleOverlayOptions): BubbleOverla
   const transition = createFadeScaleTransition(card, Boolean(options.instant));
   let outOfView = false;
   let notifiedOutOfView = false;
+  let lastPlacement: BubblePlacement;
 
   const applyAnchor = (screenX: number, screenY: number, notify: boolean): BubblePlacement => {
     const placement = computeBubblePosition(
@@ -361,6 +363,7 @@ export function createBubbleOverlay(options: BubbleOverlayOptions): BubbleOverla
       safeTop,
       clearance?.(),
     );
+    lastPlacement = placement;
     outOfView = placement.outOfView;
     if (placement.outOfView) {
       view.visible = false;
@@ -383,6 +386,9 @@ export function createBubbleOverlay(options: BubbleOverlayOptions): BubbleOverla
     view,
     updateAnchor(screenX, screenY) {
       return applyAnchor(screenX, screenY, true);
+    },
+    getPlacement() {
+      return lastPlacement;
     },
     isOutOfView() {
       return outOfView;

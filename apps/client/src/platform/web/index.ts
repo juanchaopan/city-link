@@ -1,5 +1,8 @@
 import type { NotifyTemplate } from '@city-link/protocol';
 import {
+  type AnalyticsEventData,
+  type AnalyticsEventRecord,
+  type AppEnvVersion,
   type BinaryStorage,
   type CallGame,
   type CloudFileDownloader,
@@ -83,8 +86,35 @@ export function createWebInviteBridge(initialCode?: string | null): WebInviteBri
   };
 }
 
+/** 网页端可注入的分析事件内存队列桥（供开发调试与单测断言）。 */
+export interface WebAnalyticsBridge {
+  record(record: AnalyticsEventRecord): void;
+  getEvents(): readonly AnalyticsEventRecord[];
+  clear(): void;
+}
+
+/** 创建网页端分析事件内存队列桥。 */
+export function createWebAnalyticsBridge(): WebAnalyticsBridge {
+  const events: AnalyticsEventRecord[] = [];
+  return {
+    record(record) {
+      events.push({ ...record, data: { ...record.data } });
+    },
+    getEvents: () => events.slice(),
+    clear() {
+      events.length = 0;
+    },
+  };
+}
+
 /** 网页端可选云存储与版本更新适配选项（便于内存后端和单测注入）。 */
 export interface WebPlatformOptions {
+  /** 网页端运行版本类型覆写（默认 `'web'`）。 */
+  envVersion?: AppEnvVersion;
+  /** 网页开发/测试可注入的分析事件内存队列桥。 */
+  analyticsBridge?: WebAnalyticsBridge;
+  /** 网页端分析事件上报回调（便于单测与调试监听）。 */
+  onAnalyticsEvent?: (record: AnalyticsEventRecord) => void;
   uploadCloudFile?: (cloudPath: string, bytes: Uint8Array) => Promise<string>;
   downloadCloudFile?: (fileIdOrPath: string) => Promise<Uint8Array | null>;
   /** 网页端 HTTP(S) 临时链接下载实现（默认走 fetch）。 */
@@ -732,6 +762,26 @@ function createWebMessagingAndAdMethods(
   };
 }
 
+function createWebAnalyticsMethods(
+  options?: WebPlatformOptions,
+): Pick<Platform, 'getAppEnvVersion' | 'reportAnalyticsEvent'> {
+  const envVersion: AppEnvVersion = options?.envVersion ?? 'web';
+  const bridge = options?.analyticsBridge ?? createWebAnalyticsBridge();
+
+  return {
+    getAppEnvVersion: () => envVersion,
+    reportAnalyticsEvent(eventName: string, data: AnalyticsEventData) {
+      const record: AnalyticsEventRecord = {
+        eventName,
+        data: { ...data },
+        timestamp: Date.now(),
+      };
+      bridge.record(record);
+      options?.onAnalyticsEvent?.(record);
+    },
+  };
+}
+
 export function createWebPlatform(
   canvas: HTMLCanvasElement,
   callGame: CallGame,
@@ -777,6 +827,7 @@ export function createWebPlatform(
     dismissTextInput: textInput.dismissTextInput,
     onNeedPrivacyAuthorization: () => () => undefined,
     ...createWebMessagingAndAdMethods(options),
+    ...createWebAnalyticsMethods(options),
     now: () => Date.now(),
     monotonicNow: () => performance.now(),
     connectInput: () => undefined,

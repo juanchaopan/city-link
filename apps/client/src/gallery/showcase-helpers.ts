@@ -35,6 +35,7 @@ export function createStaticMailController(vm: MailViewModel): MailController {
   return {
     store,
     getMailViewModel: () => store.get(),
+    hasLoadedServerMails: () => true,
     observeMailVersion: () => Promise.resolve(),
     notifyOnline: () => Promise.resolve(),
     openMailbox: () => Promise.resolve(),

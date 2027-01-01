@@ -81,6 +81,7 @@ export interface IdentityRepository {
   createPlayerWithOpenid(openidHash: string, player: PlayerDoc): Promise<CreatePlayerResult>;
   updateLastOnlineAt(playerId: string, lastOnlineAt: number): Promise<void>;
   updatePrivacyAgreement(playerId: string, version: number, agreedAt: number): Promise<void>;
+  markConnectGuideDone(playerId: string): Promise<void>;
   updatePlayerProfile(input: UpdatePlayerProfileInput): Promise<PlayerDoc | null>;
   beginAccountDeleteTransaction(
     input: BeginAccountDeleteTxInput,

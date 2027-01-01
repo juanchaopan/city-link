@@ -50,6 +50,7 @@ function createControllerGetters(
     getNotifySubscribeController: () => controller.getNotifySubscribeController(),
     getRewardedAdController: () => controller.getRewardedAdController(),
     getOfflineReturnController: () => controller.getOfflineReturnController() ?? undefined,
+    getOnboardingController: () => controller.getOnboardingController() ?? undefined,
     getMyCityController: () => controller.getMyCityController(),
     getSocialMapController: () => controller.getSocialMapController(),
     getClientSettingsStore: () => settingsStore,
@@ -212,6 +213,10 @@ function createAppController(platform: Platform): StartFlowController {
     getLaunchInviteCode: () => platform.getLaunchInviteCode(),
     onReceiveInviteCode: (listener) => platform.onReceiveInviteCode(listener),
     shareInviteCard: (options) => platform.shareInviteCard(options),
+    getAppEnvVersion: () => platform.getAppEnvVersion(),
+    reportAnalyticsEvent: (eventName, data) => {
+      platform.reportAnalyticsEvent(eventName, data);
+    },
     applyAppUpdate: () => {
       platform.applyAppUpdate();
     },

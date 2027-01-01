@@ -14,6 +14,7 @@ import {
   MIN_PROTOCOL_VERSION,
   requestEnvelopeSchema,
   REQUIRED_PRIVACY_VERSION,
+  type SessionResumeResult,
   type SlotPreviewResult,
 } from '@city-link/protocol';
 import type { CityService } from '../modules/city';
@@ -244,6 +245,7 @@ function buildEnterBase(
     newPlayerPaused: boolean;
     syncIntervalSec: number;
     maintenance: MaintenanceStatus;
+    tutorialEnabled: boolean;
   },
 ) {
   return {
@@ -259,6 +261,8 @@ function buildEnterBase(
     newPlayerPaused: params.newPlayerPaused,
     syncIntervalSec: params.syncIntervalSec,
     maintenance: params.maintenance,
+    guideConnectDone: player.guide_connect_done,
+    tutorialEnabled: params.tutorialEnabled,
   };
 }
 
@@ -306,16 +310,19 @@ async function handleEnter(
   services: Services,
   maintenance: MaintenanceStatus,
 ): Promise<EnterResult> {
-  const [{ player, serverTime }, newPlayerPaused, syncIntervalSec] = await Promise.all([
-    services.identity.resolveOrCreatePlayer(openid),
-    services.ops.isNewPlayerPaused(),
-    services.ops.getSyncIntervalSec(),
-  ]);
+  const [{ player, serverTime }, newPlayerPaused, syncIntervalSec, tutorialEnabled] =
+    await Promise.all([
+      services.identity.resolveOrCreatePlayer(openid),
+      services.ops.isNewPlayerPaused(),
+      services.ops.getSyncIntervalSec(),
+      services.ops.isTutorialEnabled(),
+    ]);
   const base = buildEnterBase(player, serverTime, {
     configVersion: services.ops.getConfigVersion(),
     newPlayerPaused,
     syncIntervalSec,
     maintenance,
+    tutorialEnabled,
   });
   if (player.status !== 'active') {
     const adRuntime = await services.trade.getAdRuntime({ playerId: player.id });
@@ -439,13 +446,21 @@ async function handleSessionResumeAction(
   request: Extract<GameRequest, { action: 'session.resume' }>,
   player: PlayerDoc,
   services: Services,
-) {
-  return services.city.resumeSession({
-    player,
-    cityId: request.cityId,
-    sessionId: request.sessionId,
-    forceTakeover: request.forceTakeover,
-  });
+): Promise<SessionResumeResult> {
+  const [result, tutorialEnabled] = await Promise.all([
+    services.city.resumeSession({
+      player,
+      cityId: request.cityId,
+      sessionId: request.sessionId,
+      forceTakeover: request.forceTakeover,
+    }),
+    services.ops.isTutorialEnabled(),
+  ]);
+  return {
+    ...result,
+    guideConnectDone: player.guide_connect_done,
+    tutorialEnabled,
+  };
 }
 
 async function handleCityScopedAction(
@@ -719,6 +734,8 @@ async function routeAuthenticatedAction(
     case 'slot.preview':
     case 'slot.select':
       return handleSlotAction(request, caller.openid, services);
+    case 'account.completeConnectGuide':
+      return services.identity.completeConnectGuide(caller.openid);
     default:
       return handleCityScopedAction(request, caller, services, maintenance);
   }
