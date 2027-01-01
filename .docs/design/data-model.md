@@ -427,6 +427,8 @@ building 的字段：
 | player | 自动编号 | `(status)`、`(last_online_at)` |
 | player_openid | openid 加盐的哈希 | |
 | slot_offer | 自动编号 | `(player_id, expires_at)`、`(slot_id)` |
+| invitation | `code`（12 位 URL 安全短码） | `(inviter_player_id, expires_at)`、`(target_slot_id)` |
+| friendship | `player_a_player_b`（`player_a < player_b`） | `(player_a, status)`、`(player_b, status)` |
 | region | `country_id_seq` | `(state, next_settle_at)`、`(country_id, seq)` |
 | slot | `region_id_seq` | `(free, order_key)`、`(region_id, city_id)` |
 | city | 玩家编号_序号 | `(player_id)`、`(bankrupt_deadline)`、`(slot_id)` |
@@ -442,8 +444,8 @@ building 的字段：
 | national_demand | `country_id_game_date` | |
 | city_inbox | `city_id` | |
 | job_queue | `kind_key` | `(state, lease_until)` |
-| mail | 线头信 `border_pair编号_侧_kind`；入住信 `move_in_城市编号_邻居城市编号`；其余自动 | `(player_id, category, created_at)` |
+| mail | 线头信 `border_pair编号_侧_kind`；入住信 `move_in_城市编号_邻居城市编号`；好友申请信 `friend_req_申请人_目标人`；其余自动 | `(player_id, category, created_at)` |
 | sync_audit | `city_id_game_date` | |
 | ops_switch | `key` | |
 
-Last changed: #39 (2026-12-30)
+Last changed: #40 (2026-12-31)
