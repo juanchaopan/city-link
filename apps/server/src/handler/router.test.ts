@@ -1371,16 +1371,16 @@ describe('入口路由与滑窗限流、维护模式', () => {
       });
     const handle = createRouter(services);
 
-    // v13 客户端低于 MIN_PROTOCOL_VERSION（14），直接返回 CLIENT_OUTDATED
-    const enterV13 = await handle({ action: 'enter', protocolVersion: 13 }, caller);
-    expect(enterV13).toEqual({
+    // v14 客户端低于 MIN_PROTOCOL_VERSION（15），直接返回 CLIENT_OUTDATED
+    const enterV14 = await handle({ action: 'enter', protocolVersion: 14 }, caller);
+    expect(enterV14).toEqual({
       ok: false,
       code: 'CLIENT_OUTDATED',
       requestId: caller.requestId,
     });
 
-    // v14 / v15 客户端：完整保留 violated 状态
-    for (const protocolVersion of [14, 15] as const) {
+    // v15 / v16 客户端：完整保留 violated 状态
+    for (const protocolVersion of [15, 16] as const) {
       const enterRes = await handle({ action: 'enter', protocolVersion }, caller);
       expect(enterRes).toMatchObject({
         ok: true,

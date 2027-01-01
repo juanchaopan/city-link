@@ -719,6 +719,8 @@ async function routeAuthenticatedAction(
     case 'slot.preview':
     case 'slot.select':
       return handleSlotAction(request, caller.openid, services);
+    case 'account.completeConnectGuide':
+      throw new AppError('NOT_FOUND', 'account.completeConnectGuide 暂未开放');
     default:
       return handleCityScopedAction(request, caller, services, maintenance);
   }

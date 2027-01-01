@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
+  accountCompleteConnectGuideRequestSchema,
+  accountCompleteConnectGuideResultSchema,
   activeCityBootstrapSchema,
   cityCreateResultSchema,
   enterResultSchema,
@@ -146,42 +148,42 @@ function buildSlotPreviewResult(): SlotPreviewResult {
   };
 }
 
-describe('游戏协议 v15', () => {
-  it('协议版本为 15、最低兼容版本为 14、隐私版本为 1，接受 v14/v15 并拒绝 v13/v16', () => {
-    expect(PROTOCOL_VERSION).toBe(15);
-    expect(MIN_PROTOCOL_VERSION).toBe(14);
+describe('游戏协议 v16', () => {
+  it('协议版本为 16、最低兼容版本为 15、隐私版本为 1，接受 v15/v16 并拒绝 v14/v17', () => {
+    expect(PROTOCOL_VERSION).toBe(16);
+    expect(MIN_PROTOCOL_VERSION).toBe(15);
     expect(REQUIRED_PRIVACY_VERSION).toBe(1);
     expect(PROTOCOL_VERSION).toBeGreaterThanOrEqual(MIN_PROTOCOL_VERSION);
 
-    expect(isSupportedProtocolVersion(14)).toBe(true);
     expect(isSupportedProtocolVersion(15)).toBe(true);
-    expect(isSupportedProtocolVersion(13)).toBe(false);
-    expect(isSupportedProtocolVersion(16)).toBe(false);
+    expect(isSupportedProtocolVersion(16)).toBe(true);
+    expect(isSupportedProtocolVersion(14)).toBe(false);
+    expect(isSupportedProtocolVersion(17)).toBe(false);
     expect(isSupportedProtocolVersion(-1)).toBe(false);
-    expect(isSupportedProtocolVersion(14.5)).toBe(false);
+    expect(isSupportedProtocolVersion(15.5)).toBe(false);
 
-    const legacyV14Ping = { action: 'ping', protocolVersion: 14 };
-    const legacyV14Enter = { action: 'enter', protocolVersion: 14 };
-    const legacyV14CreditList = {
+    const legacyV15Ping = { action: 'ping', protocolVersion: 15 };
+    const legacyV15Enter = { action: 'enter', protocolVersion: 15 };
+    const legacyV15CreditList = {
       action: 'credit.list',
-      protocolVersion: 14,
+      protocolVersion: 15,
       cityId: 'p_1_1',
       afterSeq: 0,
     };
-    expect(gameRequestSchema.parse(legacyV14Ping)).toEqual(legacyV14Ping);
-    expect(gameRequestSchema.parse(legacyV14Enter)).toEqual(legacyV14Enter);
-    expect(gameRequestSchema.parse(legacyV14CreditList)).toEqual(legacyV14CreditList);
+    expect(gameRequestSchema.parse(legacyV15Ping)).toEqual(legacyV15Ping);
+    expect(gameRequestSchema.parse(legacyV15Enter)).toEqual(legacyV15Enter);
+    expect(gameRequestSchema.parse(legacyV15CreditList)).toEqual(legacyV15CreditList);
 
-    const outdatedV13Envelope = requestEnvelopeSchema.parse({
+    const outdatedV14Envelope = requestEnvelopeSchema.parse({
       action: 'ping',
-      protocolVersion: 13,
+      protocolVersion: 14,
     });
-    expect(outdatedV13Envelope.protocolVersion).toBeLessThan(MIN_PROTOCOL_VERSION);
-    expect(isSupportedProtocolVersion(outdatedV13Envelope.protocolVersion)).toBe(false);
+    expect(outdatedV14Envelope.protocolVersion).toBeLessThan(MIN_PROTOCOL_VERSION);
+    expect(isSupportedProtocolVersion(outdatedV14Envelope.protocolVersion)).toBe(false);
 
-    const futureV16Envelope = requestEnvelopeSchema.parse({ action: 'ping', protocolVersion: 16 });
-    expect(futureV16Envelope.protocolVersion).toBeGreaterThan(PROTOCOL_VERSION);
-    expect(isSupportedProtocolVersion(futureV16Envelope.protocolVersion)).toBe(false);
+    const futureV17Envelope = requestEnvelopeSchema.parse({ action: 'ping', protocolVersion: 17 });
+    expect(futureV17Envelope.protocolVersion).toBeGreaterThan(PROTOCOL_VERSION);
+    expect(isSupportedProtocolVersion(futureV17Envelope.protocolVersion)).toBe(false);
 
     expect(requestEnvelopeSchema.safeParse({ action: 'ping', protocolVersion: -1 }).success).toBe(
       false,
@@ -241,7 +243,7 @@ describe('游戏协议 v15', () => {
     }
   });
 
-  it('校验 35 个动作的合法请求', () => {
+  it('校验 36 个动作的合法请求', () => {
     const validRequests = [
       { protocolVersion: PROTOCOL_VERSION, action: 'ping' },
       { protocolVersion: PROTOCOL_VERSION, action: 'enter' },
@@ -408,6 +410,10 @@ describe('游戏协议 v15', () => {
       },
       {
         protocolVersion: PROTOCOL_VERSION,
+        action: 'account.completeConnectGuide',
+      },
+      {
+        protocolVersion: PROTOCOL_VERSION,
         action: 'world.regionMap',
       },
       {
@@ -442,8 +448,8 @@ describe('游戏协议 v15', () => {
       },
     ];
 
-    expect(new Set(validRequests.map(({ action }) => action)).size).toBe(35);
-    expect(gameRequestSchema.options).toHaveLength(35);
+    expect(new Set(validRequests.map(({ action }) => action)).size).toBe(36);
+    expect(gameRequestSchema.options).toHaveLength(36);
     for (const request of validRequests) {
       expect(gameRequestSchema.parse(request)).toEqual(request);
     }
@@ -524,6 +530,11 @@ describe('游戏协议 v15', () => {
         action: 'city.neighbors',
         protocolVersion: PROTOCOL_VERSION,
         cityId: 'c'.repeat(129),
+      },
+      {
+        action: 'account.completeConnectGuide',
+        protocolVersion: PROTOCOL_VERSION,
+        extra: true,
       },
     ];
 
@@ -725,9 +736,40 @@ describe('游戏协议 v15', () => {
       city: buildCityBootstrap(),
       syncIntervalSec: 120,
       maintenance: { active: false },
+      guideConnectDone: true,
+      tutorialEnabled: false,
     };
     expect(sessionResumeResultSchema.parse(resumedLight)).toEqual(resumedLight);
     expect(sessionResumeResultSchema.parse(resumedTakeover)).toEqual(resumedTakeover);
+    expect(
+      sessionResumeResultSchema.safeParse({ ...resumedLight, guideConnectDone: 'yes' }).success,
+    ).toBe(false);
+    expect(
+      sessionResumeResultSchema.safeParse({ ...resumedLight, tutorialEnabled: 1 }).success,
+    ).toBe(false);
+
+    const completeGuideReq = {
+      protocolVersion: PROTOCOL_VERSION,
+      action: 'account.completeConnectGuide' as const,
+    };
+    expect(accountCompleteConnectGuideRequestSchema.parse(completeGuideReq)).toEqual(
+      completeGuideReq,
+    );
+    expect(
+      accountCompleteConnectGuideRequestSchema.safeParse({ ...completeGuideReq, playerId: 'p_1' })
+        .success,
+    ).toBe(false);
+
+    const completeGuideRes = { serverTime: 1_700_000_000_000, guideConnectDone: true as const };
+    expect(accountCompleteConnectGuideResultSchema.parse(completeGuideRes)).toEqual(
+      completeGuideRes,
+    );
+    expect(
+      accountCompleteConnectGuideResultSchema.safeParse({
+        serverTime: 1_700_000_000_000,
+        guideConnectDone: false,
+      }).success,
+    ).toBe(false);
   });
 
   it('区分成功和失败响应（含维护预计时间）并从入口重导出名称工具与常量', () => {
