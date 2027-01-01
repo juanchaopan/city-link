@@ -28,7 +28,15 @@ export const REGION_TILE_H = 44;
 
 const CITY_HIT_SIZE = Math.max(size.minTouch, 48);
 const PLUS_RADIUS = 16;
-const HOLD_RADIUS = 17;
+const HOLD_RADIUS = 14;
+const HOLD_CENTER_OFFSET_Y = -5;
+const HOLD_PILL_FONT_SIZE = fontSize.xs - 2;
+const HOLD_PILL_HEIGHT = 15;
+const HOLD_PILL_PAD_X = 8;
+const HOLD_PILL_GAP = 1;
+const HOLD_LIMIT_TAG_HEIGHT = 20;
+const HOLD_LIMIT_TAG_OFFSET_X = -6;
+const HOLD_LIMIT_TAG_GAP = 3;
 
 export interface IsoPoint {
   readonly x: number;
@@ -319,7 +327,27 @@ function createCityNameTag(name: string, isSelf: boolean): Container {
   return tag;
 }
 
-function createCitySlotButton(params: {
+/** 在地形层按等距前后顺序绘制本城金框与各城市小天际线建筑群。 */
+function drawRegionCitySkylines(g: Graphics, slots: readonly RegionMapSlot[]): void {
+  for (const slot of slots) {
+    if (!slot.city || !slot.isSelf) continue;
+    const center = slotToIso(slot.x, slot.y);
+    g.poly(diamondCorners(center, REGION_TILE_W / 2 - 2, REGION_TILE_H / 2 - 1)).stroke({
+      color: color.goldBright,
+      width: 3,
+    });
+  }
+  const citySlots = slots
+    .filter((slot) => slot.city !== undefined)
+    .sort((a, b) => a.x + a.y - (b.x + b.y));
+  for (const slot of citySlots) {
+    if (!slot.city) continue;
+    const center = slotToIso(slot.x, slot.y);
+    drawMiniCitySkyline(g, center.x, center.y + 2, slot.city.level, slot.isSelf);
+  }
+}
+
+function createCitySlotBadge(params: {
   readonly slot: RegionMapSlot;
   readonly center: IsoPoint;
   readonly nowMs: number;
@@ -330,15 +358,6 @@ function createCitySlotButton(params: {
   if (!city) return new Container();
 
   const visual = new Container();
-  const g = new Graphics();
-  if (slot.isSelf) {
-    g.poly(diamondCorners({ x: 0, y: 0 }, REGION_TILE_W / 2 - 2, REGION_TILE_H / 2 - 1)).stroke({
-      color: color.goldBright,
-      width: 3,
-    });
-  }
-  drawMiniCitySkyline(g, 0, 2, city.level, slot.isSelf);
-  visual.addChild(g);
 
   if (city.friendStatus === 'accepted' && !slot.isSelf) {
     const avatar = createSystemAvatarBadge(city.avatarId, 11);
@@ -444,23 +463,24 @@ function createHoldSlotMarker(params: {
   const { slotId, center, isCrossRegion, isSelfHold, expiresAt, nowMs, onTapHold } = params;
   const visual = new Container();
   const r = HOLD_RADIUS;
+  const cy = HOLD_CENTER_OFFSET_Y;
   const g = new Graphics();
-  g.circle(0, 2, r).fill({ color: color.scrim, alpha: 0.24 });
-  g.circle(0, 0, r)
+  g.circle(0, cy + 2, r).fill({ color: color.scrim, alpha: 0.24 });
+  g.circle(0, cy, r)
     .fill(color.grayLight)
     .stroke({ color: isSelfHold ? color.gold : color.grayBorder, width: 2 });
   // 灰色人形占位轮廓（对方未进游戏，不画动物头像）
-  g.circle(0, -4.5, 4.8).fill(color.gray);
-  g.roundRect(-8, 1.5, 16, 9, 5).fill(color.gray);
+  g.circle(0, cy - 3.5, 4).fill(color.gray);
+  g.roundRect(-6.5, cy + 1.5, 13, 7.5, 4).fill(color.gray);
   visual.addChild(g);
 
   const remText = createText(
     formatInviteRemainingTime(expiresAt, nowMs),
-    { fill: color.textPrimary, fontSize: fontSize.xs, fontWeight: 'bold' },
+    { fill: color.textPrimary, fontSize: HOLD_PILL_FONT_SIZE, fontWeight: 'bold' },
     false,
   );
-  const pillW = Math.ceil(remText.width) + 12;
-  const pillH = 18;
+  const pillW = Math.ceil(remText.width) + HOLD_PILL_PAD_X;
+  const pillH = HOLD_PILL_HEIGHT;
   const pill = new Container();
   pill.label = `region-hold-remaining-${slotId}`;
   pill.addChild(
@@ -472,7 +492,7 @@ function createHoldSlotMarker(params: {
   remText.anchor.set(0.5, 0.5);
   remText.position.set(0, pillH / 2);
   pill.addChild(remText);
-  pill.position.set(0, r + 3);
+  pill.position.set(0, cy + r + HOLD_PILL_GAP);
   visual.addChild(pill);
 
   if (!isSelfHold) {
@@ -511,11 +531,11 @@ function createHoldLimitTag(activeCount: number, maxCount: number): Container {
   tag.label = 'region-hold-limit-tag';
   const label = createText(
     `${String(activeCount)}/${String(maxCount)}`,
-    { fill: color.textPrimary, fontSize: fontSize.caption, fontWeight: 'bold' },
+    { fill: color.textPrimary, fontSize: fontSize.xs, fontWeight: 'bold' },
     false,
   );
-  const w = Math.ceil(label.width) + 16;
-  const h = 24;
+  const w = Math.ceil(label.width) + 14;
+  const h = HOLD_LIMIT_TAG_HEIGHT;
   tag.addChild(
     new Graphics()
       .roundRect(-w / 2, 0, w, h, h / 2)
@@ -529,7 +549,7 @@ function createHoldLimitTag(activeCount: number, maxCount: number): Container {
 }
 
 function appendSlotMarkers(
-  world: Container,
+  badgeLayer: Container,
   opts: RegionMapWorldBuildOptions,
   positions: Map<string, IsoPoint>,
 ): void {
@@ -540,9 +560,9 @@ function appendSlotMarkers(
     const center = slotToIso(slot.x, slot.y);
     positions.set(slot.slotId, center);
     if (slot.city) {
-      world.addChild(createCitySlotButton({ slot, center, nowMs, onTapCity }));
+      badgeLayer.addChild(createCitySlotBadge({ slot, center, nowMs, onTapCity }));
     } else if (slot.inviteHold) {
-      world.addChild(
+      badgeLayer.addChild(
         createHoldSlotMarker({
           slotId: slot.slotId,
           center,
@@ -554,7 +574,7 @@ function appendSlotMarkers(
         }),
       );
     } else if (slot.canInvite) {
-      world.addChild(
+      badgeLayer.addChild(
         createPlusSlotButton({
           slotId: slot.slotId,
           center,
@@ -570,7 +590,7 @@ function appendSlotMarkers(
 }
 
 function appendCrossRegionMarkers(
-  world: Container,
+  badgeLayer: Container,
   opts: RegionMapWorldBuildOptions,
   positions: Map<string, IsoPoint>,
 ): void {
@@ -581,7 +601,7 @@ function appendCrossRegionMarkers(
     const center = slotToIso(gx, gy);
     positions.set(cross.slotId, center);
     if (cross.inviteHold) {
-      world.addChild(
+      badgeLayer.addChild(
         createHoldSlotMarker({
           slotId: cross.slotId,
           center,
@@ -593,7 +613,7 @@ function appendCrossRegionMarkers(
         }),
       );
     } else if (cross.canInvite) {
-      world.addChild(
+      badgeLayer.addChild(
         createPlusSlotButton({
           slotId: cross.slotId,
           center,
@@ -619,22 +639,35 @@ export function buildRegionMapWorld(opts: RegionMapWorldBuildOptions): {
   const { regionMap } = opts;
   const slotsById = new Map(regionMap.slots.map((s) => [s.slotId, s] as const));
 
+  // 底层：底图地皮、双向连线、本城金框与所有城市建筑天际线
+  const terrainLayer = new Container();
+  terrainLayer.label = 'region-map-terrain-layer';
   const baseG = new Graphics();
   drawRegionTiles(baseG, regionMap);
   drawRegionLinks(baseG, slotsById, regionMap.links, regionMap.slots);
-  world.addChild(baseG);
+  const skylineG = new Graphics();
+  skylineG.label = 'region-map-skylines';
+  drawRegionCitySkylines(skylineG, regionMap.slots);
+  terrainLayer.addChild(baseG, skylineG);
 
-  appendSlotMarkers(world, opts, positions);
-  appendCrossRegionMarkers(world, opts, positions);
+  // 顶层：城市名牌、好友角标、保护期嫩芽、空位“＋”、留位占位及 3/3 提示胶囊
+  const badgeLayer = new Container();
+  badgeLayer.label = 'region-map-badge-layer';
+  appendSlotMarkers(badgeLayer, opts, positions);
+  appendCrossRegionMarkers(badgeLayer, opts, positions);
 
   if (opts.holdLimitHintVisible) {
     const fallbackPlus = regionMap.slots.find((s) => s.canInvite && !s.inviteHold && !s.city);
     const anchorPos = (opts.lastLimitSlotId ? positions.get(opts.lastLimitSlotId) : undefined) ??
       (fallbackPlus ? positions.get(fallbackPlus.slotId) : { x: 0, y: 0 }) ?? { x: 0, y: 0 };
     const limitTag = createHoldLimitTag(regionMap.activeHoldCount, regionMap.maxHoldCount);
-    limitTag.position.set(anchorPos.x, anchorPos.y + PLUS_RADIUS + 4);
-    world.addChild(limitTag);
+    limitTag.position.set(
+      anchorPos.x + HOLD_LIMIT_TAG_OFFSET_X,
+      anchorPos.y - PLUS_RADIUS - HOLD_LIMIT_TAG_HEIGHT - HOLD_LIMIT_TAG_GAP,
+    );
+    badgeLayer.addChild(limitTag);
   }
 
+  world.addChild(terrainLayer, badgeLayer);
   return { world, slotPositions: positions };
 }

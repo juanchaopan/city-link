@@ -537,7 +537,24 @@ describe('I1 / I1b 地区地图界面与交互', () => {
     expect(texts).toContain('3/3');
     expect(texts).toContain('再次分享卡片');
     expect(findByLabel(screen.view, 'region-slot-invite-s_0_0')).toBeNull();
-    expect(findByLabel(screen.view, 'region-hold-limit-tag')).not.toBeNull();
+    const limitTag = findByLabel(screen.view, 'region-hold-limit-tag');
+    expect(limitTag).not.toBeNull();
+
+    // 验证地区地图底层（地皮/天际线）与顶层（名牌/占位/3/3 胶囊）分离且 3/3 位于 + 按钮左上方最顶层
+    const world = findByLabel(screen.view, 'region-map-world');
+    const terrainLayer = findByLabel(screen.view, 'region-map-terrain-layer');
+    const badgeLayer = findByLabel(screen.view, 'region-map-badge-layer');
+    const plusBtn = findByLabel(screen.view, 'region-slot-invite-s_2_2');
+    expect(world).not.toBeNull();
+    expect(terrainLayer).not.toBeNull();
+    expect(badgeLayer).not.toBeNull();
+    expect(plusBtn).not.toBeNull();
+    if (world && terrainLayer && badgeLayer && limitTag && plusBtn) {
+      expect(world.children.indexOf(terrainLayer)).toBeLessThan(world.children.indexOf(badgeLayer));
+      expect(badgeLayer.children[badgeLayer.children.length - 1]).toBe(limitTag);
+      expect(limitTag.x).toBeLessThan(plusBtn.x);
+      expect(limitTag.y).toBeLessThan(plusBtn.y);
+    }
 
     pressButton(findByLabel(screen.view, 'region-hold-reshare-btn') as ButtonContainer | null);
     expect(onInviteSlot).toHaveBeenCalledWith('s_0_0');
@@ -658,6 +675,28 @@ describe('I2 全国地图整屏', () => {
     const calloutTexts = callout ? collectTexts(callout) : [];
     expect(calloutTexts).toContain('松原地区');
     expect(calloutTexts).toContain('寒冷 · 16 座城');
+
+    // 验证全国地图图层顺序：海域 → 地区底色 → 河网 → 边界/金边 → 口岸菱形 → 地区名与气候图标 → 点击小签
+    const world = findByLabel(screen.view, 'country-map-world');
+    expect(world).not.toBeNull();
+    if (world) {
+      const layerIndex = (label: string) =>
+        world.children.findIndex((child) => child.label === label);
+      const seaIdx = layerIndex('country-map-sea');
+      const fillsIdx = layerIndex('country-map-region-fills');
+      const riversIdx = layerIndex('country-map-rivers');
+      const bordersIdx = layerIndex('country-map-borders');
+      const gatewaysIdx = layerIndex('country-map-gateways');
+      const labelsIdx = layerIndex('country-map-region-labels');
+      const calloutIdx = layerIndex('country-region-callout');
+      expect(seaIdx).toBeGreaterThanOrEqual(0);
+      expect(seaIdx).toBeLessThan(fillsIdx);
+      expect(fillsIdx).toBeLessThan(riversIdx);
+      expect(riversIdx).toBeLessThan(bordersIdx);
+      expect(bordersIdx).toBeLessThan(gatewaysIdx);
+      expect(gatewaysIdx).toBeLessThan(labelsIdx);
+      expect(labelsIdx).toBeLessThan(calloutIdx);
+    }
 
     pressButton(findByLabel(screen.view, 'country-region-r-2') as ButtonContainer | null);
     expect(onSelectRegion).toHaveBeenCalledWith(null);

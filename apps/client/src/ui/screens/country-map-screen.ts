@@ -37,6 +37,9 @@ const COUNTRY_BG_COLOR = 0xd6c69e;
 const COUNTRY_SEA_COLOR = 0x56aedc;
 const REGION_CELL_W = 112;
 const REGION_CELL_H = 122;
+const REGION_LABEL_HALO_PAD_X = 6;
+const REGION_LABEL_HALO_H = 22;
+const REGION_LABEL_HALO_ALPHA = 0.88;
 
 export interface CountryMapScreenCallbacks {
   readonly onBack: () => void;
@@ -269,38 +272,32 @@ function drawCountryGateways(
   }
 }
 
-function createRegionPolygonButton(
+function regionQuadPolygon(
+  region: CountryMapRegion,
+  bounds: GridBounds,
+): {
+  readonly polyPts: number[];
+  readonly cx: number;
+  readonly cy: number;
+} {
+  const q = regionQuadPoints(region, bounds);
+  return {
+    polyPts: [q.tl.x, q.tl.y, q.tr.x, q.tr.y, q.br.x, q.br.y, q.bl.x, q.bl.y],
+    cx: q.cx,
+    cy: q.cy,
+  };
+}
+
+function createRegionFillButton(
   region: CountryMapRegion,
   bounds: GridBounds,
   onSelect: (regionId: string) => void,
 ): { readonly view: Container; readonly cx: number; readonly cy: number } {
-  const q = regionQuadPoints(region, bounds);
+  const { polyPts, cx, cy } = regionQuadPolygon(region, bounds);
   const meta = CLIMATE_META[region.climate];
-  const polyPts = [q.tl.x, q.tl.y, q.tr.x, q.tr.y, q.br.x, q.br.y, q.bl.x, q.bl.y];
 
   const visual = new Container();
-  const shape = new Graphics()
-    .poly(polyPts)
-    .fill(meta.mapFill)
-    .stroke({
-      color: region.isSelfRegion ? color.gold : 0x5c6f78,
-      width: region.isSelfRegion ? 4 : 1.8,
-      join: 'round',
-    });
-  visual.addChild(shape);
-
-  const nameText = createText(
-    region.name.replace(/地区$/, ''),
-    { fill: color.ink, fontSize: fontSize.body, fontWeight: 'bold' },
-    false,
-  );
-  const iconG = new Graphics();
-  const totalW = Math.ceil(nameText.width) + 20;
-  const startX = q.cx - totalW / 2;
-  nameText.anchor.set(0, 0.5);
-  nameText.position.set(startX, q.cy);
-  drawClimateIcon(iconG, region.climate, startX + Math.ceil(nameText.width) + 11, q.cy, 7);
-  visual.addChild(nameText, iconG);
+  visual.addChild(new Graphics().poly(polyPts).fill(meta.mapFill));
 
   const btn = new ButtonContainer(visual);
   btn.label = region.isSelfRegion
@@ -308,7 +305,7 @@ function createRegionPolygonButton(
     : `country-region-${region.id}`;
   const hitW = Math.max(size.minTouch, REGION_CELL_W - 14);
   const hitH = Math.max(size.minTouch, REGION_CELL_H - 14);
-  btn.hitArea = new Rectangle(q.cx - hitW / 2, q.cy - hitH / 2, hitW, hitH);
+  btn.hitArea = new Rectangle(cx - hitW / 2, cy - hitH / 2, hitW, hitH);
   btn.on('pointerdown', (e) => {
     e.stopPropagation();
   });
@@ -316,7 +313,65 @@ function createRegionPolygonButton(
     onSelect(region.id);
   });
 
-  return { view: btn, cx: q.cx, cy: q.cy };
+  return { view: btn, cx, cy };
+}
+
+function drawCountryRegionBorders(
+  g: Graphics,
+  regions: readonly CountryMapRegion[],
+  bounds: GridBounds,
+): void {
+  const ordered = [
+    ...regions.filter((r) => !r.isSelfRegion),
+    ...regions.filter((r) => r.isSelfRegion),
+  ];
+  for (const region of ordered) {
+    const { polyPts } = regionQuadPolygon(region, bounds);
+    g.poly(polyPts).stroke({
+      color: region.isSelfRegion ? color.gold : 0x5c6f78,
+      width: region.isSelfRegion ? 4 : 1.8,
+      join: 'round',
+    });
+  }
+}
+
+function createCountryRegionLabelsLayer(
+  regions: readonly CountryMapRegion[],
+  bounds: GridBounds,
+): Container {
+  const layer = new Container();
+  layer.label = 'country-map-region-labels';
+  layer.eventMode = 'none';
+  layer.interactiveChildren = false;
+
+  for (const region of regions) {
+    const { cx, cy } = regionQuadPolygon(region, bounds);
+    const meta = CLIMATE_META[region.climate];
+    const nameText = createText(
+      region.name.replace(/地区$/, ''),
+      { fill: color.ink, fontSize: fontSize.body, fontWeight: 'bold' },
+      false,
+    );
+    const totalW = Math.ceil(nameText.width) + 20;
+    const startX = cx - totalW / 2;
+
+    const haloAndIconG = new Graphics();
+    haloAndIconG
+      .roundRect(
+        startX - REGION_LABEL_HALO_PAD_X,
+        cy - REGION_LABEL_HALO_H / 2,
+        totalW + REGION_LABEL_HALO_PAD_X * 2,
+        REGION_LABEL_HALO_H,
+        REGION_LABEL_HALO_H / 2,
+      )
+      .fill({ color: meta.mapFill, alpha: REGION_LABEL_HALO_ALPHA });
+    drawClimateIcon(haloAndIconG, region.climate, startX + Math.ceil(nameText.width) + 11, cy, 7);
+
+    nameText.anchor.set(0, 0.5);
+    nameText.position.set(startX, cy);
+    layer.addChild(haloAndIconG, nameText);
+  }
+  return layer;
 }
 
 function createRegionCallout(region: CountryMapRegion): Container {
@@ -407,20 +462,32 @@ function buildCountryMapWorld(
   drawCountryCoastalSea(world, countryMap, bounds);
 
   const centers = new Map<string, { readonly cx: number; readonly cy: number }>();
-  const nonSelf = countryMap.regions.filter((r) => !r.isSelfRegion);
-  const selfRegions = countryMap.regions.filter((r) => r.isSelfRegion);
-  // 本地区后绘以确保金边不被相邻地区灰边覆盖
-  for (const region of [...nonSelf, ...selfRegions]) {
-    const built = createRegionPolygonButton(region, bounds, onSelectRegion);
+  const regionFillLayer = new Container();
+  regionFillLayer.label = 'country-map-region-fills';
+  for (const region of countryMap.regions) {
+    const built = createRegionFillButton(region, bounds, onSelectRegion);
     centers.set(region.id, { cx: built.cx, cy: built.cy });
-    world.addChild(built.view);
+    regionFillLayer.addChild(built.view);
   }
+  world.addChild(regionFillLayer);
 
-  const overlayG = new Graphics();
-  overlayG.label = 'country-map-rivers-gateways';
-  drawCountryRivers(overlayG, countryMap.riverPaths, bounds);
-  drawCountryGateways(overlayG, countryMap.gateways, bounds);
-  world.addChild(overlayG);
+  const riverG = new Graphics();
+  riverG.label = 'country-map-rivers';
+  riverG.eventMode = 'none';
+  drawCountryRivers(riverG, countryMap.riverPaths, bounds);
+
+  const borderG = new Graphics();
+  borderG.label = 'country-map-borders';
+  borderG.eventMode = 'none';
+  drawCountryRegionBorders(borderG, countryMap.regions, bounds);
+
+  const gatewayG = new Graphics();
+  gatewayG.label = 'country-map-gateways';
+  gatewayG.eventMode = 'none';
+  drawCountryGateways(gatewayG, countryMap.gateways, bounds);
+
+  const labelLayer = createCountryRegionLabelsLayer(countryMap.regions, bounds);
+  world.addChild(riverG, borderG, gatewayG, labelLayer);
 
   if (selectedRegionId) {
     const selected = countryMap.regions.find((r) => r.id === selectedRegionId);
