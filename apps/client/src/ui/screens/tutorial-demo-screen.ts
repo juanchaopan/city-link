@@ -10,6 +10,7 @@ import { Container, Graphics, Rectangle } from 'pixi.js';
 import { createActionButton, createNavyBackdrop, resolveTopBarY } from '../components';
 import { createText } from '../text';
 import { tokens } from '../tokens';
+import { drawCargoBoat } from './onboarding-draw';
 import type { ScreenView, UiLayoutMetrics } from './types';
 
 const { color, fontSize, radius, size, space } = tokens;
@@ -36,7 +37,11 @@ export const TUTORIAL_DEMO_STEPS: readonly TutorialDemoStep[] = [
     title: '看楼长出来、收到第一笔税',
     description: '有路有水电，建筑自动生长并按小时入账第一笔税收',
   },
-  { index: 4, title: '升到 2 级', description: '经验攒满后点左上发光徽章，升级解锁更多建筑与设施' },
+  {
+    index: 4,
+    title: '升到 2 级',
+    description: '经验攒满后点左上发光徽章升到 2 级，内河码头解锁、河面货船顺流启航',
+  },
 ];
 
 export interface TutorialDemoScreenOptions {
@@ -160,8 +165,16 @@ function drawDemoStepBuildingsAndTax(
 }
 
 function drawDemoStepLevelUp(stage: Container, w: number, h: number): void {
+  const boat = new Graphics();
+  boat.label = 'tutorial-demo-boat';
+  const bx = w * 0.54;
+  const by = h * 0.72;
+  const angleRad = Math.atan2(h * 0.56 - h * 0.72, w);
+  drawCargoBoat(boat, { cx: bx, cy: by, angleRad, wakePhase01: 0.4, scale: 1.05 });
+  stage.addChild(boat);
+
   const badge = new Container();
-  badge.position.set(Math.round(w / 2), Math.round(h * 0.44));
+  badge.position.set(Math.round(w / 2), Math.round(h * 0.4));
   badge.addChild(
     new Graphics()
       .circle(0, 0, 42)

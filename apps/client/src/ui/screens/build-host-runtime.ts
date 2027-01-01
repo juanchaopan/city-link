@@ -11,6 +11,7 @@ import type {
 import type { CitySimSession, ReadonlyRoadRenderSnapshot } from '../../game/city-sim-bridge';
 import type { HelpPageId } from '../../game/help-catalog';
 import type { LevelController } from '../../game/level-controller';
+import type { OnboardingController, OnboardingUiContext } from '../../game/onboarding-controller';
 import type { RewardedAdController } from '../../game/rewarded-ad-controller';
 import type { CityScreenState, SatisfactionTier } from '../../game/start-flow';
 import type { TrafficFlowRequest } from '../../game/traffic-flow-request';
@@ -55,6 +56,7 @@ export interface CityBuildHostCallbacks {
   readonly onMoneyFloat?: (text: string) => void;
   readonly onOpenHelp?: (pageId: HelpPageId) => void;
   readonly onOfflineGateChanged?: () => void;
+  readonly onOnboardingUiChanged?: () => void;
 }
 
 export interface CityBuildHostOptions {
@@ -64,6 +66,7 @@ export interface CityBuildHostOptions {
   readonly simSession?: CitySimSession;
   readonly levelController?: LevelController;
   readonly borderController?: BorderController;
+  readonly onboardingController?: OnboardingController;
   readonly adController?: RewardedAdController;
   readonly buildController?: BuildController;
   readonly syncSink?: BuildSyncSink;
@@ -90,6 +93,9 @@ interface ActiveMapBubble {
   readonly tileX: number;
   readonly tileY: number;
   readonly elevated: boolean;
+  readonly content: Container;
+  readonly width: number;
+  readonly height: number;
   readonly overlay: BubbleOverlayHandle;
   readonly construction?: {
     readonly id: number;
@@ -116,7 +122,9 @@ export interface BuildHostRuntime {
   readonly simSession: CitySimSession;
   readonly levelController?: LevelController;
   readonly borderController?: BorderController;
+  readonly onboardingController?: OnboardingController;
   readonly adController?: RewardedAdController;
+  lastOnboardingUiCtx: OnboardingUiContext | null;
   borderBridge: BuildHostBorderBridge | null;
   buildController: BuildController;
   readonly syncSink?: BuildSyncSink;
@@ -212,6 +220,7 @@ export function clearActiveBubble(rt: BuildHostRuntime): void {
   rt.bubbleLayer.removeChildren();
   if (wasBorderPort) rt.borderBridge?.onActiveBubbleCleared();
   rt.callbacks.onOfflineGateChanged?.();
+  rt.callbacks.onOnboardingUiChanged?.();
 }
 
 function getSafeTopPx(metrics: UiLayoutMetrics): number {
@@ -260,9 +269,13 @@ export function mountAnchoredBubble(rt: BuildHostRuntime, params: AnchoredBubble
     tileX: tile.x,
     tileY: tile.y,
     elevated,
+    content: built.content,
+    width: built.width,
+    height: built.height,
     overlay,
     ...(construction ? { construction } : {}),
     ...(hold ? { hold } : {}),
   };
   rt.callbacks.onOfflineGateChanged?.();
+  rt.callbacks.onOnboardingUiChanged?.();
 }

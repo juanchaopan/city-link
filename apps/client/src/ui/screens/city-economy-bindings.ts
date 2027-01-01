@@ -113,6 +113,7 @@ function closeRitualIfOpen(rt: CityScreenRuntime, layers: CityScreenLayers): voi
   rt.levelUpRitual = null;
   layers.ritualLayer.removeChildren();
   rt.onOfflineGateChanged?.();
+  rt.onOnboardingUiChanged?.();
 }
 
 function openRitualOnLayer(
@@ -138,11 +139,15 @@ function openRitualOnLayer(
     paused: params.paused ?? Boolean(deps.actions.frozenSim),
     onClose: () => {
       closeRitualIfOpen(rt, layers);
+      if (params.level === 2) {
+        rt.onboardingController?.onLevelUpRitualClosed(params.rewardGranted);
+      }
     },
   });
   rt.levelUpRitual = ritual;
   layers.ritualLayer.addChild(ritual.view);
   rt.onOfflineGateChanged?.();
+  rt.onOnboardingUiChanged?.();
   return ritual;
 }
 
@@ -368,6 +373,9 @@ function handleClaimMailReward(
         return;
       }
       deps.onRefreshHudFromControllers();
+      if (res.mail.payload.level === 2) {
+        rt.onboardingController?.onLevel2RewardClaimed();
+      }
       // start-flow 创建的 mailController 已通过 onLevelRewardClaimed 触发订阅；
       // 仅当外部单独注入 mailController + notifySubscribeController 时由此处兜底触发，避免重复。
       if (!res.alreadyClaimed && actions.mailController && actions.notifySubscribeController) {
@@ -458,6 +466,9 @@ function handleDoubleMailReward(
       if (outcome.status === 'completed') {
         if (outcome.mail) {
           rt.mailController?.applyExternalMailUpdate(outcome.mail, outcome.mailVersion);
+          if (outcome.mail.payload.level === 2) {
+            rt.onboardingController?.onLevel2RewardClaimed();
+          }
         }
         deps.onRefreshHudFromControllers();
         const sub = pickController(

@@ -101,6 +101,7 @@ export function attachCityMyCityFlow(params: {
         rt.buildHost?.cancelActiveHold();
       }
       rt.onOfflineGateChanged?.();
+      rt.onOnboardingUiChanged?.();
     },
     onShowToast: (msg) => {
       rt.buildHost?.showNotice(msg);
@@ -110,6 +111,30 @@ export function attachCityMyCityFlow(params: {
   rt.myCityFlow = host;
   layers.myCityFlowLayer.addChild(host.view);
   return host;
+}
+
+function notifyGatesChanged(rt: CityScreenRuntime): void {
+  rt.onOfflineGateChanged?.();
+  rt.onOnboardingUiChanged?.();
+}
+
+function submitForcedRename(
+  actions: MyCityWiringActions,
+  target: 'city' | 'nickname',
+  normalizedName: string,
+): Promise<{ readonly ok: boolean; readonly errorText?: string }> {
+  const ctrl = pickMyCityController(actions);
+  if (!ctrl) return Promise.resolve({ ok: true });
+  const req =
+    target === 'city'
+      ? ctrl.renameCity(normalizedName)
+      : ctrl.updateProfile({ nickname: normalizedName });
+  return req
+    .then(() => ({ ok: true }))
+    .catch((err: unknown) => ({
+      ok: false,
+      errorText: formatNameSubmitError(err, '改名失败，请稍后重试'),
+    }));
 }
 
 /** 同步 S2 违规强制免费改名卡片（严格在 K1/N2/B2 之后显示，且不可关闭）。 */
@@ -129,7 +154,7 @@ export function syncForcedRenameOverlay(params: {
     layers.s2Layer.removeChildren();
   }
   if (!target) {
-    rt.onOfflineGateChanged?.();
+    notifyGatesChanged(rt);
     return;
   }
 
@@ -141,24 +166,11 @@ export function syncForcedRenameOverlay(params: {
     target,
     onRequestTextInput: actions.onRequestCustomTextInput,
     onDismissTextInput: actions.onDismissTextInput,
-    onSubmit: async (normalizedName) => {
-      const ctrl = pickMyCityController(actions);
-      if (!ctrl) return { ok: true };
-      try {
-        if (target === 'city') {
-          await ctrl.renameCity(normalizedName);
-        } else {
-          await ctrl.updateProfile({ nickname: normalizedName });
-        }
-        return { ok: true };
-      } catch (err) {
-        return { ok: false, errorText: formatNameSubmitError(err, '改名失败，请稍后重试') };
-      }
-    },
+    onSubmit: (normalizedName) => submitForcedRename(actions, target, normalizedName),
   });
   rt.s2Modal = { target, handle };
   layers.s2Layer.addChild(handle.view);
-  rt.onOfflineGateChanged?.();
+  notifyGatesChanged(rt);
 }
 
 /** 订阅客户端本地画质设置并实时同步到 2.5D 地图视图（流畅档在街道档以外不画车和粒子）。 */

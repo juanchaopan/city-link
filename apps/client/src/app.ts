@@ -50,6 +50,7 @@ function createControllerGetters(
     getNotifySubscribeController: () => controller.getNotifySubscribeController(),
     getRewardedAdController: () => controller.getRewardedAdController(),
     getOfflineReturnController: () => controller.getOfflineReturnController() ?? undefined,
+    getOnboardingController: () => controller.getOnboardingController() ?? undefined,
     getMyCityController: () => controller.getMyCityController(),
     getSocialMapController: () => controller.getSocialMapController(),
     getClientSettingsStore: () => settingsStore,

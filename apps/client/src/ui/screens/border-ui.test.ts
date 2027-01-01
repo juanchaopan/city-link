@@ -639,15 +639,16 @@ describe('单元 5 UI 完整测试：B1 保护期 / G2-G6 气泡 / D3b-D10 交�
     });
     const host = mustFind(screen.buildHost, 'screen.buildHost');
 
-    // 1. 打开铁路线头 G2，点击“去接上”直接进入 G3 货运站放置模式（线头旁格子发亮）
+    // 1. 打开铁路线头 G2，展示首次“去接上”第 1 段轻提示，点击“去接上”进入 G3 并切到第 2 段轻提示
     expect(screen.openBorderPortById('pair_N', 'rail')).toBe(true);
-    expect(findByLabel(screen.view, 'border-first-connect-guide')).not.toBeNull();
+    expect(findByLabel(screen.view, 'onboarding-first-connect-g2_button')).not.toBeNull();
     pressButton(findByLabel(screen.view, 'border-connect-button') as ButtonContainer);
-    expect(borderController.shouldShowFirstConnectStubGuide()).toBe(false);
+    expect(borderController.getFirstConnectGuideState().stage).toBe('g3_d4b_place');
+    expect(findByLabel(screen.view, 'onboarding-first-connect-g3_d4b_place')).not.toBeNull();
     expect(host.buildController.getSnapshot(NOW_MS).activeTool).toBe('rail_freight_station');
     expect((screen.getBorderOverlayStats()?.railStubHighlightTileCount ?? 0) > 0).toBe(true);
 
-    // 2. 在线头旁点放货运站（城内无路网 → G2d 断链但 ✓ 仍可点）
+    // 2. 在线头旁点放货运站（城内无路网 → G2d 断链但 ✓ 仍可点），确认提交后首次引导永久完成
     host.buildController.setRailStationAnchor(40, 0);
     const confirmBtn = findByLabel(screen.view, 'build-preview-confirm') as ButtonContainer;
     expect(confirmBtn.enabled).toBe(true);
@@ -655,6 +656,7 @@ describe('单元 5 UI 完整测试：B1 保护期 / G2-G6 气泡 / D3b-D10 交�
     await Promise.resolve();
     await Promise.resolve();
     expect(executeImmediateSync).toHaveBeenCalled();
+    expect(borderController.shouldShowFirstConnectStubGuide()).toBe(false);
 
     // 3. 缺钱时打开高速线头“去接上”进入 D4b，拉两车道到线头旁，✓ 变灰且显示看视频补钱占位入口
     session.setMoney(100);

@@ -17,6 +17,7 @@ import {
   drawLockIcon,
 } from './build-icons';
 import { computeCityDockTopY } from './city-dock';
+import type { OnboardingTargetRect } from './onboarding-draw';
 import type { UiLayoutMetrics } from './types';
 
 const { color, fontSize, radius, size, space } = tokens;
@@ -44,6 +45,8 @@ export interface BuildTrayHandle {
   readonly view: Container;
   readonly trayTopY: number;
   readonly trayBottomY: number;
+  getCategoryRect(category: BuildCategoryId): OnboardingTargetRect | null;
+  ensureCardVisible(itemId: string): OnboardingTargetRect | null;
   showLockedTooltip(requiredLevel: number, anchorX?: number): void;
   hideLockedTooltip(): void;
   update(snapshot: ReadonlyBuildStateSnapshot): void;
@@ -577,6 +580,78 @@ function createTraySkeleton(bounds: {
   return { view, innerW, cardViewport, cardTrack, catRow, tooltipLayer };
 }
 
+function computeTrayCategoryRect(
+  snapshot: ReadonlyBuildStateSnapshot,
+  bounds: { readonly x: number; readonly y: number },
+  innerW: number,
+  category: BuildCategoryId,
+): OnboardingTargetRect | null {
+  const idx = snapshot.categories.findIndex((c) => c.id === category);
+  if (idx < 0) return null;
+  const totalSlots = snapshot.categories.length + 1;
+  const catGap = 4;
+  const demolishExtraGap = 4;
+  const btnW = Math.floor((innerW - (totalSlots - 1) * catGap - demolishExtraGap) / totalSlots);
+  return {
+    x: bounds.x + TRAY_PAD_X + idx * (btnW + catGap),
+    y: bounds.y + TRAY_PAD_Y + CARD_HEIGHT + DIVIDER_GAP,
+    width: btnW,
+    height: CAT_ROW_H,
+    shape: 'roundRect',
+    radius: radius.s,
+  };
+}
+
+function ensureTrayCardVisibleRect(params: {
+  readonly snapshot: ReadonlyBuildStateSnapshot;
+  readonly bounds: { readonly x: number; readonly y: number };
+  readonly innerW: number;
+  readonly scroll: TrayScrollState;
+  readonly cardTrack: Container;
+  readonly itemId: string;
+}): OnboardingTargetRect | null {
+  const { snapshot, bounds, innerW, scroll, cardTrack, itemId } = params;
+  const items = snapshot.catalogByCategory[snapshot.selectedCategory];
+  const idx = items.findIndex((item) => item.id === itemId);
+  if (idx < 0) return null;
+  const localX = idx * (CARD_WIDTH + CARD_GAP);
+  if (scroll.maxScrollX > 0) {
+    const visibleLeft = -scroll.scrollX;
+    if (localX < visibleLeft || localX + CARD_WIDTH > visibleLeft + innerW) {
+      const targetLeft = localX - Math.round((innerW - CARD_WIDTH) / 2);
+      scroll.scrollX = Math.max(-scroll.maxScrollX, Math.min(0, -targetLeft));
+      cardTrack.x = Math.round(scroll.scrollX);
+    }
+  }
+  return {
+    x: bounds.x + TRAY_PAD_X + localX + Math.round(scroll.scrollX),
+    y: bounds.y + TRAY_PAD_Y,
+    width: CARD_WIDTH,
+    height: CARD_HEIGHT,
+    shape: 'roundRect',
+    radius: radius.m,
+  };
+}
+
+function createTrayTooltipController(
+  tooltipLayer: Container,
+  bounds: { readonly x: number; readonly y: number; readonly width: number },
+) {
+  const hide = () => {
+    for (const child of tooltipLayer.removeChildren()) child.destroy({ children: true });
+  };
+  const show = (message: string, hasLock: boolean, anchorX: number) => {
+    hide();
+    const tip = createTooltipPill(message, hasLock);
+    const tipW = Math.ceil(tip.width);
+    const maxX = bounds.x + bounds.width - tipW - 6;
+    const clampedX = Math.max(bounds.x + 6, Math.min(maxX, anchorX - tipW / 2));
+    tip.position.set(Math.round(clampedX), bounds.y - 36);
+    tooltipLayer.addChild(tip);
+  };
+  return { show, hide };
+}
+
 /** 创建 D1 / D1b / D2 / D2b 建造托盘：两排羊皮纸卡（上排水平可滚卡片 + 下排 8 分类与最右推土机）。 */
 export function createBuildTray(
   metrics: UiLayoutMetrics,
@@ -588,27 +663,17 @@ export function createBuildTray(
     createTraySkeleton(bounds);
   const scroll: TrayScrollState = { scrollX: 0, maxScrollX: 0, dragging: false, lastGlobalX: 0 };
   bindCardRowHorizontalScroll(cardViewport, cardTrack, scroll);
-
-  const hideLockedTooltip = () => {
-    for (const child of tooltipLayer.removeChildren()) child.destroy({ children: true });
-  };
-  const showTooltip = (message: string, hasLock: boolean, anchorX: number) => {
-    hideLockedTooltip();
-    const tip = createTooltipPill(message, hasLock);
-    const tipW = Math.ceil(tip.width);
-    const maxX = bounds.x + bounds.width - tipW - 6;
-    const clampedX = Math.max(bounds.x + 6, Math.min(maxX, anchorX - tipW / 2));
-    tip.position.set(Math.round(clampedX), bounds.y - 36);
-    tooltipLayer.addChild(tip);
-  };
+  const tooltip = createTrayTooltipController(tooltipLayer, bounds);
 
   let lastCategory: BuildCategoryId | null = null;
+  let lastSnapshot: ReadonlyBuildStateSnapshot = initialSnapshot;
   const render = (snapshot: ReadonlyBuildStateSnapshot) => {
+    lastSnapshot = snapshot;
     if (lastCategory !== snapshot.selectedCategory) {
       lastCategory = snapshot.selectedCategory;
       scroll.scrollX = 0;
       cardTrack.x = 0;
-      hideLockedTooltip();
+      tooltip.hide();
     }
     renderTrayCards({
       cardTrack,
@@ -618,8 +683,8 @@ export function createBuildTray(
       innerW,
       scroll,
       callbacks,
-      onShowTooltip: showTooltip,
-      onClearTooltip: hideLockedTooltip,
+      onShowTooltip: tooltip.show,
+      onClearTooltip: tooltip.hide,
     });
     renderTrayCategories(catRow, snapshot, innerW, callbacks);
   };
@@ -629,10 +694,20 @@ export function createBuildTray(
     view,
     trayTopY: bounds.y,
     trayBottomY: bounds.y + bounds.height,
+    getCategoryRect: (category) => computeTrayCategoryRect(lastSnapshot, bounds, innerW, category),
+    ensureCardVisible: (itemId) =>
+      ensureTrayCardVisibleRect({
+        snapshot: lastSnapshot,
+        bounds,
+        innerW,
+        scroll,
+        cardTrack,
+        itemId,
+      }),
     showLockedTooltip: (requiredLevel, anchorX) => {
-      showTooltip(formatUnlockHint(requiredLevel), true, anchorX ?? bounds.x + bounds.width / 2);
+      tooltip.show(formatUnlockHint(requiredLevel), true, anchorX ?? bounds.x + bounds.width / 2);
     },
-    hideLockedTooltip,
+    hideLockedTooltip: tooltip.hide,
     update: render,
     destroy() {
       view.destroy({ children: true });

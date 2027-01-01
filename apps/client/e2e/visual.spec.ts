@@ -174,6 +174,14 @@ const GALLERY_SCREENS = [
   'I3a',
   'I3c',
   'G4b',
+  'onboarding-a3-step1',
+  'onboarding-a3-skip-confirm',
+  'onboarding-a3c-road-guide',
+  'onboarding-a3b-step5',
+  'onboarding-outro-k0',
+  'onboarding-outro-k5',
+  'onboarding-outro-k10',
+  'onboarding-first-connect',
 ] as const;
 
 async function open(page: Page, path: string) {

@@ -93,7 +93,6 @@ interface BridgeContext {
   lastDragPreview: BorderDragPreviewResult | null;
   lastHighwayPlan: ConnectHighwayStubPlan | null;
   lastRailPlan: ConnectRailStubPlan | null;
-  firstGuidePendingOnBubble: boolean;
   disposed: boolean;
 }
 
@@ -577,6 +576,7 @@ function enterConnectModeAction(ctx: BridgeContext, port: BorderPortDisplayItem)
     showToastMessage(ctx.rt, `需 Lv${String(res.requiredLevel)} 解锁该工具`);
     return;
   }
+  ctx.controller.enterConnectPlacementForGuide(port.pairId, port.kind);
   if (port.kind === 'rail') {
     ctx.rt.buildController.setBorderConstraints(buildConnectRailConstraints(ctx.connectSession));
   }
@@ -589,17 +589,9 @@ function enterConnectModeAction(ctx: BridgeContext, port: BorderPortDisplayItem)
   ctx.onRequestResyncUi();
 }
 
-function openPortBubbleAction(
-  ctx: BridgeContext,
-  port: BorderPortDisplayItem,
-  options?: { readonly showFirstConnectGuide?: boolean },
-): void {
-  const showGuide =
-    options?.showFirstConnectGuide ??
-    (ctx.controller.shouldShowFirstConnectStubGuide() &&
-      port.connectButton.visible &&
-      port.connectButton.enabled);
-  ctx.firstGuidePendingOnBubble = showGuide;
+function openPortBubbleAction(ctx: BridgeContext, port: BorderPortDisplayItem): void {
+  const nowMs = resolveSimNowMs(ctx.rt);
+  ctx.controller.openPortBubbleForGuide(port.pairId, port.kind, nowMs);
 
   const tradeInfo =
     port.displayStatus === 'connected'
@@ -613,11 +605,10 @@ function openPortBubbleAction(
         enterConnectModeAction(ctx, target);
       },
       onDismissFirstConnectGuide: () => {
-        ctx.firstGuidePendingOnBubble = false;
-        ctx.controller.markFirstConnectStubGuideSeen();
+        ctx.controller.dismissFirstConnectGuide();
       },
     },
-    { nowMs: resolveSimNowMs(ctx.rt), showFirstConnectGuide: showGuide, tradeInfo },
+    { nowMs, showFirstConnectGuide: false, tradeInfo },
   );
   mountAnchoredBubble(ctx.rt, {
     kind: 'border_port',
@@ -1107,11 +1098,8 @@ function createBubbleAndNavMethods(ctx: BridgeContext) {
     syncBorderSummaries: () => {
       syncSummaries(ctx);
     },
-    openBorderPortBubble: (
-      port: BorderPortDisplayItem,
-      options?: { readonly showFirstConnectGuide?: boolean },
-    ) => {
-      openPortBubbleAction(ctx, port, options);
+    openBorderPortBubble: (port: BorderPortDisplayItem) => {
+      openPortBubbleAction(ctx, port);
     },
     openBorderPortById(pairId: string, kind: BorderPortKind) {
       const port = ctx.controller.getPortDisplay(pairId, kind, resolveSimNowMs(ctx.rt));
@@ -1123,10 +1111,6 @@ function createBubbleAndNavMethods(ctx: BridgeContext) {
       flyToPortAction(ctx, target);
     },
     onActiveBubbleCleared() {
-      if (ctx.firstGuidePendingOnBubble) {
-        ctx.firstGuidePendingOnBubble = false;
-        ctx.controller.markFirstConnectStubGuideSeen();
-      }
       if (!ctx.connectSession && !ctx.lastDragPreview) {
         ctx.rt.mapView?.setMainRoadHighlightTiles([]);
       }
@@ -1150,7 +1134,6 @@ export function createBuildHostBorderBridge(params: {
     lastDragPreview: null,
     lastHighwayPlan: null,
     lastRailPlan: null,
-    firstGuidePendingOnBubble: false,
     disposed: false,
   };
   const unsubStore = ctx.controller.store.subscribe(() => {

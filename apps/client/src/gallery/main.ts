@@ -54,6 +54,11 @@ import {
   OFFLINE_GALLERY_SCREENS,
   type OfflineGalleryScreenId,
 } from './offline-showcase';
+import {
+  buildOnboardingGalleryShowcase,
+  ONBOARDING_GALLERY_SCREENS,
+  type OnboardingGalleryScreenId,
+} from './onboarding-showcase';
 import { ROAD_GALLERY_SCREENS, type RoadGalleryScreenId } from './road-sheets';
 import { buildRoadSheetShowcase, type CaptureView } from './road-showcase';
 import {
@@ -104,6 +109,7 @@ type AnyGalleryScreenId =
   | MyCityGalleryScreenId
   | SocialMapGalleryScreenId
   | OfflineGalleryScreenId
+  | OnboardingGalleryScreenId
   | BorderGalleryScreenId
   | TradeGalleryScreenId;
 
@@ -118,6 +124,7 @@ const AD_SCREEN_SET = new Set<string>(AD_GALLERY_SCREENS);
 const MY_CITY_SCREEN_SET = new Set<string>(MY_CITY_GALLERY_SCREENS);
 const SOCIAL_MAP_SCREEN_SET = new Set<string>(SOCIAL_MAP_GALLERY_SCREENS);
 const OFFLINE_SCREEN_SET = new Set<string>(OFFLINE_GALLERY_SCREENS);
+const ONBOARDING_SCREEN_SET = new Set<string>(ONBOARDING_GALLERY_SCREENS);
 const BORDER_SCREEN_SET = new Set<string>(BORDER_GALLERY_SCREENS);
 const TRADE_SCREEN_SET = new Set<string>(TRADE_GALLERY_SCREENS);
 
@@ -150,6 +157,7 @@ const VALID_SCREENS = new Set<AnyGalleryScreenId>([
   ...MY_CITY_GALLERY_SCREENS,
   ...SOCIAL_MAP_GALLERY_SCREENS,
   ...OFFLINE_GALLERY_SCREENS,
+  ...ONBOARDING_GALLERY_SCREENS,
   ...BORDER_GALLERY_SCREENS,
   ...TRADE_GALLERY_SCREENS,
 ]);
@@ -356,6 +364,9 @@ async function buildTerrainShowcase(
 ): Promise<Container> {
   if (screenId && BORDER_SCREEN_SET.has(screenId)) {
     return buildBorderGalleryShowcase(screenId as BorderGalleryScreenId, metrics);
+  }
+  if (screenId && ONBOARDING_SCREEN_SET.has(screenId)) {
+    return buildOnboardingGalleryShowcase(screenId as OnboardingGalleryScreenId, metrics);
   }
   if (screenId && TRADE_SCREEN_SET.has(screenId)) {
     return buildTradeGalleryShowcase(screenId as TradeGalleryScreenId, metrics);

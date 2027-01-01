@@ -28,6 +28,12 @@ import { createText } from '../text';
 import { tokens } from '../tokens';
 import { createCityBottomDock } from './city-dock';
 import { drawHourglassIcon } from './economy-icons';
+import {
+  createOnboardingSkipButton,
+  ONBOARDING_SKIP_BTN_HEIGHT,
+  ONBOARDING_SKIP_BTN_WIDTH,
+  type OnboardingTargetRect,
+} from './onboarding-draw';
 import type { UiLayoutMetrics } from './types';
 import { drawSatisfactionFaceGlyph } from './zone-icons';
 
@@ -76,6 +82,9 @@ export interface HudAnchorPoint {
   readonly y: number;
 }
 
+export type CityHudOnboardingTarget =
+  'build_button' | 'level_badge' | 'mail_button' | 'skip_button';
+
 export interface CityHudCallbacks {
   readonly onPressLevel?: (anchor: HudAnchorPoint) => void;
   readonly onPressTime?: (anchor: HudAnchorPoint) => void;
@@ -83,6 +92,7 @@ export interface CityHudCallbacks {
   readonly onPressPopulation?: (anchor: HudAnchorPoint) => void;
   readonly onPressSatisfaction?: (anchor: HudAnchorPoint) => void;
   readonly onPressMail?: () => void;
+  readonly onPressSkipOnboarding?: () => void;
   readonly onPressMyCities?: () => void;
   readonly onPressBuild?: () => void;
   readonly onPressView?: () => void;
@@ -95,6 +105,8 @@ export interface CityHudHandle {
   readonly structureKey: string;
   readonly row2BottomY: number;
   getMoneyPillTargetPoint(): HudAnchorPoint;
+  getOnboardingTargetRect(target: CityHudOnboardingTarget): OnboardingTargetRect | null;
+  setOnboardingSkipVisible(visible: boolean): void;
   updateMoney(moneyFen: number): void;
   updateBankruptcy(inProtection: boolean, remainingSec: number): void;
   setPendingMoneySpinner(active: boolean): void;
@@ -1223,13 +1235,40 @@ function populateRow2Metrics(
   });
 }
 
-function populateRightSideButtons(
-  hud: Container,
+/** 计算右侧胶囊下方“跳过”按钮坐标（位于信封正下方，供主城与建造模式共用同一坐标）。 */
+export function computeCitySideSkipRect(
   metrics: UiLayoutMetrics,
   topFallbackY: number,
-  state: CityScreenState,
-  callbacks?: CityHudCallbacks,
-): void {
+): OnboardingTargetRect {
+  const sideTopY = Math.max(
+    metrics.capsuleBottom > 0 ? metrics.capsuleBottom + space.s : topFallbackY,
+    topFallbackY,
+  );
+  return {
+    x: metrics.width - space.s - ONBOARDING_SKIP_BTN_WIDTH,
+    y: sideTopY + SIDE_BUTTON_SIZE + SIDE_BUTTON_GAP,
+    width: ONBOARDING_SKIP_BTN_WIDTH,
+    height: ONBOARDING_SKIP_BTN_HEIGHT,
+    shape: 'roundRect',
+    radius: ONBOARDING_SKIP_BTN_HEIGHT / 2,
+  };
+}
+
+interface RightSideButtonsHandle {
+  readonly mailRect: OnboardingTargetRect;
+  readonly skipRect: OnboardingTargetRect;
+  setSkipVisible(visible: boolean): void;
+}
+
+function populateRightSideButtons(params: {
+  readonly hud: Container;
+  readonly topChrome: Container;
+  readonly metrics: UiLayoutMetrics;
+  readonly topFallbackY: number;
+  readonly state: CityScreenState;
+  readonly callbacks?: CityHudCallbacks;
+}): RightSideButtonsHandle {
+  const { hud, topChrome, metrics, topFallbackY, state, callbacks } = params;
   const disconnected = resolveConnectionStatus(state) !== 'online';
   const locked = Boolean(state.cityInteractionLocked);
   const sideX = metrics.width - space.s - SIDE_BUTTON_SIZE;
@@ -1244,9 +1283,37 @@ function populateRightSideButtons(
     locked,
   );
   mailBtn.position.set(sideX, sideTopY);
+
+  const skipRect = computeCitySideSkipRect(metrics, topFallbackY);
+  const skipBtn = createOnboardingSkipButton(callbacks?.onPressSkipOnboarding);
+  skipBtn.position.set(skipRect.x, skipRect.y);
+  skipBtn.enabled = !locked;
+  skipBtn.alpha = locked ? 0.85 : 1;
+  skipBtn.visible = false;
+
+  const myCitiesNormalY = sideTopY + SIDE_BUTTON_SIZE + SIDE_BUTTON_GAP;
+  const myCitiesShiftedY = skipRect.y + ONBOARDING_SKIP_BTN_HEIGHT + SIDE_BUTTON_GAP;
   const myCitiesBtn = createSideMyCitiesButton(callbacks?.onPressMyCities, locked);
-  myCitiesBtn.position.set(sideX, sideTopY + SIDE_BUTTON_SIZE + SIDE_BUTTON_GAP);
-  hud.addChild(mailBtn, myCitiesBtn);
+  myCitiesBtn.position.set(sideX, myCitiesNormalY);
+
+  topChrome.addChild(mailBtn, myCitiesBtn);
+  hud.addChild(skipBtn);
+
+  return {
+    mailRect: {
+      x: sideX,
+      y: sideTopY,
+      width: SIDE_BUTTON_SIZE,
+      height: SIDE_BUTTON_SIZE,
+      shape: 'roundRect',
+      radius: radius.m,
+    },
+    skipRect,
+    setSkipVisible(visible) {
+      skipBtn.visible = visible;
+      myCitiesBtn.y = visible ? myCitiesShiftedY : myCitiesNormalY;
+    },
+  };
 }
 
 /** 计算影响 HUD 结构的字段键，键不变时仅原地更新资金与游戏时间，不重建容器树。 */
@@ -1300,6 +1367,28 @@ function populateTopChrome(
   return { layout, timeRow, levelBadge };
 }
 
+function buildHudOnboardingTargets(
+  layout: CityHudPlateLayout,
+  sideButtons: RightSideButtonsHandle,
+  dock: Container,
+): Readonly<Record<CityHudOnboardingTarget, OnboardingTargetRect | null>> {
+  const buildBtn = dock.children.find((child) => child.label === 'city-dock-build') ?? null;
+  return {
+    build_button: buildBtn
+      ? { x: buildBtn.x, y: buildBtn.y, width: 56, height: 64, shape: 'circle' }
+      : null,
+    level_badge: {
+      x: layout.leftX,
+      y: layout.topY,
+      width: HUD_BADGE_DIAMETER,
+      height: HUD_BADGE_DIAMETER,
+      shape: 'circle',
+    },
+    mail_button: sideButtons.mailRect,
+    skip_button: sideButtons.skipRect,
+  };
+}
+
 function mountCityHudChrome(
   hud: Container,
   metrics: UiLayoutMetrics,
@@ -1328,8 +1417,14 @@ function mountCityHudChrome(
       ),
     );
   }
-  populateRightSideButtons(topChrome, metrics, row2.row2Y, state, callbacks);
-
+  const sideButtons = populateRightSideButtons({
+    hud,
+    topChrome,
+    metrics,
+    topFallbackY: row2.row2Y,
+    state,
+    callbacks,
+  });
   const dock = createCityBottomDock(metrics, connectionStatus, {
     hasNewBuildCards: state.hasNewBuildCards,
     interactionLocked: Boolean(state.cityInteractionLocked),
@@ -1342,10 +1437,11 @@ function mountCityHudChrome(
   });
   hud.addChild(dock);
   const overviewBtn = dock.children.find((child) => child.label === 'city-dock-overview') ?? null;
-  return { topChrome, timeRow, levelBadge, row2, overviewBtn };
+  const targetRects = buildHudOnboardingTargets(layout, sideButtons, dock);
+  return { topChrome, timeRow, levelBadge, row2, overviewBtn, sideButtons, targetRects };
 }
 
-/** 创建主界面完整顶栏（第一行、第二行、右侧信封/我的城市、维护条）与底部栏。 */
+/** 创建主界面完整顶栏（第一行、第二行、右侧信封/跳过/我的城市、维护条）与底部栏。 */
 export function createCityHud(
   metrics: UiLayoutMetrics,
   state: CityScreenState,
@@ -1354,18 +1450,17 @@ export function createCityHud(
 ): CityHudHandle {
   const hud = new Container();
   hud.label = 'city-hud-root';
-  const { topChrome, timeRow, levelBadge, row2, overviewBtn } = mountCityHudChrome(
-    hud,
-    metrics,
-    state,
-    clock,
-    callbacks,
-  );
+  const { topChrome, timeRow, levelBadge, row2, overviewBtn, sideButtons, targetRects } =
+    mountCityHudChrome(hud, metrics, state, clock, callbacks);
   return {
     view: hud,
     structureKey: buildCityHudStructureKey(state),
     row2BottomY: row2.row2BottomY,
     getMoneyPillTargetPoint: () => row2.getMoneyPillTargetPoint(),
+    getOnboardingTargetRect: (target) => targetRects[target],
+    setOnboardingSkipVisible: (visible) => {
+      sideButtons.setSkipVisible(visible);
+    },
     updateMoney: (moneyFen) => {
       row2.updateMoney(moneyFen);
     },
