@@ -29,12 +29,13 @@ interface PlayerOpenidRecord {
 
 interface StoredPlayerRecord extends Omit<
   NewPlayerRecord,
-  'privacy_version' | 'privacy_agreed_at' | 'levels_rewarded'
+  'privacy_version' | 'privacy_agreed_at' | 'levels_rewarded' | 'guide_connect_done'
 > {
   _id: string;
   privacy_version?: number;
   privacy_agreed_at?: number | null;
   levels_rewarded?: number[];
+  guide_connect_done?: boolean;
 }
 
 function toPlayerDoc(record: StoredPlayerRecord): PlayerDoc {
@@ -45,6 +46,7 @@ function toPlayerDoc(record: StoredPlayerRecord): PlayerDoc {
     privacy_version: fields.privacy_version ?? 0,
     privacy_agreed_at: fields.privacy_agreed_at ?? null,
     levels_rewarded: Array.isArray(fields.levels_rewarded) ? [...fields.levels_rewarded] : [],
+    guide_connect_done: Boolean(fields.guide_connect_done),
   };
 }
 
@@ -323,6 +325,12 @@ export function createCloudbaseIdentityRepository(): IdentityRepository {
         .collection(PLAYER_COLLECTION)
         .doc(playerId)
         .update({ data: { privacy_version: version, privacy_agreed_at: agreedAt } });
+    },
+    async markConnectGuideDone(playerId) {
+      await getDatabase()
+        .collection(PLAYER_COLLECTION)
+        .doc(playerId)
+        .update({ data: { guide_connect_done: true } });
     },
     ...buildCloudbaseIdentityLifecycleMethods(),
   };

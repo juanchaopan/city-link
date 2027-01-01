@@ -86,6 +86,7 @@ const DEFAULT_JOB_LEASE_MS = 30_000;
 const JOB_RETRY_BACKOFF_BASE_MS = 60_000;
 const MAX_JOB_RETRIES = 5;
 const NEW_PLAYER_PAUSED_KEY = 'new_player_paused';
+const TUTORIAL_ENABLED_KEY = 'tutorial_enabled';
 const SYNC_INTERVAL_SEC_KEY = 'sync_interval_sec';
 const RATE_LIMIT_PER_MIN_KEY = 'rate_limit_per_min';
 const MAINTENANCE_KEY = 'maintenance';
@@ -223,6 +224,7 @@ export interface OpsService {
   getConfigVersion(): number;
   checkConfigVersion(configVersion?: number): void;
   isNewPlayerPaused(): Promise<boolean>;
+  isTutorialEnabled(): Promise<boolean>;
   getSyncIntervalSec(): Promise<number>;
   getRateLimitPerMin(): Promise<number>;
   getMaintenanceStatus(): Promise<MaintenanceStatus>;
@@ -954,6 +956,7 @@ function buildSwitchReaders(
     });
   return {
     isNewPlayerPaused: async () => Boolean(await read(NEW_PLAYER_PAUSED_KEY)),
+    isTutorialEnabled: async () => (await read(TUTORIAL_ENABLED_KEY)) !== false,
     getSyncIntervalSec: () =>
       readClampedIntSwitch(switchRepository, switchCache, {
         key: SYNC_INTERVAL_SEC_KEY,

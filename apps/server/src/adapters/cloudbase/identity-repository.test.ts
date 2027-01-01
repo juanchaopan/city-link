@@ -119,7 +119,7 @@ describe('云开发 identity 仓储', () => {
     }
   });
 
-  it('updateLastOnlineAt 与 updatePrivacyAgreement 更新对应字段', async () => {
+  it('updateLastOnlineAt、updatePrivacyAgreement 与 markConnectGuideDone 更新对应字段', async () => {
     const repo = createCloudbaseIdentityRepository();
     const created = await repo.createPlayerWithOpenid(
       'hash-touch',
@@ -130,11 +130,13 @@ describe('云开发 identity 仓储', () => {
 
     await repo.updateLastOnlineAt('player-touch', 1_700_100_000_000);
     await repo.updatePrivacyAgreement('player-touch', 1, 1_700_200_000_000);
+    await repo.markConnectGuideDone('player-touch');
 
     const updated = await repo.findPlayerByOpenidHash('hash-touch');
     expect(updated?.last_online_at).toBe(1_700_100_000_000);
     expect(updated?.privacy_version).toBe(1);
     expect(updated?.privacy_agreed_at).toBe(1_700_200_000_000);
+    expect(updated?.guide_connect_done).toBe(true);
   });
 
   it('findPlayersByIds 空数组直接返回且非空使用单次 _.in 批量查询', async () => {
@@ -153,16 +155,21 @@ describe('云开发 identity 仓储', () => {
     expect(queries).toEqual([{ _id: { $in: ['player-a', 'player-b', 'missing'] } }]);
   });
 
-  it('findPlayerById 兼容缺失 levels_rewarded 的旧文档并补为空数组', async () => {
+  it('findPlayerById 与 findPlayerByOpenidHash 兼容缺失 levels_rewarded 与 guide_connect_done 的旧文档', async () => {
     const repo = createCloudbaseIdentityRepository();
     const legacy = makeSamplePlayer('player-legacy');
     const raw: Record<string, unknown> = { ...legacy, _id: legacy.id };
     delete raw.id;
     delete raw.levels_rewarded;
+    delete raw.guide_connect_done;
     fake.table('player').set(legacy.id, raw);
+    fake.table('player_openid').set('hash-legacy', { _id: 'hash-legacy', player_id: legacy.id });
 
     const loaded = await repo.findPlayerById(legacy.id);
+    const loadedByHash = await repo.findPlayerByOpenidHash('hash-legacy');
     expect(loaded?.levels_rewarded).toEqual([]);
+    expect(loaded?.guide_connect_done).toBe(false);
+    expect(loadedByHash?.guide_connect_done).toBe(false);
   });
 
   it('updatePlayerProfile、beginAccountDeleteTransaction、社交清理与维护查询/对账契约', async () => {

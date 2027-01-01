@@ -2,6 +2,7 @@ import {
   pickDefaultAvatarId,
   REQUIRED_PRIVACY_VERSION,
   validateCityName,
+  type AccountCompleteConnectGuideResult,
   type AccountDeleteResult,
   type AccountUpdateProfileResult,
   type PrivacyAgreeResult,
@@ -50,6 +51,7 @@ export interface IdentityService {
   findPlayerById(playerId: string): Promise<PlayerDoc | null>;
   findPlayersByIds(playerIds: readonly string[]): Promise<PlayerDoc[]>;
   agreePrivacy(openid: string, version: number): Promise<PrivacyAgreeResult>;
+  completeConnectGuide(openid: string): Promise<AccountCompleteConnectGuideResult>;
   updateProfile(input: UpdateProfileInput): Promise<AccountUpdateProfileResult>;
   deleteAccount(openid: string): Promise<AccountDeleteResult>;
   checkText(openid: string, text: string): Promise<ModerationOutcome>;
@@ -180,6 +182,24 @@ async function executeUpdateProfile(
   };
 }
 
+async function executeCompleteConnectGuide(
+  deps: Pick<IdentityServiceDependencies, 'repository' | 'hashOpenid' | 'now'>,
+  openid: string,
+): Promise<AccountCompleteConnectGuideResult> {
+  assertValidOpenid(openid);
+  const player = await deps.repository.findPlayerByOpenidHash(deps.hashOpenid(openid));
+  if (!player) {
+    throw new AppError('UNAUTHORIZED', '玩家尚未进入游戏');
+  }
+  if (player.status !== 'active') {
+    throw new AppError('ACCOUNT_RESTRICTED', '账号状态受限');
+  }
+  if (!player.guide_connect_done) {
+    await deps.repository.markConnectGuideDone(player.id);
+  }
+  return { serverTime: deps.now(), guideConnectDone: true };
+}
+
 async function executeDeleteAccount(
   deps: Pick<
     IdentityServiceDependencies,
@@ -294,6 +314,7 @@ export function createIdentityService(deps: IdentityServiceDependencies): Identi
       await repository.updatePrivacyAgreement(player.id, version, serverTime);
       return { privacyVersion: version, agreedAt: serverTime, serverTime };
     },
+    completeConnectGuide: (openid) => executeCompleteConnectGuide(deps, openid),
     updateProfile: (input) => executeUpdateProfile(deps, input),
     deleteAccount: (openid) => executeDeleteAccount(deps, openid),
     checkText: (openid, text) => moderator.checkText(openid, text),
