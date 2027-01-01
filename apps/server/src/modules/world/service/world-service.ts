@@ -137,6 +137,12 @@ export interface WorldService {
     nowMs: number,
     limit: number,
   ): Promise<{ deleted: number; hasMore: boolean }>;
+  deleteExpiredInvitationsBatch(
+    nowMs: number,
+    limit: number,
+  ): Promise<{ deleted: number; hasMore: boolean }>;
+  releaseExpiredInviteSlotHolds(nowMs: number, limit: number): Promise<number>;
+  releasePlayerInviteHolds(playerId: string): Promise<number>;
   clearExpiredSlotHolds(
     nowMs: number,
     limit: number,
@@ -636,6 +642,34 @@ async function loadRegionNeighborSlots(
   return ordered;
 }
 
+function buildWorldMaintenanceMethods(
+  repository: WorldRepository,
+): Pick<
+  WorldService,
+  | 'purgePlayerSlotsAndOffers'
+  | 'deleteExpiredSlotOffers'
+  | 'deleteExpiredInvitationsBatch'
+  | 'releaseExpiredInviteSlotHolds'
+  | 'releasePlayerInviteHolds'
+  | 'clearExpiredSlotHolds'
+  | 'listOccupiedSlotsPaginated'
+  | 'reconcileSlotState'
+> {
+  return {
+    purgePlayerSlotsAndOffers: (playerId) => repository.purgePlayerSlotsAndOffers(playerId),
+    deleteExpiredSlotOffers: (nowMs, limit) => repository.deleteExpiredSlotOffers(nowMs, limit),
+    deleteExpiredInvitationsBatch: (nowMs, limit) =>
+      repository.deleteExpiredInvitationsBatch(nowMs, limit),
+    releaseExpiredInviteSlotHolds: (nowMs, limit) =>
+      repository.releaseExpiredInviteSlotHolds(nowMs, limit),
+    releasePlayerInviteHolds: (playerId) => repository.releasePlayerInviteHolds(playerId),
+    clearExpiredSlotHolds: (nowMs, limit) => repository.clearExpiredSlotHolds(nowMs, limit),
+    listOccupiedSlotsPaginated: (limit, afterId) =>
+      repository.listOccupiedSlotsPaginated(limit, afterId),
+    reconcileSlotState: (input) => repository.reconcileSlotState(input),
+  };
+}
+
 function buildWorldQueryMethods(
   repository: WorldRepository,
 ): Pick<
@@ -658,11 +692,15 @@ function buildWorldQueryMethods(
   | 'listGatewaysByCountry'
   | 'purgePlayerSlotsAndOffers'
   | 'deleteExpiredSlotOffers'
+  | 'deleteExpiredInvitationsBatch'
+  | 'releaseExpiredInviteSlotHolds'
+  | 'releasePlayerInviteHolds'
   | 'clearExpiredSlotHolds'
   | 'listOccupiedSlotsPaginated'
   | 'reconcileSlotState'
 > {
   return {
+    ...buildWorldMaintenanceMethods(repository),
     findGatewayBetweenSlots: (slotA, slotB) =>
       repository.findGatewayById(makeOrderedPairId(slotA, slotB)),
     findSlotById: (slotId) => repository.findSlotById(slotId),
@@ -686,12 +724,6 @@ function buildWorldQueryMethods(
     listSlotsByCountry: (countryId) => repository.listSlotsByCountry(countryId),
     findRiverNetworkByCountry: (countryId) => repository.findRiverNetworkByCountry(countryId),
     listGatewaysByCountry: (countryId) => repository.listGatewaysByCountry(countryId),
-    purgePlayerSlotsAndOffers: (playerId) => repository.purgePlayerSlotsAndOffers(playerId),
-    deleteExpiredSlotOffers: (nowMs, limit) => repository.deleteExpiredSlotOffers(nowMs, limit),
-    clearExpiredSlotHolds: (nowMs, limit) => repository.clearExpiredSlotHolds(nowMs, limit),
-    listOccupiedSlotsPaginated: (limit, afterId) =>
-      repository.listOccupiedSlotsPaginated(limit, afterId),
-    reconcileSlotState: (input) => repository.reconcileSlotState(input),
   };
 }
 

@@ -400,10 +400,58 @@ async function deleteExpiredMailsBatchInCloudbase(
   };
 }
 
+async function upsertFriendRequestMailInCloudbase(
+  db: CloudbaseDatabase,
+  doc: MailDoc,
+): Promise<MailDoc> {
+  const normalized: MailDoc = {
+    ...doc,
+    category: 'pending',
+    kind: 'friend_request',
+    read_at: null,
+    resolved_at: null,
+    expires_at: null,
+  };
+  const { id, ...fields } = normalized;
+  await db.collection('mail').doc(id).set({ data: fields });
+  return normalized;
+}
+
+async function resolveMailByIdInCloudbase(
+  db: CloudbaseDatabase,
+  params: { mailId: string; playerId: string; resolvedAt: number; expiresAt: number },
+): Promise<boolean> {
+  const res = await db
+    .collection('mail')
+    .where({ _id: params.mailId, player_id: params.playerId, resolved_at: null })
+    .update({ data: { resolved_at: params.resolvedAt, expires_at: params.expiresAt } });
+  return (res.stats?.updated ?? 0) > 0;
+}
+
+async function deleteUnresolvedFriendRequestMailsFromInCloudbase(
+  db: CloudbaseDatabase,
+  requesterPlayerId: string,
+): Promise<number> {
+  const res = await db
+    .collection('mail')
+    .where({
+      kind: 'friend_request',
+      resolved_at: null,
+      'payload.requesterPlayerId': requesterPlayerId,
+    })
+    .remove();
+  return res.stats?.removed ?? 0;
+}
+
 /** 微信云数据库版 mail 仓储。 */
 export function createCloudbaseMailRepository(): MailRepository {
   return {
     createMailIdempotent: (doc) => createMailInCloudbase(getDatabase(), doc),
+    upsertFriendRequestMail: (doc) => upsertFriendRequestMailInCloudbase(getDatabase(), doc),
+    resolveMailById: (mailId, playerId, resolvedAt, expiresAt) =>
+      resolveMailByIdInCloudbase(getDatabase(), { mailId, playerId, resolvedAt, expiresAt }),
+    deleteUnresolvedFriendRequestMailsFrom: (requesterPlayerId) =>
+      deleteUnresolvedFriendRequestMailsFromInCloudbase(getDatabase(), requesterPlayerId),
     listMailsByPlayer: (playerId) => listMailsByPlayerInCloudbase(getDatabase(), playerId),
     markMailsRead: (playerId, mailIds, nowMs, noticeExpiresAt) =>
       markMailsReadInCloudbase(getDatabase(), { playerId, mailIds, nowMs, noticeExpiresAt }),

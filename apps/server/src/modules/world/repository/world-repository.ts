@@ -103,6 +103,47 @@ export interface SlotOfferDoc {
   replaced_taken: boolean;
 }
 
+/** invitation 集合文档（_id 为邀请短码 `code`）。 */
+export interface InvitationDoc {
+  id: string;
+  code: string;
+  inviter_player_id: string;
+  inviter_city_id: string;
+  target_slot_id: string;
+  created_at: number;
+  expires_at: number;
+  used_by: string | null;
+  used_at: number | null;
+  revoked: boolean;
+}
+
+/** 好友关系状态。 */
+export type FriendshipStatus = 'pending' | 'accepted' | 'rejected';
+
+/** 好友关系来源。 */
+export type FriendshipSource = 'invite' | 'request';
+
+/** friendship 集合文档（_id 为 `${player_a}_${player_b}` 且 `player_a < player_b`）。 */
+export interface FriendshipDoc {
+  id: string;
+  player_a: string;
+  player_b: string;
+  status: FriendshipStatus;
+  requested_by: string;
+  source: FriendshipSource;
+  requested_at: number;
+  decided_at: number | null;
+  cooldown_until: number | null;
+}
+
+/** 条件更新好友关系的入参。 */
+export interface TryUpdateFriendshipInput {
+  id: string;
+  expectedStatus: FriendshipStatus;
+  expectedRequestedBy?: string;
+  next: Partial<Omit<FriendshipDoc, 'id' | 'player_a' | 'player_b'>>;
+}
+
 /** border_pair 集合的只读线头视图（供位置预览组装 legacyStubs）。 */
 export interface BorderPortSideView {
   head: 'highway' | 'rail' | 'ramp' | 'freight_station' | 'none';
@@ -158,6 +199,7 @@ export interface WorldRepository {
   findRegionById(regionId: string): Promise<RegionDoc | null>;
   findRegionsByIds(regionIds: readonly string[]): Promise<RegionDoc[]>;
   listRegionsByCountry(countryId: string): Promise<RegionDoc[]>;
+  listOpenRegionsByCountry(countryId: string): Promise<RegionDoc[]>;
   listDueSettlementRegions(nowMs: number, limit: number): Promise<RegionDoc[]>;
   claimRegionSettlementLease(
     regionId: string,
@@ -207,6 +249,31 @@ export interface WorldRepository {
     limit: number,
   ): Promise<{ cleared: number; hasMore: boolean }>;
   listOccupiedSlotsPaginated(limit: number, afterId?: string): Promise<SlotDoc[]>;
+  findInvitationByCode(code: string): Promise<InvitationDoc | null>;
+  listActiveInvitationsByInviter(playerId: string, nowMs: number): Promise<InvitationDoc[]>;
+  listActiveInvitationsByRegionSlots(
+    slotIds: readonly string[],
+    nowMs: number,
+  ): Promise<InvitationDoc[]>;
+  createInvitation(doc: InvitationDoc): Promise<boolean>;
+  tryConsumeInvitation(code: string, usedBy: string, usedAt: number): Promise<boolean>;
+  revokeInvitation(code: string): Promise<void>;
+  listExpiredInvitations(nowMs: number, limit: number): Promise<InvitationDoc[]>;
+  deleteInvitationByCode(code: string): Promise<void>;
+  deleteExpiredInvitationsBatch(
+    nowMs: number,
+    limit: number,
+  ): Promise<{ deleted: number; hasMore: boolean }>;
+  releaseExpiredInviteSlotHolds(nowMs: number, limit: number): Promise<number>;
+  releasePlayerInviteHolds(playerId: string): Promise<number>;
+  findFriendship(playerA: string, playerB: string): Promise<FriendshipDoc | null>;
+  listFriendshipsByPlayer(playerId: string, status?: FriendshipStatus): Promise<FriendshipDoc[]>;
+  listFriendshipsWithTargets(
+    playerId: string,
+    targetIds: readonly string[],
+  ): Promise<FriendshipDoc[]>;
+  tryCreateFriendship(doc: FriendshipDoc): Promise<boolean>;
+  tryUpdateFriendship(input: TryUpdateFriendshipInput): Promise<boolean>;
   reconcileSlotState(input: {
     slotId: string;
     expectedCityId: string;

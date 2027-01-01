@@ -368,6 +368,30 @@ function listCitiesByPlayerInCloudbase(
   return listCitiesByWherePaginatedInCloudbase(db, { player_id: playerId });
 }
 
+async function listCitiesByPlayerIdsInCloudbase(
+  db: CloudbaseDatabase,
+  playerIds: readonly string[],
+): Promise<CityDoc[]> {
+  const uniqueIds = Array.from(new Set(playerIds));
+  if (uniqueIds.length === 0) return [];
+  const results: CityDoc[] = [];
+  for (let i = 0; i < uniqueIds.length; i += MAX_ID_QUERY_BATCH) {
+    const batch = uniqueIds.slice(i, i + MAX_ID_QUERY_BATCH);
+    const page = await listCitiesByWherePaginatedInCloudbase(db, {
+      player_id: db.command.in(batch),
+    });
+    results.push(...page);
+  }
+  return results;
+}
+
+function listCitiesByRegionInCloudbase(
+  db: CloudbaseDatabase,
+  regionId: string,
+): Promise<CityDoc[]> {
+  return listCitiesByWherePaginatedInCloudbase(db, { region_id: regionId, status: 'active' });
+}
+
 async function listHistoryCitiesByPlayersInCloudbase(
   db: CloudbaseDatabase,
   playerIds: readonly string[],
@@ -429,6 +453,18 @@ async function findCitySnapshotsByIdsInCloudbase(
     }
   }
   return results;
+}
+
+async function listCitySnapshotsByRegionInCloudbase(
+  db: CloudbaseDatabase,
+  regionId: string,
+): Promise<CitySnapshotDoc[]> {
+  const res = await db
+    .collection('city_snapshot')
+    .where({ region_id: regionId })
+    .limit(CLOUDBASE_MAX_LIMIT)
+    .get<StoredDoc<CitySnapshotDoc>>();
+  return res.data.map(fromStoredDoc);
 }
 
 function checkCloudbaseUpgradeCity(
@@ -720,6 +756,9 @@ export function createCloudbaseCityRepository(): CityRepository {
     findCityById: (cityId) => findCityDocInCloudbase(getDatabase(), cityId),
     findCitiesByIds: (cityIds) => findCitiesByIdsInCloudbase(getDatabase(), cityIds),
     listCitiesByPlayer: (playerId) => listCitiesByPlayerInCloudbase(getDatabase(), playerId),
+    listCitiesByPlayerIds: (playerIds) =>
+      listCitiesByPlayerIdsInCloudbase(getDatabase(), playerIds),
+    listCitiesByRegion: (regionId) => listCitiesByRegionInCloudbase(getDatabase(), regionId),
     listHistoryCitiesByPlayers: (playerIds) =>
       listHistoryCitiesByPlayersInCloudbase(getDatabase(), playerIds),
     findCitySummary: (cityId) => findCitySummaryInCloudbase(getDatabase(), cityId),
@@ -739,6 +778,8 @@ export function createCloudbaseCityRepository(): CityRepository {
     upsertCitySnapshotIfNewer: (snapshot, expectedSyncSeq) =>
       upsertCitySnapshotIfNewerInCloudbase(getDatabase(), snapshot, expectedSyncSeq),
     findCitySnapshotsByIds: (cityIds) => findCitySnapshotsByIdsInCloudbase(getDatabase(), cityIds),
+    listCitySnapshotsByRegion: (regionId) =>
+      listCitySnapshotsByRegionInCloudbase(getDatabase(), regionId),
     stampCitySync: (input) => stampCityInCloudbase(getDatabase(), input),
     markLastBatchPostCommitDone: (cityId, expectedSyncSeq) =>
       markPostCommitDoneInCloudbase(getDatabase(), cityId, expectedSyncSeq),

@@ -26,6 +26,7 @@ export {
 export {
   isMailDocExpired,
   MAIL_RETENTION_MS,
+  makeFriendRequestMailId,
   normalizeMailCategory,
   normalizeMailKind,
   toMailItem,

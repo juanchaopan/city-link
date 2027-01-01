@@ -24,6 +24,7 @@ import {
   type CloudbaseDatabase,
   type StoredDoc,
 } from './db';
+import { buildCloudbaseWorldSocialMethods } from './world-social-repository';
 
 const BUNDLE_WRITE_BATCH_SIZE = 16;
 const MAX_TX_CONFLICT_RETRIES = 3;
@@ -497,6 +498,7 @@ export function createCloudbaseWorldRepository(): WorldRepository {
   return {
     ...buildCloudbaseWorldSettlementMethods(),
     ...buildCloudbaseWorldMaintenanceMethods(),
+    ...buildCloudbaseWorldSocialMethods(),
     findCountryById: (id) => findById<CountryDoc>('country', id),
     findCountriesByIds: (ids) => findByIds<CountryDoc>('country', ids),
     createCountryBundleIdempotent: (bundle) => createBundleInCloudbase(getDatabase(), bundle),
@@ -506,6 +508,15 @@ export function createCloudbaseWorldRepository(): WorldRepository {
       (await listWhere<RegionDoc>('region', { country_id: countryId })).sort(
         (a, b) => a.seq - b.seq,
       ),
+    listOpenRegionsByCountry: async (countryId) => {
+      const db = getDatabase();
+      const res = await db
+        .collection('region')
+        .where({ country_id: countryId, state: db.command.in(['open', 'full']) })
+        .limit(CLOUDBASE_MAX_LIMIT)
+        .get<StoredDoc<RegionDoc>>();
+      return res.data.map(fromStoredDoc).sort((a, b) => a.seq - b.seq);
+    },
     findSlotById: (id) => findById<SlotDoc>('slot', id),
     findSlotsByIds: (ids) => findByIds<SlotDoc>('slot', ids),
     listSlotsByRegion: async (regionId) =>

@@ -102,6 +102,12 @@ async function runSocialAndLogsPhase(
   }
   if (deps.now() >= budgetDeadlineMs) return false;
 
+  await deps.ops.deleteUnresolvedFriendRequestMailsFrom(playerId);
+  if (deps.now() >= budgetDeadlineMs) return false;
+
+  await deps.world.releasePlayerInviteHolds(playerId);
+  if (deps.now() >= budgetDeadlineMs) return false;
+
   await deps.identity.deletePlayerSocialRecords(playerId);
   if (deps.now() >= budgetDeadlineMs) return false;
 

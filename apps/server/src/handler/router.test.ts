@@ -78,6 +78,9 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     enqueueCityEndJob: vi.fn(),
     runTick: vi.fn(),
     createMail: vi.fn(),
+    upsertFriendRequestMail: vi.fn(),
+    resolveMailById: vi.fn(() => Promise.resolve(false)),
+    deleteUnresolvedFriendRequestMailsFrom: vi.fn(() => Promise.resolve(0)),
     listMails: vi.fn(() =>
       Promise.resolve({
         serverTime: 42,
@@ -155,6 +158,9 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     listGatewaysByCountry: vi.fn(() => Promise.resolve([])),
     purgePlayerSlotsAndOffers: vi.fn(() => Promise.resolve()),
     deleteExpiredSlotOffers: vi.fn(() => Promise.resolve({ deleted: 0, hasMore: false })),
+    deleteExpiredInvitationsBatch: vi.fn(() => Promise.resolve({ deleted: 0, hasMore: false })),
+    releaseExpiredInviteSlotHolds: vi.fn(() => Promise.resolve(0)),
+    releasePlayerInviteHolds: vi.fn(() => Promise.resolve(0)),
     clearExpiredSlotHolds: vi.fn(() => Promise.resolve({ cleared: 0, hasMore: false })),
     listOccupiedSlotsPaginated: vi.fn(() => Promise.resolve([])),
     reconcileSlotState: vi.fn(() => Promise.resolve({ released: false })),

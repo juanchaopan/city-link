@@ -30,7 +30,15 @@ export type DailyMaintenancePhase =
   | 'reconcile';
 
 export type DailyMaintenanceSubStage =
-  'mail' | 'slot_offer' | 'slot_hold' | 'credit' | 'slots' | 'players' | 'border_pairs';
+  | 'mail'
+  | 'slot_offer'
+  | 'invitation'
+  | 'invite_slot_hold'
+  | 'slot_hold'
+  | 'credit'
+  | 'slots'
+  | 'players'
+  | 'border_pairs';
 
 export interface DailyMaintenanceCursor {
   phase: DailyMaintenancePhase;
@@ -88,6 +96,8 @@ const VALID_DAILY_MAINT_PHASES = new Set<string>([
 const VALID_DAILY_MAINT_SUBSTAGES = new Set<string>([
   'mail',
   'slot_offer',
+  'invitation',
+  'invite_slot_hold',
   'slot_hold',
   'credit',
   'slots',

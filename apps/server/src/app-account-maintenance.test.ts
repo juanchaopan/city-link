@@ -14,7 +14,7 @@ import { createMemoryCityRepository } from './adapters/memory/city-repository';
 import { runAccountDeleteJob } from './app-account-delete';
 import { runDailyMaintenanceJob } from './app-maintenance';
 import { createMemoryServer } from './memory';
-import { DAY_MS, makeOrderedPairId } from './modules/shared';
+import { DAY_MS, makeFriendRequestMailId, makeOrderedPairId } from './modules/shared';
 import {
   createCityForPlayer,
   emptySyncChanges as emptyChanges,
@@ -443,15 +443,62 @@ describe('改名直扣、同步违规上报、资料修改、立即注销与每�
       resolved_at: null,
       expires_at: null,
     });
-    server.database.friendships.set('f_1', {
-      id: 'f_1',
-      player_a: oldPlayerId,
-      player_b: neighbor.playerId,
+    const [frA, frB] =
+      oldPlayerId < neighbor.playerId
+        ? [oldPlayerId, neighbor.playerId]
+        : [neighbor.playerId, oldPlayerId];
+    server.database.friendships.set(makeOrderedPairId(frA, frB), {
+      id: makeOrderedPairId(frA, frB),
+      player_a: frA,
+      player_b: frB,
+      status: 'accepted',
+      requested_by: oldPlayerId,
+      source: 'request',
+      requested_at: nowMs - HOUR_MS,
+      decided_at: nowMs - 1_000,
+      cooldown_until: null,
     });
-    server.database.invitations.set('inv_1', {
-      id: 'inv_1',
+    server.database.invitations.set('INVITE000001', {
+      id: 'INVITE000001',
+      code: 'INVITE000001',
       inviter_player_id: oldPlayerId,
+      inviter_city_id: second.city.cityId,
+      target_slot_id: 'c_1_1_11',
+      created_at: nowMs,
+      expires_at: nowMs + 3 * DAY_MS,
       used_by: null,
+      used_at: null,
+      revoked: false,
+    });
+    const inviteHeldSlot = mustPresent(server.database.slots.get('c_1_1_11'), 'inviteHeldSlot');
+    inviteHeldSlot.held_by = oldPlayerId;
+    inviteHeldSlot.held_until = nowMs + 3 * DAY_MS;
+    inviteHeldSlot.held_for = 'invite';
+    // 发给邻居且尚未解决的好友申请信应在注销时删除，已解决的保留
+    const pendingReqMailId = makeFriendRequestMailId(oldPlayerId, neighbor.playerId);
+    server.database.mails.set(pendingReqMailId, {
+      id: pendingReqMailId,
+      player_id: neighbor.playerId,
+      city_id: neighbor.cityId,
+      category: 'pending',
+      kind: 'friend_request',
+      payload: { requesterPlayerId: oldPlayerId, requesterNickname: '注销人' },
+      created_at: nowMs,
+      read_at: null,
+      resolved_at: null,
+      expires_at: null,
+    });
+    server.database.mails.set('friend_req_resolved_keep', {
+      id: 'friend_req_resolved_keep',
+      player_id: neighbor.playerId,
+      city_id: neighbor.cityId,
+      category: 'pending',
+      kind: 'friend_request',
+      payload: { requesterPlayerId: oldPlayerId, requesterNickname: '注销人' },
+      created_at: nowMs - HOUR_MS,
+      read_at: nowMs - 500,
+      resolved_at: nowMs - 500,
+      expires_at: nowMs + 30 * DAY_MS,
     });
     const heldSlot = mustPresent(server.database.slots.get('c_1_1_10'), 'heldSlot');
     heldSlot.held_by = oldPlayerId;
@@ -530,7 +577,11 @@ describe('改名直扣、同步违规上报、资料修改、立即注销与每�
       free: true,
     });
     expect(heldSlot.held_by).toBeNull();
+    expect(inviteHeldSlot.held_by).toBeNull();
+    expect(inviteHeldSlot.held_for).toBeNull();
     expect(server.database.mails.has('m_del_1')).toBe(false);
+    expect(server.database.mails.has(pendingReqMailId)).toBe(false);
+    expect(server.database.mails.has('friend_req_resolved_keep')).toBe(true);
     expect(server.database.friendships.size).toBe(0);
     expect(server.database.invitations.size).toBe(0);
     expect(
@@ -778,6 +829,39 @@ describe('改名直扣、同步违规上报、资料修改、立即注销与每�
     expHoldSlot.held_until = nowMs - 1_000;
     expHoldSlot.held_for = 'reroll';
 
+    server.database.invitations.set('INVEXPIRED01', {
+      id: 'INVEXPIRED01',
+      code: 'INVEXPIRED01',
+      inviter_player_id: active29.playerId,
+      inviter_city_id: active29.cityId,
+      target_slot_id: 'c_1_1_13',
+      created_at: nowMs - 4 * DAY_MS,
+      expires_at: nowMs - 1_000,
+      used_by: null,
+      used_at: null,
+      revoked: false,
+    });
+    server.database.invitations.set('INVACTIVE001', {
+      id: 'INVACTIVE001',
+      code: 'INVACTIVE001',
+      inviter_player_id: active29.playerId,
+      inviter_city_id: active29.cityId,
+      target_slot_id: 'c_1_1_14',
+      created_at: nowMs - DAY_MS,
+      expires_at: nowMs + 2 * DAY_MS,
+      used_by: null,
+      used_at: null,
+      revoked: false,
+    });
+    const expInviteSlot = mustPresent(server.database.slots.get('c_1_1_13'), 'expInviteSlot');
+    expInviteSlot.held_by = active29.playerId;
+    expInviteSlot.held_until = nowMs - 1_000;
+    expInviteSlot.held_for = 'invite';
+    const liveInviteSlot = mustPresent(server.database.slots.get('c_1_1_14'), 'liveInviteSlot');
+    liveInviteSlot.held_by = active29.playerId;
+    liveInviteSlot.held_until = nowMs + 2 * DAY_MS;
+    liveInviteSlot.held_for = 'invite';
+
     const active29City = mustPresent(server.database.cities.get(active29.cityId), 'ac29City');
     active29City.credits_applied = 1;
     const oldAppliedCredit = mustPresent(
@@ -846,7 +930,13 @@ describe('改名直扣、同步违规上报、资料修改、立即注销与每�
     expect(server.database.mails.has('m_exp_notice')).toBe(false);
     expect(server.database.mails.has('m_unresolved_pending')).toBe(true);
     expect(server.database.slotOffers.has('offer_exp')).toBe(false);
+    expect(server.database.invitations.has('INVEXPIRED01')).toBe(false);
+    expect(server.database.invitations.has('INVACTIVE001')).toBe(true);
     expect(expHoldSlot.held_by).toBeNull();
+    expect(expInviteSlot.held_by).toBeNull();
+    expect(expInviteSlot.held_for).toBeNull();
+    expect(liveInviteSlot.held_by).toBe(active29.playerId);
+    expect(liveInviteSlot.held_for).toBe('invite');
     expect(server.database.credits.has(`opening:${active29.cityId}`)).toBe(false);
     expect(server.database.credits.has('ad_money:unapplied_old')).toBe(true);
     expect(server.database.regionResults.has('c_1_1_1')).toBe(false);

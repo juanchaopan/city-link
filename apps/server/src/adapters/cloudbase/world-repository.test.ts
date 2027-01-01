@@ -292,4 +292,219 @@ describe('云开发 world 仓储', () => {
     ).toEqual({ released: false });
     expect(fake.table('slot').get('c_1_1_2')?.free).toBe(false);
   });
+
+  it('listOpenRegionsByCountry 仅返回 state !== generating 的已开放地区并按 seq 升序', async () => {
+    const repo = createCloudbaseWorldRepository();
+    const bundle = buildCountryBundle(1, 10_000);
+    await repo.createCountryBundleIdempotent(bundle);
+    await repo.markRegionOpen('c_1_1', 10_000, 20_000);
+    const reg2 = fake.table('region').get('c_1_2');
+    if (reg2) reg2.state = 'full';
+
+    const open = await repo.listOpenRegionsByCountry('c_1');
+    expect(open.map((r) => r.id)).toEqual(['c_1_1', 'c_1_2']);
+  });
+
+  it('邀请仓储：幂等创建、按邀请人与地区格批量查、原子消费防并发双花、撤销与过期/注销清理', async () => {
+    const repo = createCloudbaseWorldRepository();
+    const bundle = buildCountryBundle(1, 10_000);
+    await repo.createCountryBundleIdempotent(bundle);
+    await repo.markRegionOpen('c_1_1', 10_000, 20_000);
+
+    const inv1 = {
+      id: 'CODE00000001',
+      code: 'CODE00000001',
+      inviter_player_id: 'p1',
+      inviter_city_id: 'p1_1',
+      target_slot_id: 'c_1_1_2',
+      created_at: 10_000,
+      expires_at: 50_000,
+      used_by: null,
+      used_at: null,
+      revoked: false,
+    };
+    const inv2 = {
+      id: 'CODE00000002',
+      code: 'CODE00000002',
+      inviter_player_id: 'p1',
+      inviter_city_id: 'p1_1',
+      target_slot_id: 'c_1_1_3',
+      created_at: 12_000,
+      expires_at: 18_000,
+      used_by: null,
+      used_at: null,
+      revoked: false,
+    };
+
+    expect(await repo.createInvitation(inv1)).toBe(true);
+    expect(await repo.createInvitation(inv1)).toBe(false);
+    expect(await repo.createInvitation(inv2)).toBe(true);
+    expect(await repo.findInvitationByCode('CODE00000001')).toEqual(inv1);
+    expect(await repo.findInvitationByCode('MISSING')).toBeNull();
+
+    // 批量查本地区槽位邀请（空数组不发查询，非空单次 _.in 查询）
+    const queries: FakeDbCall[] = [];
+    fake.onCall = (c) => queries.push(c);
+    expect(await repo.listActiveInvitationsByRegionSlots([], 15_000)).toEqual([]);
+    expect(queries).toHaveLength(0);
+
+    const bySlots = await repo.listActiveInvitationsByRegionSlots(
+      ['c_1_1_2', 'c_1_1_3', 'c_1_1_2'],
+      15_000,
+    );
+    expect(bySlots.map((i) => i.code)).toEqual(['CODE00000002', 'CODE00000001']);
+    expect(queries).toHaveLength(1);
+    fake.onCall = null;
+
+    expect((await repo.listActiveInvitationsByInviter('p1', 15_000)).map((i) => i.code)).toEqual([
+      'CODE00000002',
+      'CODE00000001',
+    ]);
+    // 过期后自动过滤 inv2
+    expect((await repo.listActiveInvitationsByInviter('p1', 20_000)).map((i) => i.code)).toEqual([
+      'CODE00000001',
+    ]);
+
+    // 原子消费：仅首次成功，第二次并发消费返回 false；过期邀请不可消费
+    expect(await repo.tryConsumeInvitation('CODE00000001', 'p_new', 20_000)).toBe(true);
+    expect(await repo.tryConsumeInvitation('CODE00000001', 'p_other', 20_500)).toBe(false);
+    expect(await repo.tryConsumeInvitation('CODE00000002', 'p_new', 20_000)).toBe(false);
+
+    // 撤销邀请后不可消费
+    await repo.createInvitation({
+      ...inv1,
+      id: 'CODE00000003',
+      code: 'CODE00000003',
+      target_slot_id: 'c_1_1_4',
+    });
+    await repo.revokeInvitation('CODE00000003');
+    expect(await repo.tryConsumeInvitation('CODE00000003', 'p_new', 20_000)).toBe(false);
+
+    // 过期邀请查询、单条删除、批量删除与释放过期 invite 留位
+    expect((await repo.listExpiredInvitations(20_000, 10)).map((i) => i.code)).toEqual([
+      'CODE00000002',
+    ]);
+    await repo.deleteInvitationByCode('CODE00000002');
+    expect(await repo.findInvitationByCode('CODE00000002')).toBeNull();
+    expect(await repo.deleteExpiredInvitationsBatch(60_000, 10)).toEqual({
+      deleted: 2,
+      hasMore: false,
+    });
+
+    const s2 = fake.table('slot').get('c_1_1_2');
+    const s3 = fake.table('slot').get('c_1_1_3');
+    const s4 = fake.table('slot').get('c_1_1_4');
+    if (s2) {
+      s2.held_by = 'p1';
+      s2.held_until = 15_000;
+      s2.held_for = 'invite';
+    }
+    if (s3) {
+      s3.held_by = 'p1';
+      s3.held_until = 15_000;
+      s3.held_for = 'reroll';
+    }
+    if (s4) {
+      s4.held_by = 'p1';
+      s4.held_until = 80_000;
+      s4.held_for = 'invite';
+    }
+    expect(await repo.releaseExpiredInviteSlotHolds(20_000, 10)).toBe(1);
+    expect(fake.table('slot').get('c_1_1_2')?.held_by).toBeNull();
+    expect(fake.table('slot').get('c_1_1_3')?.held_by).toBe('p1');
+    expect(fake.table('slot').get('c_1_1_4')?.held_by).toBe('p1');
+
+    // 注销释放该玩家所有 invite 留位并删除其发出的邀请
+    await repo.createInvitation({
+      ...inv1,
+      id: 'CODE00000004',
+      code: 'CODE00000004',
+      target_slot_id: 'c_1_1_4',
+      expires_at: 80_000,
+    });
+    expect(await repo.releasePlayerInviteHolds('p1')).toBe(1);
+    expect(fake.table('slot').get('c_1_1_4')?.held_by).toBeNull();
+    expect(fake.table('slot').get('c_1_1_3')?.held_by).toBe('p1');
+    expect(await repo.findInvitationByCode('CODE00000004')).toBeNull();
+  });
+
+  it('好友仓储：规范化主键防双发、批量点查去重与条件状态更新强一致', async () => {
+    const repo = createCloudbaseWorldRepository();
+    const doc = {
+      id: 'p_a_p_b',
+      player_a: 'p_b',
+      player_b: 'p_a',
+      status: 'pending' as const,
+      requested_by: 'p_b',
+      source: 'request' as const,
+      requested_at: 10_000,
+      decided_at: null,
+      cooldown_until: null,
+    };
+
+    expect(await repo.tryCreateFriendship(doc)).toBe(true);
+    // 反向入参触发同一规范化 _id，并发创建必返回 false
+    expect(await repo.tryCreateFriendship({ ...doc, requested_by: 'p_a' })).toBe(false);
+
+    const found = await repo.findFriendship('p_b', 'p_a');
+    expect(found).toMatchObject({
+      id: 'p_a_p_b',
+      player_a: 'p_a',
+      player_b: 'p_b',
+      status: 'pending',
+      requested_by: 'p_b',
+    });
+
+    // 条件更新：状态或 expectedRequestedBy 不符必返回 false
+    expect(
+      await repo.tryUpdateFriendship({
+        id: 'p_a_p_b',
+        expectedStatus: 'accepted',
+        next: { status: 'rejected' },
+      }),
+    ).toBe(false);
+    expect(
+      await repo.tryUpdateFriendship({
+        id: 'p_a_p_b',
+        expectedStatus: 'pending',
+        expectedRequestedBy: 'p_a',
+        next: { status: 'accepted', decided_at: 12_000 },
+      }),
+    ).toBe(false);
+    expect(
+      await repo.tryUpdateFriendship({
+        id: 'p_a_p_b',
+        expectedStatus: 'pending',
+        expectedRequestedBy: 'p_b',
+        next: { status: 'accepted', decided_at: 12_000 },
+      }),
+    ).toBe(true);
+
+    // 按玩家与状态查询 + 批量目标点查（单次 _.in 且跳过本人）
+    await repo.tryCreateFriendship({
+      id: 'p_a_p_c',
+      player_a: 'p_a',
+      player_b: 'p_c',
+      status: 'rejected',
+      requested_by: 'p_a',
+      source: 'request',
+      requested_at: 11_000,
+      decided_at: 11_500,
+      cooldown_until: 99_000,
+    });
+    expect((await repo.listFriendshipsByPlayer('p_a')).map((f) => f.id).sort()).toEqual([
+      'p_a_p_b',
+      'p_a_p_c',
+    ]);
+    expect((await repo.listFriendshipsByPlayer('p_b', 'accepted')).map((f) => f.id)).toEqual([
+      'p_a_p_b',
+    ]);
+    expect(await repo.listFriendshipsByPlayer('p_b', 'pending')).toEqual([]);
+
+    const queries: FakeDbCall[] = [];
+    fake.onCall = (c) => queries.push(c);
+    const batch = await repo.listFriendshipsWithTargets('p_a', ['p_a', 'p_b', 'p_c', 'p_b', 'p_z']);
+    expect(batch.map((f) => f.id).sort()).toEqual(['p_a_p_b', 'p_a_p_c']);
+    expect(queries).toHaveLength(1);
+  });
 });

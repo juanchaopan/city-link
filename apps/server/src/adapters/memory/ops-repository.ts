@@ -185,6 +185,51 @@ function deleteMailsMatchingInMemory(
   return { deleted: toDelete.length, hasMore };
 }
 
+function upsertFriendRequestMailInMemory(db: MemoryDatabase, doc: MailDoc): MailDoc {
+  const normalized: MailDoc = {
+    ...cloneRecord(doc),
+    category: 'pending',
+    kind: 'friend_request',
+    read_at: null,
+    resolved_at: null,
+    expires_at: null,
+  };
+  db.mails.set(normalized.id, normalized);
+  return cloneRecord(normalized);
+}
+
+function resolveMailByIdInMemory(
+  db: MemoryDatabase,
+  mailId: string,
+  playerId: string,
+  resolvedAt: number,
+  expiresAt: number,
+): boolean {
+  const mail = db.mails.get(mailId);
+  if (mail?.player_id !== playerId || mail.resolved_at !== null) return false;
+  mail.resolved_at = resolvedAt;
+  mail.expires_at = expiresAt;
+  return true;
+}
+
+function deleteUnresolvedFriendRequestMailsFromInMemory(
+  db: MemoryDatabase,
+  requesterPlayerId: string,
+): number {
+  let deleted = 0;
+  for (const [id, mail] of db.mails.entries()) {
+    if (
+      normalizeMailKind(mail.kind) === 'friend_request' &&
+      mail.resolved_at === null &&
+      mail.payload.requesterPlayerId === requesterPlayerId
+    ) {
+      db.mails.delete(id);
+      deleted += 1;
+    }
+  }
+  return deleted;
+}
+
 /** 内存版 mail 仓储。 */
 export function createMemoryMailRepository(
   db: MemoryDatabase = createMemoryDatabase(),
@@ -199,6 +244,14 @@ export function createMemoryMailRepository(
       db.mails.set(stored.id, stored);
       return Promise.resolve({ created: true, mail: cloneRecord(stored) });
     },
+
+    upsertFriendRequestMail: (doc) => Promise.resolve(upsertFriendRequestMailInMemory(db, doc)),
+
+    resolveMailById: (mailId, playerId, resolvedAt, expiresAt) =>
+      Promise.resolve(resolveMailByIdInMemory(db, mailId, playerId, resolvedAt, expiresAt)),
+
+    deleteUnresolvedFriendRequestMailsFrom: (requesterPlayerId) =>
+      Promise.resolve(deleteUnresolvedFriendRequestMailsFromInMemory(db, requesterPlayerId)),
 
     listMailsByPlayer(playerId) {
       const matched = Array.from(db.mails.values())

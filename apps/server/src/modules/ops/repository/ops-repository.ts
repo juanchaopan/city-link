@@ -150,6 +150,14 @@ export interface CreateMailResult {
 /** mail 仓储接口。 */
 export interface MailRepository {
   createMailIdempotent(doc: MailDoc): Promise<CreateMailResult>;
+  upsertFriendRequestMail(doc: MailDoc): Promise<MailDoc>;
+  resolveMailById(
+    mailId: string,
+    playerId: string,
+    resolvedAt: number,
+    expiresAt: number,
+  ): Promise<boolean>;
+  deleteUnresolvedFriendRequestMailsFrom(requesterPlayerId: string): Promise<number>;
   listMailsByPlayer(playerId: string): Promise<MailDoc[]>;
   markMailsRead(
     playerId: string,

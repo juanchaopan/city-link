@@ -382,4 +382,85 @@ describe('云开发 ops 仓储', () => {
     expect(await quotaRepo.deleteByPlayer('p1')).toBe(2);
     expect(await quotaRepo.findByPlayer('p1')).toEqual([]);
   });
+
+  it('mail 仓储支持好友申请信确定性原地刷新、条件标记解决及注销清理未解决申请信', async () => {
+    const mailRepo = createCloudbaseMailRepository();
+    const mailId = 'friend_req_p1_p2';
+
+    // 1. 首次创建好友申请信
+    await mailRepo.upsertFriendRequestMail({
+      id: mailId,
+      player_id: 'p2',
+      city_id: 'p2_1',
+      category: 'pending',
+      kind: 'friend_request',
+      payload: { requesterPlayerId: 'p1', requesterNickname: '海獭' },
+      created_at: 10_000,
+      read_at: null,
+      resolved_at: null,
+      expires_at: null,
+    });
+
+    // 2. 条件标记已解决：非本人返回 false，本人首次返回 true，重复返回 false
+    expect(await mailRepo.resolveMailById(mailId, 'p1', 12_000, 99_000)).toBe(false);
+    expect(await mailRepo.resolveMailById(mailId, 'p2', 12_000, 99_000)).toBe(true);
+    expect(await mailRepo.resolveMailById(mailId, 'p2', 13_000, 99_000)).toBe(false);
+    expect(fake.table('mail').get(mailId)).toMatchObject({
+      resolved_at: 12_000,
+      expires_at: 99_000,
+    });
+
+    // 3. 冷却期满后原地刷新同 _id 好友申请信：覆盖 created_at 并清空 read_at/resolved_at/expires_at
+    await mailRepo.upsertFriendRequestMail({
+      id: mailId,
+      player_id: 'p2',
+      city_id: 'p2_1',
+      category: 'pending',
+      kind: 'friend_request',
+      payload: { requesterPlayerId: 'p1', requesterNickname: '海獭新名' },
+      created_at: 50_000,
+      read_at: 11_000,
+      resolved_at: 12_000,
+      expires_at: 99_000,
+    });
+    expect(fake.table('mail').get(mailId)).toMatchObject({
+      created_at: 50_000,
+      read_at: null,
+      resolved_at: null,
+      expires_at: null,
+      payload: { requesterPlayerId: 'p1', requesterNickname: '海獭新名' },
+    });
+
+    // 4. 注销清理该申请人发出的未解决好友申请信，保留已解决的与他人的
+    await mailRepo.upsertFriendRequestMail({
+      id: 'friend_req_p1_p3',
+      player_id: 'p3',
+      city_id: 'p3_1',
+      category: 'pending',
+      kind: 'friend_request',
+      payload: { requesterPlayerId: 'p1', requesterNickname: '海獭新名' },
+      created_at: 51_000,
+      read_at: null,
+      resolved_at: null,
+      expires_at: null,
+    });
+    await mailRepo.resolveMailById('friend_req_p1_p3', 'p3', 52_000, 99_000);
+    await mailRepo.upsertFriendRequestMail({
+      id: 'friend_req_p9_p2',
+      player_id: 'p2',
+      city_id: 'p2_1',
+      category: 'pending',
+      kind: 'friend_request',
+      payload: { requesterPlayerId: 'p9', requesterNickname: '他人' },
+      created_at: 51_000,
+      read_at: null,
+      resolved_at: null,
+      expires_at: null,
+    });
+
+    expect(await mailRepo.deleteUnresolvedFriendRequestMailsFrom('p1')).toBe(1);
+    expect(fake.table('mail').has(mailId)).toBe(false);
+    expect(fake.table('mail').has('friend_req_p1_p3')).toBe(true);
+    expect(fake.table('mail').has('friend_req_p9_p2')).toBe(true);
+  });
 });

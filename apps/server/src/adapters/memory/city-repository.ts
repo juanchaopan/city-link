@@ -653,6 +653,23 @@ function listCitiesByPlayerInMemory(db: MemoryDatabase, playerId: string): CityD
     .map(cloneCityDoc);
 }
 
+function listCitiesByPlayerIdsInMemory(
+  db: MemoryDatabase,
+  playerIds: readonly string[],
+): CityDoc[] {
+  if (playerIds.length === 0) return [];
+  const idSet = new Set(playerIds);
+  return Array.from(db.cities.values())
+    .filter((c) => idSet.has(c.player_id))
+    .map(cloneCityDoc);
+}
+
+function listCitiesByRegionInMemory(db: MemoryDatabase, regionId: string): CityDoc[] {
+  return Array.from(db.cities.values())
+    .filter((c) => c.region_id === regionId && c.status === 'active')
+    .map(cloneCityDoc);
+}
+
 function listHistoryCitiesByPlayersInMemory(
   db: MemoryDatabase,
   playerIds: readonly string[],
@@ -698,6 +715,15 @@ function listCitySnapshotsByIdsInMemory(
   return uniqueIds
     .map((id) => db.citySnapshots.get(id))
     .filter((s): s is CitySnapshotDoc => s !== undefined)
+    .map(cloneRecord);
+}
+
+function listCitySnapshotsByRegionInMemory(
+  db: MemoryDatabase,
+  regionId: string,
+): CitySnapshotDoc[] {
+  return Array.from(db.citySnapshots.values())
+    .filter((s) => s.region_id === regionId)
     .map(cloneRecord);
 }
 
@@ -1121,23 +1147,56 @@ function buildMemoryCitySettlementRepoMethods(
   };
 }
 
-/** 内存版 city 仓储：完整支持开新城事务、盖章同步、边界接口原子事务、地区结算摘要与城市结束。 */
-export function createMemoryCityRepository(
-  db: MemoryDatabase = createMemoryDatabase(),
-): CityRepository {
+function buildMemoryCityQueryMethods(
+  db: MemoryDatabase,
+): Pick<
+  CityRepository,
+  | 'findCityById'
+  | 'findCitiesByIds'
+  | 'listCitiesByPlayer'
+  | 'listCitiesByPlayerIds'
+  | 'listCitiesByRegion'
+  | 'listHistoryCitiesByPlayers'
+  | 'findCitySummary'
+  | 'findCitySummariesByIds'
+  | 'findCityInbox'
+  | 'findBorderPairById'
+  | 'listBorderPairsByCity'
+  | 'findCitySnapshotsByIds'
+  | 'listCitySnapshotsByRegion'
+> {
   return {
-    createCityTransaction: (input) => Promise.resolve(runCreateCityTxInMemory(db, input)),
     findCityById: (cityId) => {
       const found = db.cities.get(cityId);
       return Promise.resolve(found ? cloneCityDoc(found) : null);
     },
     findCitiesByIds: (cityIds) => Promise.resolve(listCitiesByIdsInMemory(db, cityIds)),
     listCitiesByPlayer: (playerId) => Promise.resolve(listCitiesByPlayerInMemory(db, playerId)),
+    listCitiesByPlayerIds: (playerIds) =>
+      Promise.resolve(listCitiesByPlayerIdsInMemory(db, playerIds)),
+    listCitiesByRegion: (regionId) => Promise.resolve(listCitiesByRegionInMemory(db, regionId)),
     listHistoryCitiesByPlayers: (playerIds) =>
       Promise.resolve(listHistoryCitiesByPlayersInMemory(db, playerIds)),
     findCitySummary: (cityId) => Promise.resolve(cloneFromMap(db.citySummaries, cityId)),
     findCitySummariesByIds: (cityIds) =>
       Promise.resolve(listCitySummariesByIdsInMemory(db, cityIds)),
+    findCityInbox: (cityId) => Promise.resolve(cloneFromMap(db.cityInboxes, cityId)),
+    findBorderPairById: (pairId) => Promise.resolve(cloneFromMap(db.borderPairs, pairId)),
+    listBorderPairsByCity: (cityId) => Promise.resolve(listBorderPairsByCityInMemory(db, cityId)),
+    findCitySnapshotsByIds: (cityIds) =>
+      Promise.resolve(listCitySnapshotsByIdsInMemory(db, cityIds)),
+    listCitySnapshotsByRegion: (regionId) =>
+      Promise.resolve(listCitySnapshotsByRegionInMemory(db, regionId)),
+  };
+}
+
+/** 内存版 city 仓储：完整支持开新城事务、盖章同步、边界接口原子事务、地区结算摘要与城市结束。 */
+export function createMemoryCityRepository(
+  db: MemoryDatabase = createMemoryDatabase(),
+): CityRepository {
+  return {
+    ...buildMemoryCityQueryMethods(db),
+    createCityTransaction: (input) => Promise.resolve(runCreateCityTxInMemory(db, input)),
     updateCitySessionIfActive: (cityId, sessionId, sessionAt) =>
       Promise.resolve(updateCitySessionIfActiveInMemory(db, cityId, sessionId, sessionAt)),
     updateCitySessionAt: (cityId, sessionAt) => {
@@ -1148,17 +1207,12 @@ export function createMemoryCityRepository(
       markHistoryEndSeenInMemory(db, playerId, seenAt);
       return Promise.resolve();
     },
-    findCityInbox: (cityId) => Promise.resolve(cloneFromMap(db.cityInboxes, cityId)),
-    findBorderPairById: (pairId) => Promise.resolve(cloneFromMap(db.borderPairs, pairId)),
-    listBorderPairsByCity: (cityId) => Promise.resolve(listBorderPairsByCityInMemory(db, cityId)),
     backfillBorderPairCity: (pairId, slotId, cityId) =>
       Promise.resolve(backfillBorderInMemory(db, pairId, slotId, cityId)),
     deliverMoveInMailIdempotent: (mail, neighborCityId) =>
       Promise.resolve(deliverMailInMemory(db, mail, neighborCityId)),
     upsertCitySnapshotIfNewer: (snapshot, expectedSyncSeq) =>
       Promise.resolve(upsertCitySnapshotIfNewerInMemory(db, snapshot, expectedSyncSeq)),
-    findCitySnapshotsByIds: (cityIds) =>
-      Promise.resolve(listCitySnapshotsByIdsInMemory(db, cityIds)),
     stampCitySync: (input) => Promise.resolve(stampCityInMemory(db, input)),
     markLastBatchPostCommitDone: (cityId, expectedSyncSeq) =>
       Promise.resolve(markPostCommitDoneInMemory(db, cityId, expectedSyncSeq)),

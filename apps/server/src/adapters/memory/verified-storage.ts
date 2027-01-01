@@ -1,7 +1,7 @@
 import type { VerifiedDataStorage } from '../../modules/city/repository/city-repository';
 import { createMemoryDatabase, type MemoryDatabase } from './store';
 
-/** 内存版已核数据文件存储（浏览器与单元测试共用，无 Node API）。 */
+/** 内存版已核数据与参观快照文件存储（浏览器与单元测试共用，无 Node API）。 */
 export function createMemoryVerifiedStorage(
   db: MemoryDatabase = createMemoryDatabase(),
 ): VerifiedDataStorage {
@@ -18,6 +18,11 @@ export function createMemoryVerifiedStorage(
     remove(fileId) {
       db.verifiedFiles.delete(fileId);
       return Promise.resolve();
+    },
+    getTempFileUrl(fileIdOrPath) {
+      const target = fileIdOrPath.trim();
+      if (target.length === 0) return Promise.resolve(null);
+      return Promise.resolve(db.verifiedFiles.has(target) ? target : null);
     },
   };
 }
