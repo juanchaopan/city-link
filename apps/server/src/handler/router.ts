@@ -1,6 +1,4 @@
 import {
-  buildViolatedCityDisplayName,
-  type ActiveCityBootstrap,
   type CityListResult,
   type CityNeighborsResult,
   type CitySyncResult,
@@ -224,23 +222,8 @@ function checkRequestConfigVersion(request: GameRequest, ops: OpsService): void 
   }
 }
 
-const V14_PROTOCOL_VERSION = 14;
-
-function downgradeBootstrapCityForV13(
-  city: ActiveCityBootstrap,
-  avatarId: number,
-): ActiveCityBootstrap {
-  if (city.nameStatus !== 'violated') return city;
-  return {
-    ...city,
-    name: buildViolatedCityDisplayName(avatarId),
-    nameStatus: 'default',
-  };
-}
-
 async function handleEnter(
   openid: string,
-  protocolVersion: number,
   services: Services,
   maintenance: MaintenanceStatus,
 ): Promise<EnterResult> {
@@ -249,9 +232,6 @@ async function handleEnter(
     services.ops.isNewPlayerPaused(),
     services.ops.getSyncIntervalSec(),
   ]);
-  const isV13 = protocolVersion < V14_PROTOCOL_VERSION;
-  const compatPlayerNameStatus =
-    isV13 && player.name_status === 'violated' ? ('default' as const) : player.name_status;
 
   const base = {
     playerId: player.id,
@@ -261,7 +241,7 @@ async function handleEnter(
     privacyVersion: player.privacy_version,
     avatarId: player.avatar_id,
     nickname: player.nickname.length > 0 ? player.nickname : null,
-    playerNameStatus: compatPlayerNameStatus,
+    playerNameStatus: player.name_status,
     playerCityCount: player.city_count,
     newPlayerPaused,
     syncIntervalSec,
@@ -282,14 +262,11 @@ async function handleEnter(
       verifiedHoursMilli: outcome.verifiedHoursMilli,
       level: outcome.city.level,
     });
-    const city = isV13
-      ? downgradeBootstrapCityForV13(outcome.city, player.avatar_id)
-      : outcome.city;
     return {
       ...base,
       state: 'active_city',
       sessionId: outcome.sessionId,
-      city,
+      city: outcome.city,
       ...(outcome.offlineClaim ? { offlineClaim: outcome.offlineClaim } : {}),
       adRuntime,
     };
@@ -394,16 +371,12 @@ async function handleCityCreateAction(
   openid: string,
   services: Services,
 ) {
-  const created = await services.city.createCity({
+  return services.city.createCity({
     player,
     openid,
     slotId: request.slotId,
     name: request.name,
   });
-  if (request.protocolVersion < V14_PROTOCOL_VERSION) {
-    return { ...created, city: downgradeBootstrapCityForV13(created.city, player.avatar_id) };
-  }
-  return created;
 }
 
 async function handleSessionResumeAction(
@@ -411,18 +384,12 @@ async function handleSessionResumeAction(
   player: PlayerDoc,
   services: Services,
 ) {
-  const resumed = await services.city.resumeSession({
+  return services.city.resumeSession({
     player,
     cityId: request.cityId,
     sessionId: request.sessionId,
     forceTakeover: request.forceTakeover,
   });
-  if (request.protocolVersion >= V14_PROTOCOL_VERSION) return resumed;
-  return {
-    ...resumed,
-    ...(resumed.city ? { city: downgradeBootstrapCityForV13(resumed.city, player.avatar_id) } : {}),
-    ...(resumed.playerNameStatus === 'violated' ? { playerNameStatus: 'default' as const } : {}),
-  };
 }
 
 async function handleCityScopedAction(
@@ -615,6 +582,34 @@ async function handleMyCityOrAccountAction(
   }
 }
 
+type SocialOrMapRequest = Extract<
+  GameRequest,
+  {
+    action:
+      | 'world.regionMap'
+      | 'world.countryMap'
+      | 'invite.create'
+      | 'friend.request'
+      | 'friend.respond'
+      | 'friend.list'
+      | 'city.visit';
+  }
+>;
+
+const SOCIAL_OR_MAP_ACTIONS = new Set<string>([
+  'world.regionMap',
+  'world.countryMap',
+  'invite.create',
+  'friend.request',
+  'friend.respond',
+  'friend.list',
+  'city.visit',
+]);
+
+function isSocialOrMapAction(request: GameRequest): request is SocialOrMapRequest {
+  return SOCIAL_OR_MAP_ACTIONS.has(request.action);
+}
+
 async function routeAuthenticatedAction(
   request: Exclude<GameRequest, { action: 'ping' }>,
   caller: Caller,
@@ -630,9 +625,12 @@ async function routeAuthenticatedAction(
   if (isMailAction(request)) {
     return handleMailAction(request, caller, services);
   }
+  if (isSocialOrMapAction(request)) {
+    throw new AppError('BAD_REQUEST', '社交、地图与参观接口尚未接入');
+  }
   switch (request.action) {
     case 'enter':
-      return handleEnter(caller.openid, request.protocolVersion, services, maintenance);
+      return handleEnter(caller.openid, services, maintenance);
     case 'privacy.agree':
       return services.identity.agreePrivacy(caller.openid, request.version);
     case 'slot.preview':

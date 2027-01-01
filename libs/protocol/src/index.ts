@@ -13,6 +13,7 @@ import {
   creditSourceSchema,
   edgeDirectionSchema,
   errorCodeSchema,
+  friendRelationStatusSchema,
   legacyStubKindSchema,
   maintenanceStatusSchema,
   MAX_REQUEST_STRING_LENGTH,
@@ -31,6 +32,7 @@ import {
   type CreditSource,
   type EdgeDirection,
   type ErrorCode,
+  type FriendRelationStatus,
   type LegacyStubKind,
   type MaintenanceStatus,
   type NameStatus,
@@ -58,7 +60,18 @@ import {
 import { cityNeighborsRequestSchema } from './neighbors';
 import { notifySubscribeRequestSchema } from './notify';
 import { offlineCollectRequestSchema } from './offline';
-import { slotPreviewRequestSchema, slotSelectRequestSchema } from './slot';
+import { slotPreviewItemSchema, slotPreviewRequestSchema, slotSelectRequestSchema } from './slot';
+import {
+  cityVisitRequestSchema,
+  friendListRequestSchema,
+  friendRequestRequestSchema,
+  friendRespondRequestSchema,
+  inviteCodeSchema,
+  inviteCreateRequestSchema,
+  inviteOutcomeSchema,
+  worldCountryMapRequestSchema,
+  worldRegionMapRequestSchema,
+} from './social';
 import {
   citySyncRequestSchema,
   creditListRequestSchema,
@@ -74,6 +87,7 @@ export {
   creditSourceSchema,
   edgeDirectionSchema,
   errorCodeSchema,
+  friendRelationStatusSchema,
   legacyStubKindSchema,
   maintenanceStatusSchema,
   MAX_VISIT_FILE_LENGTH,
@@ -89,6 +103,7 @@ export {
   type CreditSource,
   type EdgeDirection,
   type ErrorCode,
+  type FriendRelationStatus,
   type LegacyStubKind,
   type MaintenanceStatus,
   type NameStatus,
@@ -301,6 +316,78 @@ export {
 } from './offline';
 
 export {
+  cityVisitRequestSchema,
+  cityVisitResultSchema,
+  countryMapGatewaySchema,
+  countryMapMetaSchema,
+  countryMapRegionSchema,
+  countryMapRiverSegmentSchema,
+  crossRegionDirectionSchema,
+  crossRegionInviteSlotSchema,
+  friendCurrentCitySchema,
+  friendHistoryCitySchema,
+  friendListRequestSchema,
+  friendListResultSchema,
+  friendRequestRequestSchema,
+  friendRequestResultSchema,
+  friendRespondRequestSchema,
+  friendRespondResultSchema,
+  friendSummarySchema,
+  inviteCodeSchema,
+  inviteCreateRequestSchema,
+  inviteCreateResultSchema,
+  inviteOutcomeSchema,
+  inviteOutcomeStatusSchema,
+  MAX_INVITE_CODE_LENGTH,
+  MAX_VISIT_SNAPSHOT_URL_LENGTH,
+  MIN_INVITE_CODE_LENGTH,
+  regionMapInviteHoldSchema,
+  regionMapLinkKindSchema,
+  regionMapLinkSchema,
+  regionMapMetaSchema,
+  regionMapSlotCitySchema,
+  regionMapSlotSchema,
+  visitModeSchema,
+  worldCountryMapRequestSchema,
+  worldCountryMapResultSchema,
+  worldRegionMapRequestSchema,
+  worldRegionMapResultSchema,
+  type CityVisitRequest,
+  type CityVisitResult,
+  type CountryMapGateway,
+  type CountryMapMeta,
+  type CountryMapRegion,
+  type CountryMapRiverSegment,
+  type CrossRegionDirection,
+  type CrossRegionInviteSlot,
+  type FriendCurrentCity,
+  type FriendHistoryCity,
+  type FriendListRequest,
+  type FriendListResult,
+  type FriendRequestRequest,
+  type FriendRequestResult,
+  type FriendRespondRequest,
+  type FriendRespondResult,
+  type FriendSummary,
+  type InviteCode,
+  type InviteCreateRequest,
+  type InviteCreateResult,
+  type InviteOutcome,
+  type InviteOutcomeStatus,
+  type RegionMapInviteHold,
+  type RegionMapLink,
+  type RegionMapLinkKind,
+  type RegionMapMeta,
+  type RegionMapSlot,
+  type RegionMapSlotCity,
+  type VisitMode,
+  type WorldCountryMapRequest,
+  type WorldCountryMapResult,
+  type WorldRegionMapRequest,
+  type WorldRegionMapResult,
+} from './social';
+
+export {
   baselineRebuildSchema,
   borderPortActiveHeadSchema,
   borderPortHeadSchema,
@@ -408,8 +495,8 @@ export {
 } from './sync';
 
 /** 当前协议版本。服务端兼容当前和上一版，更旧的客户端要提示更新。 */
-export const PROTOCOL_VERSION = 14;
-export const MIN_PROTOCOL_VERSION = 13;
+export const PROTOCOL_VERSION = 15;
+export const MIN_PROTOCOL_VERSION = 14;
 
 /** 判断请求协议版本是否位于服务端兼容窗口 [MIN_PROTOCOL_VERSION, PROTOCOL_VERSION] 内。 */
 export function isSupportedProtocolVersion(version: number): boolean {
@@ -494,6 +581,7 @@ export type PingResult = z.infer<typeof pingResultSchema>;
 export const enterRequestSchema = requestEnvelopeSchema.extend({
   action: z.literal('enter'),
   configVersion: z.number().int().positive().optional(),
+  inviteCode: inviteCodeSchema.optional(),
 });
 export type EnterRequest = z.infer<typeof enterRequestSchema>;
 /** `offlineClaim` 是最近一张还没收下的离线记录，没有就不带。 */
@@ -516,6 +604,8 @@ export const enterResultSchema = z.object({
   adRuntime: adRuntimeSchema.optional(),
   playerNameStatus: nameStatusSchema.optional(),
   playerCityCount: nonNegIntSchema.optional(),
+  inviteOutcome: inviteOutcomeSchema.optional(),
+  invitedSlot: slotPreviewItemSchema.optional(),
 });
 export type EnterResult = z.infer<typeof enterResultSchema>;
 
@@ -537,6 +627,7 @@ export const cityCreateRequestSchema = requestEnvelopeSchema.extend({
   action: z.literal('city.create'),
   slotId: requestIdSchema,
   name: z.string().max(MAX_REQUEST_STRING_LENGTH),
+  inviteCode: inviteCodeSchema.optional(),
 });
 export type CityCreateRequest = z.infer<typeof cityCreateRequestSchema>;
 export const cityCreateResultSchema = z.object({
@@ -545,6 +636,7 @@ export const cityCreateResultSchema = z.object({
   alreadyCreated: z.boolean(),
   usedDefaultName: z.boolean(),
   city: activeCityBootstrapSchema,
+  replacedTaken: z.boolean().optional(),
 });
 export type CityCreateResult = z.infer<typeof cityCreateResultSchema>;
 
@@ -599,6 +691,13 @@ export const gameRequestSchema = z.discriminatedUnion('action', [
   cityRegisterVisitRequestSchema,
   accountUpdateProfileRequestSchema,
   accountDeleteRequestSchema,
+  worldRegionMapRequestSchema,
+  worldCountryMapRequestSchema,
+  inviteCreateRequestSchema,
+  friendRequestRequestSchema,
+  friendRespondRequestSchema,
+  friendListRequestSchema,
+  cityVisitRequestSchema,
 ]);
 export type GameRequest = z.infer<typeof gameRequestSchema>;
 

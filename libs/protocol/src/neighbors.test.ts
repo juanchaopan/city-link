@@ -164,6 +164,25 @@ describe('邻居概览协议 v5（neighbors.ts）', () => {
     expect(
       neighborCitySummarySchema.safeParse(buildNeighborCity({ protectedUntil: -1 })).success,
     ).toBe(false);
+
+    const withSocial = buildNeighborCity({
+      playerId: 'p_2',
+      friendStatus: 'cooldown',
+      friendCooldownDaysLeft: 5,
+    });
+    expect(neighborCitySummarySchema.parse(withSocial)).toEqual(withSocial);
+    expect(neighborCitySummarySchema.safeParse(buildNeighborCity({ playerId: '' })).success).toBe(
+      false,
+    );
+    expect(
+      neighborCitySummarySchema.safeParse(buildNeighborCity({ friendCooldownDaysLeft: 0 })).success,
+    ).toBe(false);
+    expect(
+      neighborCitySummarySchema.safeParse({
+        ...validCity,
+        friendStatus: 'blocked',
+      }).success,
+    ).toBe(false);
   });
 
   it('校验单城全部干线折线总点数不得超过 MAX_NEIGHBOR_TRUNK_TOTAL_POINTS（1024）', () => {

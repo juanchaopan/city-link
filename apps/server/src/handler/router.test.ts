@@ -1,6 +1,5 @@
 import { CONFIG_VERSION } from '@city-link/sim';
 import {
-  buildViolatedCityDisplayName,
   MAX_SYNC_REQUEST_BYTES,
   MAX_SYNC_RESPONSE_BYTES,
   MIN_PROTOCOL_VERSION,
@@ -1259,7 +1258,6 @@ describe('入口路由与滑窗限流、维护模式', () => {
       slotX: 0,
       slotY: 0,
     };
-    const expectedMasked = buildViolatedCityDisplayName(5);
 
     const services = createStubServices();
     services.identity.resolveOrCreatePlayer = () =>
@@ -1268,66 +1266,66 @@ describe('入口路由与滑窗限流、维护模式', () => {
     services.city.enterCityBootstrap = () =>
       Promise.resolve({
         kind: 'active_city',
-        sessionId: 'sess-v13',
+        sessionId: 'sess-v14',
         city: violatedCityBootstrap,
       });
     services.city.resumeSession = () =>
       Promise.resolve({
         serverTime: 42,
-        sessionId: 'sess-v13',
+        sessionId: 'sess-v14',
         city: violatedCityBootstrap,
         playerNameStatus: 'violated',
       });
     services.city.createCity = () =>
       Promise.resolve({
         serverTime: 42,
-        sessionId: 'sess-v13',
+        sessionId: 'sess-v14',
         alreadyCreated: true,
         usedDefaultName: false,
         city: violatedCityBootstrap,
       });
     const handle = createRouter(services);
 
-    // v13 客户端：enter / session.resume / city.create 均不得出现 'violated'
+    // v13 客户端低于 MIN_PROTOCOL_VERSION（14），直接返回 CLIENT_OUTDATED
     const enterV13 = await handle({ action: 'enter', protocolVersion: 13 }, caller);
-    expect(enterV13).toMatchObject({
-      ok: true,
-      data: {
-        playerNameStatus: 'default',
-        city: { name: expectedMasked, nameStatus: 'default' },
-      },
-    });
-    const resumeV13 = await handle(
-      { action: 'session.resume', protocolVersion: 13, cityId: 'player-1_1', forceTakeover: true },
-      caller,
-    );
-    expect(resumeV13).toMatchObject({
-      ok: true,
-      data: {
-        playerNameStatus: 'default',
-        city: { name: expectedMasked, nameStatus: 'default' },
-      },
-    });
-    const createV13 = await handle(
-      { action: 'city.create', protocolVersion: 13, slotId: 'c_1_1_1', name: '青川' },
-      caller,
-    );
-    expect(createV13).toMatchObject({
-      ok: true,
-      data: {
-        city: { name: expectedMasked, nameStatus: 'default' },
-      },
+    expect(enterV13).toEqual({
+      ok: false,
+      code: 'CLIENT_OUTDATED',
+      requestId: caller.requestId,
     });
 
-    // v14 客户端：完整保留 violated 状态
-    const enterV14 = await handle({ action: 'enter', protocolVersion: 14 }, caller);
-    expect(enterV14).toMatchObject({
-      ok: true,
-      data: {
-        playerNameStatus: 'violated',
-        city: { name: '违规城名', nameStatus: 'violated' },
-      },
-    });
+    // v14 / v15 客户端：完整保留 violated 状态
+    for (const protocolVersion of [14, 15] as const) {
+      const enterRes = await handle({ action: 'enter', protocolVersion }, caller);
+      expect(enterRes).toMatchObject({
+        ok: true,
+        data: {
+          playerNameStatus: 'violated',
+          city: { name: '违规城名', nameStatus: 'violated' },
+        },
+      });
+      const resumeRes = await handle(
+        { action: 'session.resume', protocolVersion, cityId: 'player-1_1', forceTakeover: true },
+        caller,
+      );
+      expect(resumeRes).toMatchObject({
+        ok: true,
+        data: {
+          playerNameStatus: 'violated',
+          city: { name: '违规城名', nameStatus: 'violated' },
+        },
+      });
+      const createRes = await handle(
+        { action: 'city.create', protocolVersion, slotId: 'c_1_1_1', name: '青川' },
+        caller,
+      );
+      expect(createRes).toMatchObject({
+        ok: true,
+        data: {
+          city: { name: '违规城名', nameStatus: 'violated' },
+        },
+      });
+    }
   });
 
   it('city.list 回包超 256 KB 自动截断尾部较旧历史城，清空后仍超限时返回 INTERNAL', async () => {
