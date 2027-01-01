@@ -75,6 +75,11 @@ function syncHudVisibility(rt: CityScreenRuntime, hudLayer: Container): void {
   hudLayer.visible = !isAnyStandaloneViewOpen(rt) && (mode === 'idle' || mode === 'tray');
 }
 
+function notifyGatesChanged(rt: CityScreenRuntime): void {
+  rt.onOfflineGateChanged?.();
+  rt.onOnboardingUiChanged?.();
+}
+
 const SOURCE_CARD_IDS: Readonly<Record<Exclude<DataViewEntrySource, 'map' | 'e2'>, string>> = {
   c3: 'population',
   c4: 'satisfaction',
@@ -115,7 +120,7 @@ function finishClosing(
   rt.buildHost?.dismissOverlay();
   syncHudVisibility(rt, layers.hudLayer);
   if (returnToSource) reopenViewSourceOverlay(source, overlayStack, rt, returnTileIndex);
-  rt.onOfflineGateChanged?.();
+  notifyGatesChanged(rt);
 }
 
 function closePopulationView(deps: DataViewDeps, returnToSource: boolean): void {
@@ -308,7 +313,7 @@ function createPopulationViewController(
       if (frozenTimeMs !== undefined) rt.mapView?.setPopulationOverlayFrozenTime(frozenTimeMs);
       rt.populationViewUi ??= mountPopulationViewUi(deps, close);
       refreshPopulationViewUi(rt);
-      rt.onOfflineGateChanged?.();
+      notifyGatesChanged(rt);
     },
     close,
     refresh: () => {
@@ -374,7 +379,7 @@ function createServiceDataViewController(
       applyOpenServiceViewOptions(rt, mode, options);
       rt.serviceViewUi ??= mountServiceViewUi(deps, close);
       refreshServiceViewUi(rt);
-      rt.onOfflineGateChanged?.();
+      notifyGatesChanged(rt);
     },
     close,
     refresh: () => {
@@ -410,7 +415,7 @@ function closeEconomyView(deps: DataViewDeps, returnToC1: boolean): void {
   if (returnToC1) {
     overlayStack.openPrimary({ kind: 'mini-card', id: 'money' });
   }
-  rt.onOfflineGateChanged?.();
+  notifyGatesChanged(rt);
 }
 
 function createEconomyViewController(
@@ -454,7 +459,7 @@ function createEconomyViewController(
         layers.economyViewLayer.addChild(rt.economyViewUi.view);
       }
       refresh();
-      rt.onOfflineGateChanged?.();
+      notifyGatesChanged(rt);
     },
     close,
     refresh,
@@ -504,13 +509,13 @@ export function createCityTrafficFlow(
     onOpened: () => {
       overlayStack.dismissPrimaryOverlay();
       setViewLayersVisible(false);
-      rt.onOfflineGateChanged?.();
+      notifyGatesChanged(rt);
     },
     onClosed: () => {
       applyServiceViewToMap(rt);
       if (rt.populationViewMode !== 'off') rt.mapView?.setPopulationViewMode(rt.populationViewMode);
       setViewLayersVisible(true);
-      rt.onOfflineGateChanged?.();
+      notifyGatesChanged(rt);
     },
   });
 }

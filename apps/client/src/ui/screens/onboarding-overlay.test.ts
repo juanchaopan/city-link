@@ -1043,4 +1043,64 @@ describe('工作单元 4 UI：跳过按钮排布、A3/A3b/A3c 引导层、结束
     mapGuide.destroy();
     onboardingController.dispose();
   });
+
+  it('第 5 步（LEVEL_UP_2）打开独立数据视图时立即隐藏引导叠加层，关闭后立即恢复显示', () => {
+    const terrain = makeRiverTerrain();
+    const lv2Xp = BALANCE_CONFIG_V1.experience.levelThresholds[1];
+    const session = createCitySimSession({ terrain, level: 1, xp: lv2Xp, money: 3_500_000 });
+    session.getState().tutorialStep = TUTORIAL_STEP.LEVEL_UP_2;
+    const onboardingController = createOnboardingController({
+      terrain,
+      getState: () => session.getState(),
+    });
+    const screen = createCityScreen(
+      METRICS,
+      makeCityState(terrain, {
+        city: { ...makeCityState(terrain).city, xp: lv2Xp, xpTotal: lv2Xp },
+      }),
+      {
+        onRetryTerrain: () => undefined,
+        simSession: session,
+        onboardingController,
+        frozenSim: true,
+        now: () => NOW_MS,
+      },
+    );
+
+    const expectOverlayVisible = (visible: boolean) => {
+      if (visible) {
+        expect(findByLabel(screen.view, 'onboarding-goal-chips')).not.toBeNull();
+        expect(findByLabel(screen.view, 'onboarding-guide-banner')).not.toBeNull();
+        expect(findByLabel(screen.view, 'onboarding-hud-pointer')?.visible).toBe(true);
+      } else {
+        expect(findByLabel(screen.view, 'onboarding-goal-chips')).toBeNull();
+        expect(findByLabel(screen.view, 'onboarding-guide-banner')).toBeNull();
+        expect(findByLabel(screen.view, 'onboarding-hud-pointer')?.visible).toBe(false);
+      }
+    };
+
+    expect(onboardingController.getViewModel().spotlightTarget).toBe('level_badge');
+    expectOverlayVisible(true);
+
+    // 人口视图：打开即隐藏，关闭即恢复
+    screen.openPopulationView('population');
+    expectOverlayVisible(false);
+    screen.closePopulationView();
+    expectOverlayVisible(true);
+
+    // 服务类数据视图：打开即隐藏，关闭即恢复
+    screen.openServiceDataView('service');
+    expectOverlayVisible(false);
+    screen.closeServiceDataView();
+    expectOverlayVisible(true);
+
+    // 经济着色视图：打开即隐藏，关闭即恢复
+    screen.openEconomyView('residentialTax');
+    expectOverlayVisible(false);
+    screen.closeEconomyView();
+    expectOverlayVisible(true);
+
+    screen.destroy();
+    onboardingController.dispose();
+  });
 });
