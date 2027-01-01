@@ -467,18 +467,6 @@ async function findCitySnapshotsByIdsInCloudbase(
   return results;
 }
 
-async function listCitySnapshotsByRegionInCloudbase(
-  db: CloudbaseDatabase,
-  regionId: string,
-): Promise<CitySnapshotDoc[]> {
-  const res = await db
-    .collection('city_snapshot')
-    .where({ region_id: regionId })
-    .limit(CLOUDBASE_MAX_LIMIT)
-    .get<StoredDoc<CitySnapshotDoc>>();
-  return res.data.map(fromStoredDoc);
-}
-
 function checkCloudbaseUpgradeCity(
   stored: StoredDoc<CityDoc> | null,
   input: UpgradeCityLevelTxInput,
@@ -790,8 +778,6 @@ export function createCloudbaseCityRepository(): CityRepository {
     upsertCitySnapshotIfNewer: (snapshot, expectedSyncSeq) =>
       upsertCitySnapshotIfNewerInCloudbase(getDatabase(), snapshot, expectedSyncSeq),
     findCitySnapshotsByIds: (cityIds) => findCitySnapshotsByIdsInCloudbase(getDatabase(), cityIds),
-    listCitySnapshotsByRegion: (regionId) =>
-      listCitySnapshotsByRegionInCloudbase(getDatabase(), regionId),
     stampCitySync: (input) => stampCityInCloudbase(getDatabase(), input),
     markLastBatchPostCommitDone: (cityId, expectedSyncSeq) =>
       markPostCommitDoneInCloudbase(getDatabase(), cityId, expectedSyncSeq),

@@ -47,11 +47,9 @@ function holdSlotInMemory(
 ): boolean {
   const slot = db.slots.get(input.slotId);
   if (!slot?.free) return false;
-  const heldByOther =
-    slot.held_by !== null &&
-    slot.held_by !== input.playerId &&
-    (slot.held_until ?? 0) > input.nowMs;
-  if (heldByOther) return false;
+  const holdExpired = slot.held_by === null || (slot.held_until ?? 0) <= input.nowMs;
+  const canOverwriteOwnNonInvite = slot.held_by === input.playerId && slot.held_for !== 'invite';
+  if (!holdExpired && !canOverwriteOwnNonInvite) return false;
   slot.held_by = input.playerId;
   slot.held_until = input.heldUntil;
   slot.held_for = input.heldFor;
@@ -152,13 +150,18 @@ function findSlotsByCoordsInMemory(
   return matched;
 }
 
-function releaseHoldInMemory(db: MemoryDatabase, slotId: string, playerId: string): void {
+function releaseHoldInMemory(
+  db: MemoryDatabase,
+  slotId: string,
+  playerId: string,
+  options?: { excludeHeldFor?: SlotHoldReason },
+): void {
   const slot = db.slots.get(slotId);
-  if (slot?.held_by === playerId) {
-    slot.held_by = null;
-    slot.held_until = null;
-    slot.held_for = null;
-  }
+  if (slot?.held_by !== playerId) return;
+  if (options?.excludeHeldFor && slot.held_for === options.excludeHeldFor) return;
+  slot.held_by = null;
+  slot.held_until = null;
+  slot.held_for = null;
 }
 
 function purgePlayerSlotsAndOffersInMemory(db: MemoryDatabase, playerId: string): void {
@@ -445,8 +448,8 @@ export function createMemoryWorldRepository(
     findFreeSlotsOrdered: (limit, afterOrderKey) =>
       Promise.resolve(findFreeSlotsInMemory(db, limit, afterOrderKey)),
     tryHoldSlot: (input) => Promise.resolve(holdSlotInMemory(db, input)),
-    releaseSlotHold: (slotId, playerId) => {
-      releaseHoldInMemory(db, slotId, playerId);
+    releaseSlotHold: (slotId, playerId, options) => {
+      releaseHoldInMemory(db, slotId, playerId, options);
       return Promise.resolve();
     },
     saveSlotTerrainSummary: (slotId, summary) => {

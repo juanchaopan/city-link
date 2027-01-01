@@ -12,6 +12,8 @@ import {
   MAIL_RETENTION_MS,
   makeFriendRequestMailId,
   makeOrderedPairId,
+  normalizeCityEndReason,
+  resolvePublicNickname,
 } from '../../shared';
 import { buildTerrainCacheKey } from '../../terrain';
 import type { FriendshipDoc, WorldRepository } from '../repository/world-repository';
@@ -19,11 +21,9 @@ import {
   assertActiveSocialPlayer,
   FRIEND_COOLDOWN_MS,
   loadSlotContextsMap,
-  normalizeWorldCityEndReason,
   resolveFriendRelationView,
   resolveInviterDisplayName,
   resolvePublicDisplayCityName,
-  resolvePublicNickname,
   resolveSlotTerrainFileId,
   type LoadedSlotContext,
   type WorldSocialCityRecord,
@@ -43,6 +43,7 @@ async function resolveFriendRequestMailAndBump(
     mailId: string;
     recipientPlayerId: string;
     recipientCityId: string | null;
+    requesterPlayerId: string;
     nowMs: number;
   },
 ): Promise<{ resolved: boolean; mailVersion: number }> {
@@ -51,6 +52,7 @@ async function resolveFriendRequestMailAndBump(
     params.recipientPlayerId,
     params.nowMs,
     params.nowMs + MAIL_RETENTION_MS,
+    { kind: 'friend_request', requesterPlayerId: params.requesterPlayerId },
   );
   const mailVersion = resolved
     ? await deps.ports.bumpPlayerMailVersion(params.recipientCityId)
@@ -80,14 +82,15 @@ async function buildFriendRequestMailPayload(
 }
 
 async function deliverFriendRequestMail(
-  deps: Pick<WorldSocialServiceDeps, 'ports'>,
+  deps: Pick<WorldSocialServiceDeps, 'repository' | 'ports'>,
   requester: WorldSocialPlayerRecord,
   target: WorldSocialPlayerRecord,
   nowMs: number,
 ): Promise<void> {
   const payload = await buildFriendRequestMailPayload(deps, requester);
+  const mailId = makeFriendRequestMailId(requester.id, target.id);
   await deps.ports.upsertFriendRequestMail({
-    id: makeFriendRequestMailId(requester.id, target.id),
+    id: mailId,
     player_id: target.id,
     city_id: target.city_id,
     category: 'pending',
@@ -98,6 +101,17 @@ async function deliverFriendRequestMail(
     resolved_at: null,
     expires_at: null,
   });
+  const latest = await deps.repository.findFriendship(requester.id, target.id);
+  if (latest?.status !== 'pending' || latest.requested_by !== requester.id) {
+    await resolveFriendRequestMailAndBump(deps, {
+      mailId,
+      recipientPlayerId: target.id,
+      recipientCityId: target.city_id,
+      requesterPlayerId: requester.id,
+      nowMs,
+    });
+    return;
+  }
   await deps.ports.bumpPlayerMailVersion(target.city_id);
 }
 
@@ -119,6 +133,7 @@ async function tryAcceptMutualPendingRequest(
     mailId: makeFriendRequestMailId(target.id, player.id),
     recipientPlayerId: player.id,
     recipientCityId: player.city_id,
+    requesterPlayerId: target.id,
     nowMs,
   });
   return true;
@@ -258,27 +273,18 @@ async function resolveResponderMails(
   params: {
     player: WorldSocialPlayerRecord;
     requesterPlayerId: string;
-    mailId?: string;
     nowMs: number;
   },
 ): Promise<number> {
   const canonicalId = makeFriendRequestMailId(params.requesterPlayerId, params.player.id);
-  const primary = await resolveFriendRequestMailAndBump(deps, {
-    mailId: params.mailId ?? canonicalId,
+  const resolved = await resolveFriendRequestMailAndBump(deps, {
+    mailId: canonicalId,
     recipientPlayerId: params.player.id,
     recipientCityId: params.player.city_id,
+    requesterPlayerId: params.requesterPlayerId,
     nowMs: params.nowMs,
   });
-  if (params.mailId && params.mailId !== canonicalId) {
-    const secondary = await resolveFriendRequestMailAndBump(deps, {
-      mailId: canonicalId,
-      recipientPlayerId: params.player.id,
-      recipientCityId: params.player.city_id,
-      nowMs: params.nowMs,
-    });
-    return secondary.mailVersion;
-  }
-  return primary.mailVersion;
+  return resolved.mailVersion;
 }
 
 /** 审批好友申请（同意/拒绝）：校验非本人审批、幂等重复提交、拒绝写 7 天冷却并解决站内信。 */
@@ -305,7 +311,6 @@ export async function executeFriendRespond(
     const mailVersion = await resolveResponderMails(deps, {
       player,
       requesterPlayerId: input.requesterPlayerId,
-      mailId: input.mailId,
       nowMs,
     });
     const view = resolveFriendRelationView(player.id, existing, nowMs);
@@ -334,7 +339,6 @@ export async function executeFriendRespond(
   const mailVersion = await resolveResponderMails(deps, {
     player,
     requesterPlayerId: input.requesterPlayerId,
-    mailId: input.mailId,
     nowMs,
   });
   const view = resolveFriendRelationView(player.id, finalDoc, nowMs);
@@ -377,12 +381,14 @@ export async function executeEnsureAcceptedFriendshipFromInvite(
       inviteePlayerId,
       nowMs,
       nowMs + MAIL_RETENTION_MS,
+      { kind: 'friend_request', requesterPlayerId: inviterPlayerId },
     ),
     deps.ports.resolveMailById(
       makeFriendRequestMailId(inviteePlayerId, inviterPlayerId),
       inviterPlayerId,
       nowMs,
       nowMs + MAIL_RETENTION_MS,
+      { kind: 'friend_request', requesterPlayerId: inviteePlayerId },
     ),
   ]);
 }
@@ -425,7 +431,7 @@ function toFriendHistoryCity(
     level: city.level,
     population: city.population ?? 0,
     endedAt: city.ended_at ?? city.last_sync_at,
-    endReason: normalizeWorldCityEndReason(city.end_reason),
+    endReason: normalizeCityEndReason(city.end_reason),
     regionName: slotCtx.region.name,
     climate: slotCtx.region.climate,
     syncSeq: city.sync_seq,

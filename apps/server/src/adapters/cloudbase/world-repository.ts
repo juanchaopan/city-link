@@ -122,11 +122,10 @@ async function tryHoldSlotInCloudbase(
     return await db.runTransaction(async (tx) => {
       const slot = await getDocOrNull<StoredDoc<SlotDoc>>(tx.collection('slot').doc(input.slotId));
       if (!slot?.free) return false;
-      const heldByOther =
-        slot.held_by !== null &&
-        slot.held_by !== input.playerId &&
-        (slot.held_until ?? 0) > input.nowMs;
-      if (heldByOther) return false;
+      const holdExpired = slot.held_by === null || (slot.held_until ?? 0) <= input.nowMs;
+      const canOverwriteOwnNonInvite =
+        slot.held_by === input.playerId && slot.held_for !== 'invite';
+      if (!holdExpired && !canOverwriteOwnNonInvite) return false;
       await tx
         .collection('slot')
         .doc(input.slotId)
@@ -305,10 +304,19 @@ async function queryFreeSlotsOrdered(
   return res.data.map(fromStoredDoc);
 }
 
-async function releaseSlotHoldInCloudbase(slotId: string, playerId: string): Promise<void> {
-  await getDatabase()
+async function releaseSlotHoldInCloudbase(
+  slotId: string,
+  playerId: string,
+  options?: { excludeHeldFor?: SlotHoldReason },
+): Promise<void> {
+  const db = getDatabase();
+  const where: Record<string, unknown> = { _id: slotId, held_by: playerId };
+  if (options?.excludeHeldFor) {
+    where.held_for = db.command.neq(options.excludeHeldFor);
+  }
+  await db
     .collection('slot')
-    .where({ _id: slotId, held_by: playerId })
+    .where(where)
     .update({ data: { held_by: null, held_until: null, held_for: null } });
 }
 

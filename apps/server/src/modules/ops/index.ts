@@ -12,6 +12,7 @@ export type {
   NotifyQuotaRepository,
   OpsSwitchDoc,
   OpsSwitchRepository,
+  ResolveMailFilterOptions,
   SubscribeMessageSendInput,
   SubscribeMessageSendResult,
   WeChatSubscribeSender,

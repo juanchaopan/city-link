@@ -31,11 +31,8 @@ type CloudbaseWorldSocialMethods = Pick<
   | 'createInvitation'
   | 'tryConsumeInvitation'
   | 'revokeInvitation'
-  | 'listExpiredInvitations'
   | 'deleteInvitationByCode'
   | 'deleteExpiredInvitationsBatch'
-  | 'releaseExpiredInviteSlotHolds'
-  | 'releasePlayerInviteHolds'
   | 'findFriendship'
   | 'listFriendshipsByPlayer'
   | 'listFriendshipsWithTargets'
@@ -129,26 +126,6 @@ async function tryConsumeInvitationInCloudbase(
   return (res.stats?.updated ?? 0) > 0;
 }
 
-async function listExpiredInvitationsInCloudbase(
-  db: CloudbaseDatabase,
-  nowMs: number,
-  limit: number,
-): Promise<InvitationDoc[]> {
-  const maxLimit = Math.max(1, Math.min(CLOUDBASE_MAX_LIMIT, Math.trunc(limit)));
-  try {
-    const res = await db
-      .collection(INVITATION_COLLECTION)
-      .where({ expires_at: db.command.lte(nowMs) })
-      .orderBy('expires_at', 'asc')
-      .limit(maxLimit)
-      .get<StoredDoc<InvitationDoc>>();
-    return res.data.map(fromStoredDoc);
-  } catch (error) {
-    if (isCollectionNotExistError(error)) return [];
-    throw error;
-  }
-}
-
 async function deleteExpiredInvitationsBatchInCloudbase(
   db: CloudbaseDatabase,
   nowMs: number,
@@ -173,44 +150,6 @@ async function deleteExpiredInvitationsBatchInCloudbase(
     if (isCollectionNotExistError(error)) return { deleted: 0, hasMore: false };
     throw error;
   }
-}
-
-async function releaseExpiredInviteSlotHoldsInCloudbase(
-  db: CloudbaseDatabase,
-  nowMs: number,
-  limit: number,
-): Promise<number> {
-  const _ = db.command;
-  const maxBatch = Math.max(1, Math.min(MAX_BATCH_SIZE, Math.trunc(limit)));
-  const found = await db
-    .collection('slot')
-    .where({ held_for: 'invite', held_until: _.and([_.neq(null), _.lte(nowMs)]) })
-    .field({ _id: true })
-    .limit(maxBatch)
-    .get<{ _id: string }>();
-  const ids = found.data.map((doc) => doc._id);
-  if (ids.length === 0) return 0;
-  const updated = await db
-    .collection('slot')
-    .where({ _id: _.in(ids), held_for: 'invite', held_until: _.lte(nowMs) })
-    .update({ data: { held_by: null, held_until: null, held_for: null } });
-  return updated.stats?.updated ?? ids.length;
-}
-
-async function releasePlayerInviteHoldsInCloudbase(
-  db: CloudbaseDatabase,
-  playerId: string,
-): Promise<number> {
-  const updated = await db
-    .collection('slot')
-    .where({ held_by: playerId, held_for: 'invite' })
-    .update({ data: { held_by: null, held_until: null, held_for: null } });
-  try {
-    await db.collection(INVITATION_COLLECTION).where({ inviter_player_id: playerId }).remove();
-  } catch (error) {
-    if (!isCollectionNotExistError(error)) throw error;
-  }
-  return updated.stats?.updated ?? 0;
 }
 
 async function listFriendshipsByPlayerInCloudbase(
@@ -324,8 +263,6 @@ export function buildCloudbaseWorldSocialMethods(): CloudbaseWorldSocialMethods 
         .where({ _id: code })
         .update({ data: { revoked: true } });
     },
-    listExpiredInvitations: (nowMs, limit) =>
-      listExpiredInvitationsInCloudbase(getDatabase(), nowMs, limit),
     async deleteInvitationByCode(code) {
       if (code.length === 0) return;
       try {
@@ -336,10 +273,6 @@ export function buildCloudbaseWorldSocialMethods(): CloudbaseWorldSocialMethods 
     },
     deleteExpiredInvitationsBatch: (nowMs, limit) =>
       deleteExpiredInvitationsBatchInCloudbase(getDatabase(), nowMs, limit),
-    releaseExpiredInviteSlotHolds: (nowMs, limit) =>
-      releaseExpiredInviteSlotHoldsInCloudbase(getDatabase(), nowMs, limit),
-    releasePlayerInviteHolds: (playerId) =>
-      releasePlayerInviteHoldsInCloudbase(getDatabase(), playerId),
     async findFriendship(playerA, playerB) {
       const id = makeOrderedPairId(playerA, playerB);
       const doc = await getDocOrNull<StoredDoc<FriendshipDoc>>(

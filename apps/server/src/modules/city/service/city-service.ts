@@ -43,7 +43,6 @@ import type {
   BorderPairDoc,
   CityDoc,
   CityRepository,
-  CitySnapshotDoc,
   CitySummaryDoc,
   VerifiedDataStorage,
 } from '../repository/city-repository';
@@ -148,7 +147,6 @@ export interface CityService {
   findCityById(cityId: string): Promise<CityDoc | null>;
   listCitiesByRegion(regionId: string): Promise<CityDoc[]>;
   listCitiesByPlayerIds(playerIds: readonly string[]): Promise<CityDoc[]>;
-  listCitySnapshotsByRegion(regionId: string): Promise<CitySnapshotDoc[]>;
   listBorderPorts(
     player: PlayerDoc,
     request: Pick<BorderListRequest, 'cityId'>,
@@ -347,7 +345,7 @@ async function moderateCityName(
 async function handleCreateCityTxFailure(
   deps: CityServiceDependencies,
   playerId: string,
-  offerId: string,
+  offerId: string | undefined,
   reason: 'PLAYER_ALREADY_HAS_CITY' | 'SLOT_TAKEN' | 'ACCOUNT_RESTRICTED',
 ): Promise<CityCreateResult> {
   if (reason === 'ACCOUNT_RESTRICTED') {
@@ -358,7 +356,9 @@ async function handleCreateCityTxFailure(
     if (!reloaded) throw new AppError('NOT_FOUND', '玩家档案不存在');
     return enterExistingPlayerCity(deps, reloaded);
   }
-  await deps.world.invalidateSlotOffer(offerId);
+  if (offerId) {
+    await deps.world.invalidateSlotOffer(offerId);
+  }
   await deps.world.allocateReplacementSlot(playerId);
   throw new AppError('SLOT_TAKEN', '原来的位置被占了，换成了下一个空位');
 }
@@ -441,12 +441,76 @@ function buildCityCreateResponse(params: {
   };
 }
 
+interface CommitNewCityParams {
+  player: PlayerDoc;
+  slotCtx: SlotContext;
+  moderated: ModeratedCityName;
+  nowMs: number;
+  offerIdForFailure?: string;
+  allowedInviteHolderPlayerId?: string;
+  replacedTaken?: boolean;
+  inviteForFriendship?: InvitationDoc | null;
+  returnNullOnSlotTaken?: boolean;
+}
+
+async function commitNewCity(
+  deps: CityServiceDependencies,
+  params: CommitNewCityParams,
+): Promise<CityCreateResult | null> {
+  const { player, slotCtx, moderated, nowMs } = params;
+  const sessionId = deps.generateId();
+  const txInput = buildCreateCityTxInput({
+    player,
+    slotCtx,
+    finalName: moderated.finalName,
+    nameStatus: moderated.nameStatus,
+    sessionId,
+    nowMs,
+    ...(params.allowedInviteHolderPlayerId !== undefined
+      ? { allowedInviteHolderPlayerId: params.allowedInviteHolderPlayerId }
+      : {}),
+  });
+  const txResult = await deps.repository.createCityTransaction(txInput);
+  if (!txResult.ok) {
+    if (txResult.reason === 'SLOT_TAKEN' && params.returnNullOnSlotTaken) {
+      return null;
+    }
+    return handleCreateCityTxFailure(deps, player.id, params.offerIdForFailure, txResult.reason);
+  }
+
+  const inviteConsumed = params.inviteForFriendship
+    ? await deps.world.tryConsumeInvitation(params.inviteForFriendship.code, player.id, nowMs)
+    : false;
+  await finalizeCreatedCity(deps, {
+    regionId: slotCtx.region.id,
+    slotId: slotCtx.slot.id,
+    playerId: player.id,
+    city: txInput.city,
+    avatarId: player.avatar_id,
+    nowMs,
+  });
+  if (inviteConsumed && params.inviteForFriendship) {
+    await deps.world.ensureAcceptedFriendshipFromInvite(
+      params.inviteForFriendship.inviter_player_id,
+      player.id,
+    );
+  }
+  return buildCityCreateResponse({
+    nowMs,
+    sessionId,
+    usedDefaultName: moderated.usedDefaultName,
+    slotCtx,
+    txInput,
+    replacedTaken: params.replacedTaken,
+  });
+}
+
 async function createCityOnInviteReplacementSlot(
   deps: CityServiceDependencies,
   params: {
     player: PlayerDoc;
     moderated: ModeratedCityName;
-    inviterPlayerId: string;
+    inviteForFriendship: InvitationDoc | null;
     nowMs: number;
   },
 ): Promise<CityCreateResult> {
@@ -458,37 +522,19 @@ async function createCityOnInviteReplacementSlot(
   if (!slotCtx?.slot.terrain_ready || !slotCtx.slot.terrain_file_id) {
     throw new AppError('WORLD_PREPARING', '新地区正在规划中，请稍后重试');
   }
-
-  const sessionId = deps.generateId();
-  const txInput = buildCreateCityTxInput({
+  const committed = await commitNewCity(deps, {
     player: params.player,
     slotCtx,
-    finalName: params.moderated.finalName,
-    nameStatus: params.moderated.nameStatus,
-    sessionId,
+    moderated: params.moderated,
     nowMs: params.nowMs,
-  });
-  const txResult = await deps.repository.createCityTransaction(txInput);
-  if (!txResult.ok) {
-    return handleCreateCityTxFailure(deps, params.player.id, replacement.offer.id, txResult.reason);
-  }
-  await finalizeCreatedCity(deps, {
-    regionId: slotCtx.region.id,
-    slotId: slotCtx.slot.id,
-    playerId: params.player.id,
-    city: txInput.city,
-    avatarId: params.player.avatar_id,
-    nowMs: params.nowMs,
-  });
-  await deps.world.ensureAcceptedFriendshipFromInvite(params.inviterPlayerId, params.player.id);
-  return buildCityCreateResponse({
-    nowMs: params.nowMs,
-    sessionId,
-    usedDefaultName: params.moderated.usedDefaultName,
-    slotCtx,
-    txInput,
+    offerIdForFailure: replacement.offer.id,
     replacedTaken: true,
+    inviteForFriendship: params.inviteForFriendship,
   });
+  if (!committed) {
+    throw new AppError('SLOT_TAKEN', '原来的位置被占了，换成了下一个空位');
+  }
+  return committed;
 }
 
 async function executeInviteTargetCityCreate(
@@ -503,64 +549,64 @@ async function executeInviteTargetCityCreate(
   const { player, invitation, moderated, nowMs } = params;
   const slotCtx = await deps.world.getSlotContext(invitation.target_slot_id);
   if (slotCtx?.slot.terrain_ready && slotCtx.slot.terrain_file_id) {
-    const consumed = await deps.world.tryConsumeInvitation(invitation.code, player.id, nowMs);
-    if (consumed) {
-      const sessionId = deps.generateId();
-      const txInput = buildCreateCityTxInput({
-        player,
-        slotCtx,
-        finalName: moderated.finalName,
-        nameStatus: moderated.nameStatus,
-        sessionId,
-        nowMs,
-        allowedInviteHolderPlayerId: invitation.inviter_player_id,
-      });
-      const txResult = await deps.repository.createCityTransaction(txInput);
-      if (txResult.ok) {
-        await finalizeCreatedCity(deps, {
-          regionId: slotCtx.region.id,
-          slotId: slotCtx.slot.id,
-          playerId: player.id,
-          city: txInput.city,
-          avatarId: player.avatar_id,
-          nowMs,
-        });
-        await deps.world.ensureAcceptedFriendshipFromInvite(
-          invitation.inviter_player_id,
-          player.id,
-        );
-        return buildCityCreateResponse({
-          nowMs,
-          sessionId,
-          usedDefaultName: moderated.usedDefaultName,
-          slotCtx,
-          txInput,
-        });
-      }
-      if (txResult.reason !== 'SLOT_TAKEN') {
-        return handleCreateCityTxFailure(deps, player.id, invitation.code, txResult.reason);
-      }
-    }
+    const committed = await commitNewCity(deps, {
+      player,
+      slotCtx,
+      moderated,
+      nowMs,
+      allowedInviteHolderPlayerId: invitation.inviter_player_id,
+      inviteForFriendship: invitation,
+      returnNullOnSlotTaken: true,
+    });
+    if (committed) return committed;
   }
   return createCityOnInviteReplacementSlot(deps, {
     player,
     moderated,
-    inviterPlayerId: invitation.inviter_player_id,
+    inviteForFriendship: invitation,
     nowMs,
   });
 }
 
-async function resolveValidInvitationForCreate(
+async function isInviteTargetSlotTaken(
   world: WorldService,
+  invitation: InvitationDoc,
+  nowMs: number,
+): Promise<boolean> {
+  const targetSlot = await world.findSlotById(invitation.target_slot_id);
+  if (!targetSlot?.free || targetSlot.city_id !== null) return true;
+  if (!targetSlot.terrain_ready || !targetSlot.terrain_file_id) return true;
+  return (
+    targetSlot.held_by !== null &&
+    targetSlot.held_by !== invitation.inviter_player_id &&
+    (targetSlot.held_until ?? 0) > nowMs
+  );
+}
+
+interface ResolvedCreateInvite {
+  invitation: InvitationDoc;
+  valid: boolean;
+}
+
+async function resolveValidInvitationForCreate(
+  deps: Pick<CityServiceDependencies, 'world' | 'identity'>,
   player: PlayerDoc,
   inviteCode: string | undefined,
   nowMs: number,
-): Promise<InvitationDoc | null> {
+): Promise<ResolvedCreateInvite | null> {
   if (!inviteCode || player.city_count !== 0) return null;
-  const invitation = await world.findInvitationByCode(inviteCode);
-  if (!invitation || invitation.revoked || invitation.expires_at <= nowMs) return null;
-  if (invitation.inviter_player_id === player.id) return null;
-  return invitation;
+  const invitation = await deps.world.findInvitationByCode(inviteCode);
+  if (!invitation) return null;
+  if (
+    invitation.revoked ||
+    invitation.expires_at <= nowMs ||
+    invitation.used_by !== null ||
+    invitation.inviter_player_id === player.id
+  ) {
+    return { invitation, valid: false };
+  }
+  const inviter = await deps.identity.findPlayerById(invitation.inviter_player_id);
+  return { invitation, valid: inviter?.status === 'active' };
 }
 
 async function executeStandardCityCreate(
@@ -577,39 +623,22 @@ async function executeStandardCityCreate(
   const { offerId, slotCtx } = await loadReadySlotForCityCreate(deps.world, player.id, slotId);
   const moderated = await moderateCityName(deps.identity, player, openid, normalizedName);
   const createNowMs = deps.now();
-  const sessionId = deps.generateId();
-  const txInput = buildCreateCityTxInput({
+  const inviteForFriendship =
+    validInvite && (await isInviteTargetSlotTaken(deps.world, validInvite, createNowMs))
+      ? validInvite
+      : null;
+  const committed = await commitNewCity(deps, {
     player,
     slotCtx,
-    finalName: moderated.finalName,
-    nameStatus: moderated.nameStatus,
-    sessionId,
+    moderated,
     nowMs: createNowMs,
+    offerIdForFailure: offerId,
+    inviteForFriendship,
   });
-
-  const txResult = await deps.repository.createCityTransaction(txInput);
-  if (!txResult.ok) {
-    return handleCreateCityTxFailure(deps, player.id, offerId, txResult.reason);
+  if (!committed) {
+    throw new AppError('SLOT_TAKEN', '原来的位置被占了，换成了下一个空位');
   }
-
-  await finalizeCreatedCity(deps, {
-    regionId: slotCtx.region.id,
-    slotId: slotCtx.slot.id,
-    playerId: player.id,
-    city: txInput.city,
-    avatarId: player.avatar_id,
-    nowMs: createNowMs,
-  });
-  if (validInvite) {
-    await deps.world.ensureAcceptedFriendshipFromInvite(validInvite.inviter_player_id, player.id);
-  }
-  return buildCityCreateResponse({
-    nowMs: createNowMs,
-    sessionId,
-    usedDefaultName: moderated.usedDefaultName,
-    slotCtx,
-    txInput,
-  });
+  return committed;
 }
 
 async function executeCreateCity(
@@ -629,18 +658,26 @@ async function executeCreateCity(
     throw new AppError('NEW_PLAYER_PAUSED', '新玩家暂缓进入');
   }
 
-  const validInvite = await resolveValidInvitationForCreate(
-    deps.world,
+  const resolvedInvite = await resolveValidInvitationForCreate(
+    deps,
     player,
     inviteCode,
     deps.now(),
   );
-  if (validInvite?.target_slot_id === slotId) {
+  if (resolvedInvite?.invitation.target_slot_id === slotId) {
     const moderated = await moderateCityName(deps.identity, player, openid, validation.normalized);
-    return executeInviteTargetCityCreate(deps, {
+    if (resolvedInvite.valid) {
+      return executeInviteTargetCityCreate(deps, {
+        player,
+        invitation: resolvedInvite.invitation,
+        moderated,
+        nowMs: deps.now(),
+      });
+    }
+    return createCityOnInviteReplacementSlot(deps, {
       player,
-      invitation: validInvite,
       moderated,
+      inviteForFriendship: null,
       nowMs: deps.now(),
     });
   }
@@ -650,7 +687,7 @@ async function executeCreateCity(
     openid,
     slotId,
     normalizedName: validation.normalized,
-    validInvite,
+    validInvite: resolvedInvite?.valid ? resolvedInvite.invitation : null,
   });
 }
 
@@ -1167,7 +1204,6 @@ export function createCityService(deps: CityServiceDependencies): CityService {
     findCityById: (cityId) => deps.repository.findCityById(cityId),
     listCitiesByRegion: (regionId) => deps.repository.listCitiesByRegion(regionId),
     listCitiesByPlayerIds: (playerIds) => deps.repository.listCitiesByPlayerIds(playerIds),
-    listCitySnapshotsByRegion: (regionId) => deps.repository.listCitySnapshotsByRegion(regionId),
     listBorderPorts: (player, request) => executeBorderList(deps, player, request),
     checkBorderEdge: (player, request) => executeBorderCheckEdge(deps, player, request),
     ...buildCityLifecycleAndQueryMethods(deps),

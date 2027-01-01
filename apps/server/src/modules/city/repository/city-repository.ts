@@ -592,7 +592,6 @@ export interface CityRepository {
     expectedSyncSeq?: number,
   ): Promise<'written' | 'skipped' | 'stale'>;
   findCitySnapshotsByIds(cityIds: readonly string[]): Promise<readonly CitySnapshotDoc[]>;
-  listCitySnapshotsByRegion(regionId: string): Promise<CitySnapshotDoc[]>;
   stampCitySync(input: StampCitySyncInput): Promise<boolean>;
   markLastBatchPostCommitDone(cityId: string, expectedSyncSeq: number): Promise<boolean>;
   applyBorderPairMutationTx(

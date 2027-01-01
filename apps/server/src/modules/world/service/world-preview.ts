@@ -20,6 +20,7 @@ import type {
   WorldBorderPairView,
   WorldRepository,
 } from '../repository/world-repository';
+import { isSlotHeldByOther } from './world-social-helpers';
 
 const FREE_SLOT_PAGE_SIZE = 10;
 const MAX_ALLOCATION_PAGES = 10;
@@ -44,8 +45,9 @@ export interface OfferEvaluation {
   latestOfferWasStale: boolean;
 }
 
-function isSlotActivelyHeldByOther(slot: SlotDoc, playerId: string, nowMs: number): boolean {
-  return slot.held_by !== null && slot.held_by !== playerId && (slot.held_until ?? 0) > nowMs;
+function isSlotUnavailableForOffer(slot: SlotDoc, playerId: string, nowMs: number): boolean {
+  if (isSlotHeldByOther(slot, playerId, nowMs)) return true;
+  return slot.held_by === playerId && slot.held_for === 'invite' && (slot.held_until ?? 0) > nowMs;
 }
 
 function isSlotStillHeldByPlayer(slot: SlotDoc, playerId: string, nowMs: number): boolean {
@@ -87,7 +89,10 @@ export async function evaluatePlayerOffers(
     const slot = slots[i] ?? null;
     if (!offer) continue;
     const valid =
-      offer.expires_at > nowMs && slot !== null && isSlotStillHeldByPlayer(slot, playerId, nowMs);
+      offer.expires_at > nowMs &&
+      slot !== null &&
+      slot.held_for !== 'invite' &&
+      isSlotStillHeldByPlayer(slot, playerId, nowMs);
     if (valid) {
       validOffers.push({ offer, slot });
     } else {
@@ -187,7 +192,9 @@ export async function enforceHoldLimit(
   while (sorted.length > offerLimit) {
     const oldest = sorted.pop();
     if (!oldest) break;
-    await repository.releaseSlotHold(oldest.slot.id, playerId);
+    if (oldest.slot.held_for !== 'invite') {
+      await repository.releaseSlotHold(oldest.slot.id, playerId, { excludeHeldFor: 'invite' });
+    }
     await repository.updateSlotOffer(oldest.offer.id, { invalidated: true });
   }
   return sorted;
@@ -216,7 +223,7 @@ async function pickAndHoldFreeSlot(deps: AllocateSlotDeps): Promise<SlotDoc | nu
 
     for (const candidate of candidates) {
       if (deps.excludeSlotIds.has(candidate.id)) continue;
-      if (isSlotActivelyHeldByOther(candidate, deps.playerId, deps.nowMs)) continue;
+      if (isSlotUnavailableForOffer(candidate, deps.playerId, deps.nowMs)) continue;
       const locked = await deps.repository.tryHoldSlot({
         slotId: candidate.id,
         playerId: deps.playerId,
@@ -292,7 +299,7 @@ async function collectRerollCandidatePool(
 
     for (const candidate of candidates) {
       if (excludeSlotIds.has(candidate.id)) continue;
-      if (isSlotActivelyHeldByOther(candidate, playerId, nowMs)) continue;
+      if (isSlotUnavailableForOffer(candidate, playerId, nowMs)) continue;
       pool.push(candidate);
       if (pool.length >= poolSize) break;
     }

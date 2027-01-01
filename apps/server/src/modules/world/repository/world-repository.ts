@@ -224,7 +224,11 @@ export interface WorldRepository {
     heldFor: SlotHoldReason;
     nowMs: number;
   }): Promise<boolean>;
-  releaseSlotHold(slotId: string, playerId: string): Promise<void>;
+  releaseSlotHold(
+    slotId: string,
+    playerId: string,
+    options?: { excludeHeldFor?: SlotHoldReason },
+  ): Promise<void>;
   saveSlotTerrainSummary(slotId: string, summary: SlotTerrainUpdate): Promise<void>;
   markRegionOpen(regionId: string, openedAt: number, nextSettleAt?: number): Promise<void>;
   incrementRegionCityCount(regionId: string): Promise<RegionDoc | null>;
@@ -260,14 +264,11 @@ export interface WorldRepository {
   createInvitation(doc: InvitationDoc): Promise<boolean>;
   tryConsumeInvitation(code: string, usedBy: string, usedAt: number): Promise<boolean>;
   revokeInvitation(code: string): Promise<void>;
-  listExpiredInvitations(nowMs: number, limit: number): Promise<InvitationDoc[]>;
   deleteInvitationByCode(code: string): Promise<void>;
   deleteExpiredInvitationsBatch(
     nowMs: number,
     limit: number,
   ): Promise<{ deleted: number; hasMore: boolean }>;
-  releaseExpiredInviteSlotHolds(nowMs: number, limit: number): Promise<number>;
-  releasePlayerInviteHolds(playerId: string): Promise<number>;
   findFriendship(playerA: string, playerB: string): Promise<FriendshipDoc | null>;
   listFriendshipsByPlayer(playerId: string, status?: FriendshipStatus): Promise<FriendshipDoc[]>;
   listFriendshipsWithTargets(

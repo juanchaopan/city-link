@@ -1,7 +1,6 @@
 import {
   buildViolatedCityDisplayName,
   buildViolatedNicknameDisplayName,
-  type CityEndReason,
   type CrossRegionDirection,
   type EdgeDirection,
   type FriendRelationStatus,
@@ -13,9 +12,12 @@ import {
   DAY_MS,
   generateInviteCodeFromBytes,
   readWebCryptoRandomBytes,
+  resolvePublicNickname,
   type IdGenerator,
+  type ResolveMailFilterOptions,
   type ServerMailDoc,
 } from '../../shared';
+import { buildTerrainFilePath } from '../../terrain';
 import type {
   BorderPortSideView,
   CountryDoc,
@@ -45,6 +47,7 @@ export interface WorldSocialPlayerRecord {
   status: 'active' | 'restricted' | 'deleting';
   city_id: string | null;
   city_count: number;
+  privacy_version?: number;
 }
 
 /** world 社交与地图服务所需的最小城市视图（绝不含资金/库存/账本）。 */
@@ -67,16 +70,6 @@ export interface WorldSocialCityRecord {
   last_sync_at: number;
 }
 
-/** world 地区地图所需的最小城市快照视图。 */
-export interface WorldSocialSnapshotRecord {
-  city_id: string;
-  avatar_id: number;
-  name: string;
-  level: number;
-  protected_until: number;
-  sync_seq: number;
-}
-
 /** world 地区地图所需的最小边界接口视图。 */
 export interface WorldSocialBorderPairRecord {
   id: string;
@@ -97,7 +90,6 @@ export interface WorldSocialPorts {
   findCityById(cityId: string): Promise<WorldSocialCityRecord | null>;
   listCitiesByRegion(regionId: string): Promise<WorldSocialCityRecord[]>;
   listCitiesByPlayerIds(playerIds: readonly string[]): Promise<WorldSocialCityRecord[]>;
-  listCitySnapshotsByRegion(regionId: string): Promise<WorldSocialSnapshotRecord[]>;
   listBorderPairsByRegion(regionId: string): Promise<WorldSocialBorderPairRecord[]>;
   upsertFriendRequestMail(doc: ServerMailDoc): Promise<unknown>;
   resolveMailById(
@@ -105,6 +97,7 @@ export interface WorldSocialPorts {
     playerId: string,
     resolvedAt: number,
     expiresAt: number,
+    options?: ResolveMailFilterOptions,
   ): Promise<boolean>;
   bumpPlayerMailVersion(cityId: string | null): Promise<number>;
   getPlayerMailVersion(cityId: string | null): Promise<number>;
@@ -144,35 +137,12 @@ export function assertActiveSocialPlayer(player: Pick<WorldSocialPlayerRecord, '
   }
 }
 
-/** 将内部结束原因收敛为协议枚举值。 */
-export function normalizeWorldCityEndReason(raw: string | null): CityEndReason {
-  if (
-    raw === 'inactive' ||
-    raw === 'border_deadline' ||
-    raw === 'bankrupt' ||
-    raw === 'player_ended'
-  ) {
-    return raw;
-  }
-  return 'player_ended';
-}
-
 /** 计算城市公开展示名（违规态降级为 `<头像动物名>的城市`）。 */
 export function resolvePublicDisplayCityName(
   city: Pick<WorldSocialCityRecord, 'name' | 'name_status'>,
   avatarId: number,
 ): string {
   return city.name_status === 'violated' ? buildViolatedCityDisplayName(avatarId) : city.name;
-}
-
-/** 计算玩家公开展示昵称（违规态降级为 `<头像动物名>市长`，空串返回 null）。 */
-export function resolvePublicNickname(
-  player: Pick<WorldSocialPlayerRecord, 'nickname' | 'name_status' | 'avatar_id'>,
-): string | null {
-  if (player.name_status === 'violated') {
-    return buildViolatedNicknameDisplayName(player.avatar_id);
-  }
-  return player.nickname.length > 0 ? player.nickname : null;
 }
 
 /** 计算邀请人公开展示名（优先在用城名，无城时降级为昵称或系统动物名，绝不泄露违规名）。 */
@@ -270,9 +240,12 @@ export async function loadSlotContextsMap(
 export async function computeAdjacentSlotCandidates(
   repository: WorldRepository,
   selfSlot: SlotDoc,
+  preloadedSameRegionSlots?: readonly SlotDoc[],
 ): Promise<AdjacentSlotCandidates> {
   const [regionSlots, gateways] = await Promise.all([
-    repository.listSlotsByRegion(selfSlot.region_id),
+    preloadedSameRegionSlots !== undefined
+      ? Promise.resolve(preloadedSameRegionSlots)
+      : repository.listSlotsByRegion(selfSlot.region_id),
     repository.findGatewaysBySlotId(selfSlot.id),
   ]);
 
@@ -309,8 +282,10 @@ export async function computeAdjacentSlotCandidates(
 
 /** 解析城市地形文件标识（兜底按国家序号与地形版本拼装标准路径）。 */
 export function resolveSlotTerrainFileId(ctx: LoadedSlotContext): string {
-  if (ctx.slot.terrain_file_id) return ctx.slot.terrain_file_id;
-  return `terrain/c${String(ctx.country.seq)}/v${String(ctx.slot.terrain_version)}/${ctx.slot.id}.bin.gz`;
+  return (
+    ctx.slot.terrain_file_id ??
+    buildTerrainFilePath(ctx.country.seq, ctx.slot.terrain_version, ctx.slot.id)
+  );
 }
 
 /** 未注入社交端口时的空实现兜底（仅用于不涉及社交功能的单元测试）。 */
@@ -321,7 +296,6 @@ export function createNoopWorldSocialPorts(): WorldSocialPorts {
     findCityById: () => Promise.resolve(null),
     listCitiesByRegion: () => Promise.resolve([]),
     listCitiesByPlayerIds: () => Promise.resolve([]),
-    listCitySnapshotsByRegion: () => Promise.resolve([]),
     listBorderPairsByRegion: () => Promise.resolve([]),
     upsertFriendRequestMail: () => Promise.resolve(null),
     resolveMailById: () => Promise.resolve(false),

@@ -12,6 +12,7 @@ import type {
   NotifyQuotaRepository,
   OpsSwitchDoc,
   OpsSwitchRepository,
+  ResolveMailFilterOptions,
   SubscribeMessageSendInput,
   SubscribeMessageSendResult,
   WeChatSubscribeSender,
@@ -419,11 +420,26 @@ async function upsertFriendRequestMailInCloudbase(
 
 async function resolveMailByIdInCloudbase(
   db: CloudbaseDatabase,
-  params: { mailId: string; playerId: string; resolvedAt: number; expiresAt: number },
+  params: {
+    mailId: string;
+    playerId: string;
+    resolvedAt: number;
+    expiresAt: number;
+    options?: ResolveMailFilterOptions;
+  },
 ): Promise<boolean> {
+  const where: Record<string, unknown> = {
+    _id: params.mailId,
+    player_id: params.playerId,
+    kind: params.options?.kind ?? 'friend_request',
+    resolved_at: null,
+  };
+  if (params.options?.requesterPlayerId !== undefined) {
+    where['payload.requesterPlayerId'] = params.options.requesterPlayerId;
+  }
   const res = await db
     .collection('mail')
-    .where({ _id: params.mailId, player_id: params.playerId, resolved_at: null })
+    .where(where)
     .update({ data: { resolved_at: params.resolvedAt, expires_at: params.expiresAt } });
   return (res.stats?.updated ?? 0) > 0;
 }
@@ -448,8 +464,14 @@ export function createCloudbaseMailRepository(): MailRepository {
   return {
     createMailIdempotent: (doc) => createMailInCloudbase(getDatabase(), doc),
     upsertFriendRequestMail: (doc) => upsertFriendRequestMailInCloudbase(getDatabase(), doc),
-    resolveMailById: (mailId, playerId, resolvedAt, expiresAt) =>
-      resolveMailByIdInCloudbase(getDatabase(), { mailId, playerId, resolvedAt, expiresAt }),
+    resolveMailById: (mailId, playerId, resolvedAt, expiresAt, options) =>
+      resolveMailByIdInCloudbase(getDatabase(), {
+        mailId,
+        playerId,
+        resolvedAt,
+        expiresAt,
+        options,
+      }),
     deleteUnresolvedFriendRequestMailsFrom: (requesterPlayerId) =>
       deleteUnresolvedFriendRequestMailsFromInCloudbase(getDatabase(), requesterPlayerId),
     listMailsByPlayer: (playerId) => listMailsByPlayerInCloudbase(getDatabase(), playerId),

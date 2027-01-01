@@ -151,6 +151,7 @@ export interface WorldService {
   evaluateInviteOnEnter(
     player: WorldSocialPlayerRecord,
     inviteCode: string,
+    options?: { newPlayerPaused?: boolean },
   ): Promise<EvaluateInviteOnEnterResult>;
   findInvitationByCode(code: string): Promise<InvitationDoc | null>;
   tryConsumeInvitation(code: string, usedBy: string, usedAt: number): Promise<boolean>;
@@ -211,8 +212,6 @@ export interface WorldService {
     nowMs: number,
     limit: number,
   ): Promise<{ deleted: number; hasMore: boolean }>;
-  releaseExpiredInviteSlotHolds(nowMs: number, limit: number): Promise<number>;
-  releasePlayerInviteHolds(playerId: string): Promise<number>;
   clearExpiredSlotHolds(
     nowMs: number,
     limit: number,
@@ -712,8 +711,6 @@ function buildWorldMaintenanceMethods(
   | 'purgePlayerSlotsAndOffers'
   | 'deleteExpiredSlotOffers'
   | 'deleteExpiredInvitationsBatch'
-  | 'releaseExpiredInviteSlotHolds'
-  | 'releasePlayerInviteHolds'
   | 'clearExpiredSlotHolds'
   | 'listOccupiedSlotsPaginated'
   | 'reconcileSlotState'
@@ -723,9 +720,6 @@ function buildWorldMaintenanceMethods(
     deleteExpiredSlotOffers: (nowMs, limit) => repository.deleteExpiredSlotOffers(nowMs, limit),
     deleteExpiredInvitationsBatch: (nowMs, limit) =>
       repository.deleteExpiredInvitationsBatch(nowMs, limit),
-    releaseExpiredInviteSlotHolds: (nowMs, limit) =>
-      repository.releaseExpiredInviteSlotHolds(nowMs, limit),
-    releasePlayerInviteHolds: (playerId) => repository.releasePlayerInviteHolds(playerId),
     clearExpiredSlotHolds: (nowMs, limit) => repository.clearExpiredSlotHolds(nowMs, limit),
     listOccupiedSlotsPaginated: (limit, afterId) =>
       repository.listOccupiedSlotsPaginated(limit, afterId),
@@ -756,8 +750,6 @@ function buildWorldQueryMethods(
   | 'purgePlayerSlotsAndOffers'
   | 'deleteExpiredSlotOffers'
   | 'deleteExpiredInvitationsBatch'
-  | 'releaseExpiredInviteSlotHolds'
-  | 'releasePlayerInviteHolds'
   | 'clearExpiredSlotHolds'
   | 'listOccupiedSlotsPaginated'
   | 'reconcileSlotState'
@@ -822,8 +814,8 @@ function buildWorldSocialMethods(params: {
   };
   return {
     createInvite: (player, input) => executeCreateInvite(socialDeps, player, input),
-    evaluateInviteOnEnter: (player, inviteCode) =>
-      executeEvaluateInviteOnEnter(inviteDeps, player, inviteCode),
+    evaluateInviteOnEnter: (player, inviteCode, options) =>
+      executeEvaluateInviteOnEnter(inviteDeps, player, inviteCode, options),
     findInvitationByCode: (code) => repository.findInvitationByCode(code),
     tryConsumeInvitation: (code, usedBy, usedAt) =>
       repository.tryConsumeInvitation(code, usedBy, usedAt),
@@ -890,7 +882,7 @@ function buildWorldPreviewMethods(params: {
     },
     async releaseSlotOfferHold(playerId, slotId, offerId) {
       await Promise.all([
-        repository.releaseSlotHold(slotId, playerId),
+        repository.releaseSlotHold(slotId, playerId, { excludeHeldFor: 'invite' }),
         repository.updateSlotOffer(offerId, { invalidated: true }),
       ]);
     },

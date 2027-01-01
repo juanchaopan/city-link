@@ -1,5 +1,6 @@
 import { CONFIG_VERSION } from '@city-link/sim';
 import {
+  enterResultSchema,
   MAX_SYNC_REQUEST_BYTES,
   MAX_SYNC_RESPONSE_BYTES,
   MIN_PROTOCOL_VERSION,
@@ -214,8 +215,6 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     purgePlayerSlotsAndOffers: vi.fn(() => Promise.resolve()),
     deleteExpiredSlotOffers: vi.fn(() => Promise.resolve({ deleted: 0, hasMore: false })),
     deleteExpiredInvitationsBatch: vi.fn(() => Promise.resolve({ deleted: 0, hasMore: false })),
-    releaseExpiredInviteSlotHolds: vi.fn(() => Promise.resolve(0)),
-    releasePlayerInviteHolds: vi.fn(() => Promise.resolve(0)),
     clearExpiredSlotHolds: vi.fn(() => Promise.resolve({ cleared: 0, hasMore: false })),
     listOccupiedSlotsPaginated: vi.fn(() => Promise.resolve([])),
     reconcileSlotState: vi.fn(() => Promise.resolve({ released: false })),
@@ -252,7 +251,6 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     findCityById: vi.fn(() => Promise.resolve(null)),
     listCitiesByRegion: vi.fn(() => Promise.resolve([])),
     listCitiesByPlayerIds: vi.fn(() => Promise.resolve([])),
-    listCitySnapshotsByRegion: vi.fn(() => Promise.resolve([])),
     listBorderPorts: vi.fn(() =>
       Promise.resolve({ serverTime: 42, portsVersion: 0, runningPort: null, pairs: [] }),
     ),
@@ -1505,7 +1503,9 @@ describe('入口路由与滑窗限流、维护模式', () => {
         )
       ).ok,
     ).toBe(true);
-    expect(enterInviteSpy).toHaveBeenCalledWith(samplePlayer, 'InvCode12345');
+    expect(enterInviteSpy).toHaveBeenCalledWith(samplePlayer, 'InvCode12345', {
+      newPlayerPaused: false,
+    });
 
     expect(
       (
@@ -1621,5 +1621,59 @@ describe('入口路由与滑窗限流、维护模式', () => {
         caller,
       ),
     ).resolves.toEqual({ ok: false, code: 'FORBIDDEN', requestId: 'request-1' });
+  });
+
+  it('enter 携带 hotInviteOnly=true 且已有在用城时跳过 enterCityBootstrap，不旋转 session_id 并返回合法 EnterResult', async () => {
+    const activePlayer = { ...samplePlayer, city_id: 'p1_1', city_count: 1 };
+    const services = createStubServices();
+    vi.spyOn(services.identity, 'resolveOrCreatePlayer').mockResolvedValue({
+      player: activePlayer,
+      serverTime: 42,
+    });
+    vi.spyOn(services.world, 'evaluateInviteOnEnter').mockResolvedValue({
+      inviteOutcome: {
+        status: 'friend_requested' as const,
+        inviterPlayerId: 'player-2',
+        inviterDisplayName: '星澜港',
+        inviterAvatarId: 3,
+        inviteCode: 'HotCode12345',
+      },
+    });
+    const bootstrapSpy = vi.spyOn(services.city, 'enterCityBootstrap');
+    const handle = createRouter(services);
+
+    const res = await handle(
+      {
+        action: 'enter',
+        protocolVersion: PROTOCOL_VERSION,
+        inviteCode: 'HotCode12345',
+        hotInviteOnly: true,
+      },
+      caller,
+    );
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    const parsed = enterResultSchema.parse(res.data);
+    expect(parsed.state).toBe('active_city');
+    expect(parsed.sessionId).toBeUndefined();
+    expect(parsed.city).toBeUndefined();
+    expect(parsed.inviteOutcome?.status).toBe('friend_requested');
+    expect(bootstrapSpy).not.toHaveBeenCalled();
+
+    // 无在用城时仍走常规引导流程
+    const newServices = createStubServices();
+    const newBootstrapSpy = vi.spyOn(newServices.city, 'enterCityBootstrap');
+    const newHandle = createRouter(newServices);
+    const newRes = await newHandle(
+      {
+        action: 'enter',
+        protocolVersion: PROTOCOL_VERSION,
+        inviteCode: 'HotCode12345',
+        hotInviteOnly: true,
+      },
+      caller,
+    );
+    expect(newRes.ok).toBe(true);
+    expect(newBootstrapSpy).toHaveBeenCalledTimes(1);
   });
 });

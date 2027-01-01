@@ -582,6 +582,7 @@ export const enterRequestSchema = requestEnvelopeSchema.extend({
   action: z.literal('enter'),
   configVersion: z.number().int().positive().optional(),
   inviteCode: inviteCodeSchema.optional(),
+  hotInviteOnly: z.boolean().optional(),
 });
 export type EnterRequest = z.infer<typeof enterRequestSchema>;
 /** `offlineClaim` 是最近一张还没收下的离线记录，没有就不带。 */

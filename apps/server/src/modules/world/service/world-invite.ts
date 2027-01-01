@@ -1,4 +1,9 @@
-import type { InviteCreateResult, InviteOutcome, SlotPreviewItem } from '@city-link/protocol';
+import {
+  REQUIRED_PRIVACY_VERSION,
+  type InviteCreateResult,
+  type InviteOutcome,
+  type SlotPreviewItem,
+} from '@city-link/protocol';
 import { AppError } from '../../shared';
 import type { InvitationDoc, SlotDoc, WorldRepository } from '../repository/world-repository';
 import { executeFriendRequest } from './world-friends';
@@ -140,6 +145,78 @@ async function createInvitationWithRetries(
   throw new AppError('INTERNAL', '生成邀请码冲突，请重试');
 }
 
+function compareInviteEntriesAsc(
+  a: { invitation: InvitationDoc },
+  b: { invitation: InvitationDoc },
+): number {
+  return (
+    a.invitation.created_at - b.invitation.created_at ||
+    (a.invitation.code < b.invitation.code ? -1 : a.invitation.code > b.invitation.code ? 1 : 0)
+  );
+}
+
+async function releaseSlotHoldIfNoOtherActiveInvite(
+  repository: WorldRepository,
+  slotId: string,
+  playerId: string,
+  nowMs: number,
+): Promise<void> {
+  const remaining = await repository.listActiveInvitationsByInviter(playerId, nowMs);
+  if (!remaining.some((inv) => inv.target_slot_id === slotId)) {
+    await repository.releaseSlotHold(slotId, playerId);
+  }
+}
+
+async function tryReuseConflictingInviteOnSlot(
+  deps: Pick<WorldSocialServiceDeps, 'repository'>,
+  params: { playerId: string; slotId: string; shareTitle: string; nowMs: number },
+): Promise<InviteCreateResult> {
+  const holds = await countActivePlayerHolds(deps.repository, params.playerId, params.nowMs);
+  const existingOnSlot = holds.activeInviteHolds.find((entry) => entry.slot.id === params.slotId);
+  if (existingOnSlot) {
+    return buildReusedInviteResult({
+      invitation: existingOnSlot.invitation,
+      shareTitle: params.shareTitle,
+      activeHoldCount: holds.totalCount,
+      maxHoldCount: holds.maxHolds,
+      nowMs: params.nowMs,
+    });
+  }
+  throw new AppError('SLOT_UNAVAILABLE', '目标位置已被占用或留位');
+}
+
+async function enforcePostCreateInviteHoldLimit(
+  deps: Pick<WorldSocialServiceDeps, 'repository'>,
+  params: { playerId: string; slotId: string; createdCode: string; nowMs: number },
+): Promise<{ activeHoldCount: number; maxHoldCount: number }> {
+  const afterHolds = await countActivePlayerHolds(deps.repository, params.playerId, params.nowMs);
+  if (afterHolds.totalCount <= afterHolds.maxHolds) {
+    return { activeHoldCount: afterHolds.totalCount, maxHoldCount: afterHolds.maxHolds };
+  }
+  const allowedInviteCount = Math.max(0, afterHolds.maxHolds - afterHolds.offerCount);
+  const keptCodes = new Set(
+    [...afterHolds.activeInviteHolds]
+      .sort(compareInviteEntriesAsc)
+      .slice(0, allowedInviteCount)
+      .map((entry) => entry.invitation.code),
+  );
+  if (!keptCodes.has(params.createdCode)) {
+    await deps.repository.revokeInvitation(params.createdCode);
+    await deps.repository.deleteInvitationByCode(params.createdCode);
+    await releaseSlotHoldIfNoOtherActiveInvite(
+      deps.repository,
+      params.slotId,
+      params.playerId,
+      params.nowMs,
+    );
+    throw new AppError('HOLD_LIMIT_REACHED', '留位已达上限');
+  }
+  return {
+    activeHoldCount: Math.min(afterHolds.totalCount, afterHolds.maxHolds),
+    maxHoldCount: afterHolds.maxHolds,
+  };
+}
+
 async function lockAndPersistNewInvite(
   deps: Pick<WorldSocialServiceDeps, 'repository' | 'generateInviteCode'>,
   params: {
@@ -160,7 +237,12 @@ async function lockAndPersistNewInvite(
     nowMs,
   });
   if (!locked) {
-    throw new AppError('SLOT_UNAVAILABLE', '目标位置已被占用或留位');
+    return tryReuseConflictingInviteOnSlot(deps, {
+      playerId: player.id,
+      slotId: slot.id,
+      shareTitle,
+      nowMs,
+    });
   }
 
   let createdCode: string | null = null;
@@ -172,26 +254,25 @@ async function lockAndPersistNewInvite(
       nowMs,
       expiresAt,
     });
-    const afterHolds = await countActivePlayerHolds(deps.repository, player.id, nowMs);
-    if (afterHolds.totalCount > afterHolds.maxHolds) {
-      await deps.repository.revokeInvitation(createdCode);
-      await deps.repository.deleteInvitationByCode(createdCode);
-      await deps.repository.releaseSlotHold(slot.id, player.id);
-      throw new AppError('HOLD_LIMIT_REACHED', '留位已达上限');
-    }
+    const counts = await enforcePostCreateInviteHoldLimit(deps, {
+      playerId: player.id,
+      slotId: slot.id,
+      createdCode,
+      nowMs,
+    });
     return {
       serverTime: nowMs,
       code: createdCode,
       targetSlotId: slot.id,
       expiresAt,
       shareTitle,
-      activeHoldCount: afterHolds.totalCount,
-      maxHoldCount: afterHolds.maxHolds,
+      activeHoldCount: counts.activeHoldCount,
+      maxHoldCount: counts.maxHoldCount,
       reused: false,
     };
   } catch (error) {
     if (createdCode === null) {
-      await deps.repository.releaseSlotHold(slot.id, player.id);
+      await releaseSlotHoldIfNoOtherActiveInvite(deps.repository, slot.id, player.id, nowMs);
     }
     throw error;
   }
@@ -333,6 +414,7 @@ async function evaluateInviteForNewPlayer(
   player: WorldSocialPlayerRecord,
   invitation: InvitationDoc | null,
   nowMs: number,
+  newPlayerPaused: boolean,
 ): Promise<EvaluateInviteOnEnterResult> {
   if (
     !invitation ||
@@ -370,7 +452,9 @@ async function evaluateInviteForNewPlayer(
     }
   }
 
-  await deps.allocateReplacementSlot(player.id);
+  if (!newPlayerPaused && player.privacy_version === REQUIRED_PRIVACY_VERSION) {
+    await deps.allocateReplacementSlot(player.id);
+  }
   return {
     inviteOutcome: {
       status: 'slot_taken',
@@ -427,12 +511,19 @@ export async function executeEvaluateInviteOnEnter(
   deps: WorldInviteDeps,
   player: WorldSocialPlayerRecord,
   inviteCode: string,
+  options: { newPlayerPaused?: boolean } = {},
 ): Promise<EvaluateInviteOnEnterResult> {
   const nowMs = deps.now();
   const invitation = await deps.repository.findInvitationByCode(inviteCode);
   const isNewPlayer = player.city_count === 0 && player.city_id === null;
   if (isNewPlayer) {
-    return evaluateInviteForNewPlayer(deps, player, invitation, nowMs);
+    return evaluateInviteForNewPlayer(
+      deps,
+      player,
+      invitation,
+      nowMs,
+      options.newPlayerPaused ?? false,
+    );
   }
   return evaluateInviteForRegisteredPlayer(deps, player, invitation);
 }

@@ -571,6 +571,7 @@ describe('邀请、留位共用上限与新老玩家分流（#40）', () => {
     expect(runnerUp.city.slotId).not.toBe(targetSlot.id);
     expect(runnerUp.replacedTaken).toBe(true);
 
+    const winnerPlayerId = winner === createdB ? enterB.playerId : enterC.playerId;
     const friends = friendListResultSchema.parse(
       unwrapOk(
         await server.call(
@@ -579,9 +580,7 @@ describe('邀请、留位共用上限与新老玩家分流（#40）', () => {
         ),
       ),
     ).friends;
-    expect(friends.map((f) => f.playerId).sort()).toEqual(
-      [enterB.playerId, enterC.playerId].sort(),
-    );
+    expect(friends.map((f) => f.playerId)).toEqual([winnerPlayerId]);
 
     // 已被消费的邀请码对新玩家 D 返回 expired_or_invalid，且不可绕过 slot_offer
     const enterD = enterResultSchema.parse(
@@ -646,6 +645,12 @@ describe('邀请、留位共用上限与新老玩家分流（#40）', () => {
     );
     expect(parsedE.inviteOutcome?.status).toBe('slot_taken');
     expect(parsedE.invitedSlot).toBeUndefined();
+    // 未同意隐私前不预分配替补留位
+    expect(
+      Array.from(server.database.slotOffers.values()).filter(
+        (o) => o.player_id === parsedE.playerId,
+      ),
+    ).toHaveLength(0);
 
     await server.call(
       {
@@ -655,6 +660,16 @@ describe('邀请、留位共用上限与新老玩家分流（#40）', () => {
       },
       'wx-new-e',
     );
+    // 同意隐私后再带邀请码 enter 才预分配 replaced_taken 替补留位
+    const parsedEAfterAgree = enterResultSchema.parse(
+      unwrapOk(
+        await server.call(
+          { action: 'enter', protocolVersion: PROTOCOL_VERSION, inviteCode: invite.code },
+          'wx-new-e',
+        ),
+      ),
+    );
+    expect(parsedEAfterAgree.inviteOutcome?.status).toBe('slot_taken');
     const previewE = unwrapOk(
       await server.call({ action: 'slot.preview', protocolVersion: PROTOCOL_VERSION }, 'wx-new-e'),
     ) as { previousSlotTaken: boolean; current: { slotId: string } };

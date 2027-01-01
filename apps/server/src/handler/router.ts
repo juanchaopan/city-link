@@ -226,9 +226,10 @@ async function resolveEnterInviteFields(
   player: PlayerDoc,
   inviteCode: string | undefined,
   world: WorldService,
+  newPlayerPaused: boolean,
 ): Promise<Pick<EnterResult, 'inviteOutcome' | 'invitedSlot'>> {
   if (!inviteCode) return {};
-  const inviteEval = await world.evaluateInviteOnEnter(player, inviteCode);
+  const inviteEval = await world.evaluateInviteOnEnter(player, inviteCode, { newPlayerPaused });
   return {
     inviteOutcome: inviteEval.inviteOutcome,
     ...(inviteEval.invitedSlot ? { invitedSlot: inviteEval.invitedSlot } : {}),
@@ -261,28 +262,12 @@ function buildEnterBase(
   };
 }
 
-async function handleEnter(
-  request: Extract<GameRequest, { action: 'enter' }>,
-  openid: string,
+async function buildEnterStateResponse(
+  player: PlayerDoc,
+  base: ReturnType<typeof buildEnterBase>,
+  inviteFields: Pick<EnterResult, 'inviteOutcome' | 'invitedSlot'>,
   services: Services,
-  maintenance: MaintenanceStatus,
 ): Promise<EnterResult> {
-  const [{ player, serverTime }, newPlayerPaused, syncIntervalSec] = await Promise.all([
-    services.identity.resolveOrCreatePlayer(openid),
-    services.ops.isNewPlayerPaused(),
-    services.ops.getSyncIntervalSec(),
-  ]);
-  const base = buildEnterBase(player, serverTime, {
-    configVersion: services.ops.getConfigVersion(),
-    newPlayerPaused,
-    syncIntervalSec,
-    maintenance,
-  });
-  if (player.status !== 'active') {
-    const adRuntime = await services.trade.getAdRuntime({ playerId: player.id });
-    return { ...base, state: 'account_restricted', adRuntime };
-  }
-  const inviteFields = await resolveEnterInviteFields(player, request.inviteCode, services.world);
   const outcome = await services.city.enterCityBootstrap(player);
   if (outcome.kind === 'active_city') {
     const adRuntime = await services.trade.getAdRuntime({
@@ -313,6 +298,39 @@ async function handleEnter(
     };
   }
   return { ...base, state: 'new', adRuntime, ...inviteFields };
+}
+
+async function handleEnter(
+  request: Extract<GameRequest, { action: 'enter' }>,
+  openid: string,
+  services: Services,
+  maintenance: MaintenanceStatus,
+): Promise<EnterResult> {
+  const [{ player, serverTime }, newPlayerPaused, syncIntervalSec] = await Promise.all([
+    services.identity.resolveOrCreatePlayer(openid),
+    services.ops.isNewPlayerPaused(),
+    services.ops.getSyncIntervalSec(),
+  ]);
+  const base = buildEnterBase(player, serverTime, {
+    configVersion: services.ops.getConfigVersion(),
+    newPlayerPaused,
+    syncIntervalSec,
+    maintenance,
+  });
+  if (player.status !== 'active') {
+    const adRuntime = await services.trade.getAdRuntime({ playerId: player.id });
+    return { ...base, state: 'account_restricted', adRuntime };
+  }
+  const inviteFields = await resolveEnterInviteFields(
+    player,
+    request.inviteCode,
+    services.world,
+    newPlayerPaused,
+  );
+  if (request.hotInviteOnly === true && player.city_id !== null) {
+    return { ...base, state: 'active_city', ...inviteFields };
+  }
+  return buildEnterStateResponse(player, base, inviteFields, services);
 }
 
 async function resolvePlayerForSlotAction(

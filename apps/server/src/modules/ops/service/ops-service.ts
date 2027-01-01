@@ -30,6 +30,7 @@ import type {
   MailRepository,
   NotifyQuotaRepository,
   OpsSwitchRepository,
+  ResolveMailFilterOptions,
   WeChatSubscribeSender,
 } from '../repository/ops-repository';
 import {
@@ -246,6 +247,7 @@ export interface OpsService {
     playerId: string,
     resolvedAt: number,
     expiresAt: number,
+    options?: ResolveMailFilterOptions,
   ): Promise<boolean>;
   deleteUnresolvedFriendRequestMailsFrom(requesterPlayerId: string): Promise<number>;
   listMails(player: PlayerDoc, options?: ListMailsOptions): Promise<MailListResult>;
@@ -1041,9 +1043,9 @@ function buildOpsMailAndQuotaMethods(
       if (!mailRepository) throw new Error('mailRepository 未配置');
       return mailRepository.upsertFriendRequestMail(doc);
     },
-    resolveMailById: (mailId, playerId, resolvedAt, expiresAt) =>
+    resolveMailById: (mailId, playerId, resolvedAt, expiresAt, options) =>
       mailRepository
-        ? mailRepository.resolveMailById(mailId, playerId, resolvedAt, expiresAt)
+        ? mailRepository.resolveMailById(mailId, playerId, resolvedAt, expiresAt, options)
         : Promise.resolve(false),
     deleteUnresolvedFriendRequestMailsFrom: (requesterPlayerId) =>
       mailRepository

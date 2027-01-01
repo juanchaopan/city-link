@@ -9,6 +9,7 @@ import type {
   MailRepository,
   NotifyQuotaRepository,
   OpsSwitchRepository,
+  ResolveMailFilterOptions,
   SubscribeMessageSendInput,
   WeChatSubscribeSender,
 } from '../../modules/ops/repository/ops-repository';
@@ -200,15 +201,31 @@ function upsertFriendRequestMailInMemory(db: MemoryDatabase, doc: MailDoc): Mail
 
 function resolveMailByIdInMemory(
   db: MemoryDatabase,
-  mailId: string,
-  playerId: string,
-  resolvedAt: number,
-  expiresAt: number,
+  params: {
+    mailId: string;
+    playerId: string;
+    resolvedAt: number;
+    expiresAt: number;
+    options?: ResolveMailFilterOptions;
+  },
 ): boolean {
-  const mail = db.mails.get(mailId);
-  if (mail?.player_id !== playerId || mail.resolved_at !== null) return false;
-  mail.resolved_at = resolvedAt;
-  mail.expires_at = expiresAt;
+  const mail = db.mails.get(params.mailId);
+  const expectedKind = params.options?.kind ?? 'friend_request';
+  if (
+    mail?.player_id !== params.playerId ||
+    mail.resolved_at !== null ||
+    normalizeMailKind(mail.kind) !== expectedKind
+  ) {
+    return false;
+  }
+  if (
+    params.options?.requesterPlayerId !== undefined &&
+    mail.payload.requesterPlayerId !== params.options.requesterPlayerId
+  ) {
+    return false;
+  }
+  mail.resolved_at = params.resolvedAt;
+  mail.expires_at = params.expiresAt;
   return true;
 }
 
@@ -247,8 +264,10 @@ export function createMemoryMailRepository(
 
     upsertFriendRequestMail: (doc) => Promise.resolve(upsertFriendRequestMailInMemory(db, doc)),
 
-    resolveMailById: (mailId, playerId, resolvedAt, expiresAt) =>
-      Promise.resolve(resolveMailByIdInMemory(db, mailId, playerId, resolvedAt, expiresAt)),
+    resolveMailById: (mailId, playerId, resolvedAt, expiresAt, options) =>
+      Promise.resolve(
+        resolveMailByIdInMemory(db, { mailId, playerId, resolvedAt, expiresAt, options }),
+      ),
 
     deleteUnresolvedFriendRequestMailsFrom: (requesterPlayerId) =>
       Promise.resolve(deleteUnresolvedFriendRequestMailsFromInMemory(db, requesterPlayerId)),

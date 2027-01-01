@@ -736,15 +736,6 @@ function listCitySnapshotsByIdsInMemory(
     .map(cloneRecord);
 }
 
-function listCitySnapshotsByRegionInMemory(
-  db: MemoryDatabase,
-  regionId: string,
-): CitySnapshotDoc[] {
-  return Array.from(db.citySnapshots.values())
-    .filter((s) => s.region_id === regionId)
-    .map(cloneRecord);
-}
-
 function hasRunningPortSide(pair: BorderPairDoc): boolean {
   for (const kind of ['highway', 'rail'] as const) {
     const port = pair.ports[kind];
@@ -1181,7 +1172,6 @@ function buildMemoryCityQueryMethods(
   | 'findBorderPairById'
   | 'listBorderPairsByCity'
   | 'findCitySnapshotsByIds'
-  | 'listCitySnapshotsByRegion'
 > {
   return {
     findCityById: (cityId) => {
@@ -1203,8 +1193,6 @@ function buildMemoryCityQueryMethods(
     listBorderPairsByCity: (cityId) => Promise.resolve(listBorderPairsByCityInMemory(db, cityId)),
     findCitySnapshotsByIds: (cityIds) =>
       Promise.resolve(listCitySnapshotsByIdsInMemory(db, cityIds)),
-    listCitySnapshotsByRegion: (regionId) =>
-      Promise.resolve(listCitySnapshotsByRegionInMemory(db, regionId)),
   };
 }
 

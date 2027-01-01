@@ -54,7 +54,7 @@ export function createCloudbaseVerifiedStorage(): VerifiedDataStorage {
         if (!item) return null;
         if (item.status !== undefined && item.status !== 0) return null;
         const url = typeof item.tempFileURL === 'string' ? item.tempFileURL.trim() : '';
-        return url.length > 0 ? url : null;
+        return /^https:\/\/\S+/i.test(url) ? url : null;
       } catch {
         return null;
       }

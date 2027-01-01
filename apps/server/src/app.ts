@@ -185,13 +185,11 @@ function buildWorldSocialPorts(
       getCity()?.listCitiesByRegion(regionId) ?? Promise.resolve([]),
     listCitiesByPlayerIds: (playerIds) =>
       getCity()?.listCitiesByPlayerIds(playerIds) ?? Promise.resolve([]),
-    listCitySnapshotsByRegion: (regionId) =>
-      getCity()?.listCitySnapshotsByRegion(regionId) ?? Promise.resolve([]),
     listBorderPairsByRegion: (regionId) =>
       getCity()?.listBorderPairsByRegion(regionId) ?? Promise.resolve([]),
     upsertFriendRequestMail: (doc) => ops.upsertFriendRequestMail(doc),
-    resolveMailById: (mailId, playerId, resolvedAt, expiresAt) =>
-      ops.resolveMailById(mailId, playerId, resolvedAt, expiresAt),
+    resolveMailById: (mailId, playerId, resolvedAt, expiresAt, options) =>
+      ops.resolveMailById(mailId, playerId, resolvedAt, expiresAt, options),
     bumpPlayerMailVersion: (cityId) =>
       getCity()?.bumpPlayerMailVersion(cityId) ?? Promise.resolve(0),
     getPlayerMailVersion: (cityId) => getCity()?.getPlayerMailVersion(cityId) ?? Promise.resolve(0),

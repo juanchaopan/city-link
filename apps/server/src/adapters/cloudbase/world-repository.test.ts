@@ -380,10 +380,7 @@ describe('云开发 world 仓储', () => {
     await repo.revokeInvitation('CODE00000003');
     expect(await repo.tryConsumeInvitation('CODE00000003', 'p_new', 20_000)).toBe(false);
 
-    // 过期邀请查询、单条删除、批量删除与释放过期 invite 留位
-    expect((await repo.listExpiredInvitations(20_000, 10)).map((i) => i.code)).toEqual([
-      'CODE00000002',
-    ]);
+    // 单条删除、批量删除与 clearExpiredSlotHolds / tryHoldSlot 邀请留位保护
     await repo.deleteInvitationByCode('CODE00000002');
     expect(await repo.findInvitationByCode('CODE00000002')).toBeNull();
     expect(await repo.deleteExpiredInvitationsBatch(60_000, 10)).toEqual({
@@ -409,23 +406,27 @@ describe('云开发 world 仓储', () => {
       s4.held_until = 80_000;
       s4.held_for = 'invite';
     }
-    expect(await repo.releaseExpiredInviteSlotHolds(20_000, 10)).toBe(1);
+    expect(await repo.clearExpiredSlotHolds(20_000, 10)).toEqual({ cleared: 2, hasMore: false });
     expect(fake.table('slot').get('c_1_1_2')?.held_by).toBeNull();
-    expect(fake.table('slot').get('c_1_1_3')?.held_by).toBe('p1');
+    expect(fake.table('slot').get('c_1_1_3')?.held_by).toBeNull();
     expect(fake.table('slot').get('c_1_1_4')?.held_by).toBe('p1');
 
-    // 注销释放该玩家所有 invite 留位并删除其发出的邀请
-    await repo.createInvitation({
-      ...inv1,
-      id: 'CODE00000004',
-      code: 'CODE00000004',
-      target_slot_id: 'c_1_1_4',
-      expires_at: 80_000,
-    });
-    expect(await repo.releasePlayerInviteHolds('p1')).toBe(1);
+    // 本人已有有效 invite 留位不可被 tryHoldSlot 覆写，且 releaseSlotHold(..., { excludeHeldFor: 'invite' }) 不释放
+    expect(
+      await repo.tryHoldSlot({
+        slotId: 'c_1_1_4',
+        playerId: 'p1',
+        heldUntil: 90_000,
+        heldFor: 'invite',
+        nowMs: 20_000,
+      }),
+    ).toBe(false);
+    await repo.releaseSlotHold('c_1_1_4', 'p1', { excludeHeldFor: 'invite' });
+    expect(fake.table('slot').get('c_1_1_4')?.held_by).toBe('p1');
+
+    // 注销通过 purgePlayerSlotsAndOffers 释放该玩家所有留位（含 invite）
+    await repo.purgePlayerSlotsAndOffers('p1');
     expect(fake.table('slot').get('c_1_1_4')?.held_by).toBeNull();
-    expect(fake.table('slot').get('c_1_1_3')?.held_by).toBe('p1');
-    expect(await repo.findInvitationByCode('CODE00000004')).toBeNull();
   });
 
   it('好友仓储：规范化主键防双发、批量点查去重与条件状态更新强一致', async () => {

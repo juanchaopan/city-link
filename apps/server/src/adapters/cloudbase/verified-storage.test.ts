@@ -64,4 +64,36 @@ describe('云开发 verified/visit 云存储适配器 getTempFileUrl', () => {
     getTempFileURLSpy.mockRejectedValueOnce(new Error('secret internal stack'));
     expect(await storage.getTempFileUrl('cloud://env/visit/err.bin.gz')).toBeNull();
   });
+
+  it('强制要求临时链接为 https:// 协议，拒绝 http://、javascript:、file:// 等非安全协议', async () => {
+    const storage = createCloudbaseVerifiedStorage();
+
+    for (const unsafeUrl of [
+      'http://env.tcb.qcloud.la/visit/p1_1/5.bin.gz',
+      'javascript:alert(1)',
+      'file:///etc/passwd',
+      'https://',
+      'ftp://env.tcb.qcloud.la/a.bin.gz',
+    ]) {
+      getTempFileURLSpy.mockResolvedValueOnce({
+        fileList: [
+          { fileID: 'cloud://env/visit/p1_1/5.bin.gz', status: 0, tempFileURL: unsafeUrl },
+        ],
+      });
+      expect(await storage.getTempFileUrl('cloud://env/visit/p1_1/5.bin.gz')).toBeNull();
+    }
+
+    getTempFileURLSpy.mockResolvedValueOnce({
+      fileList: [
+        {
+          fileID: 'cloud://env/visit/p1_1/5.bin.gz',
+          status: 0,
+          tempFileURL: 'HTTPS://env.tcb.qcloud.la/visit/p1_1/5.bin.gz?sign=ok',
+        },
+      ],
+    });
+    expect(await storage.getTempFileUrl('cloud://env/visit/p1_1/5.bin.gz')).toBe(
+      'HTTPS://env.tcb.qcloud.la/visit/p1_1/5.bin.gz?sign=ok',
+    );
+  });
 });

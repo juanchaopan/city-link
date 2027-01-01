@@ -9,6 +9,12 @@ export function makeFriendRequestMailId(requesterPlayerId: string, targetPlayerI
   return `friend_req_${requesterPlayerId}_${targetPlayerId}`;
 }
 
+/** 按主键核销站内信时的附加类型与发送方约束。 */
+export interface ResolveMailFilterOptions {
+  kind?: MailKind;
+  requesterPlayerId?: string;
+}
+
 /** 服务端站内信领域文档（mail 集合，按 player_id 索引）。 */
 export interface ServerMailDoc {
   id: string;

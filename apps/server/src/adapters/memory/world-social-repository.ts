@@ -16,11 +16,8 @@ type MemoryWorldSocialMethods = Pick<
   | 'createInvitation'
   | 'tryConsumeInvitation'
   | 'revokeInvitation'
-  | 'listExpiredInvitations'
   | 'deleteInvitationByCode'
   | 'deleteExpiredInvitationsBatch'
-  | 'releaseExpiredInviteSlotHolds'
-  | 'releasePlayerInviteHolds'
   | 'findFriendship'
   | 'listFriendshipsByPlayer'
   | 'listFriendshipsWithTargets'
@@ -80,19 +77,6 @@ function tryConsumeInvitationInMemory(
   return true;
 }
 
-function listExpiredInvitationsInMemory(
-  db: MemoryDatabase,
-  nowMs: number,
-  limit: number,
-): InvitationDoc[] {
-  const maxLimit = Math.max(1, Math.trunc(limit));
-  return Array.from(db.invitations.values())
-    .filter((doc) => doc.expires_at <= nowMs)
-    .sort((a, b) => a.expires_at - b.expires_at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-    .slice(0, maxLimit)
-    .map(cloneRecord);
-}
-
 function deleteExpiredInvitationsBatchInMemory(
   db: MemoryDatabase,
   nowMs: number,
@@ -110,42 +94,6 @@ function deleteExpiredInvitationsBatchInMemory(
   const toDelete = hasMore ? expiredIds.slice(0, maxBatch) : expiredIds;
   for (const id of toDelete) db.invitations.delete(id);
   return { deleted: toDelete.length, hasMore };
-}
-
-function releaseExpiredInviteSlotHoldsInMemory(
-  db: MemoryDatabase,
-  nowMs: number,
-  limit: number,
-): number {
-  const maxBatch = Math.max(1, Math.trunc(limit));
-  let released = 0;
-  for (const slot of db.slots.values()) {
-    if (slot.held_for !== 'invite' || slot.held_until === null || slot.held_until > nowMs) continue;
-    slot.held_by = null;
-    slot.held_until = null;
-    slot.held_for = null;
-    released += 1;
-    if (released >= maxBatch) break;
-  }
-  return released;
-}
-
-function releasePlayerInviteHoldsInMemory(db: MemoryDatabase, playerId: string): number {
-  let released = 0;
-  for (const slot of db.slots.values()) {
-    if (slot.held_by === playerId && slot.held_for === 'invite') {
-      slot.held_by = null;
-      slot.held_until = null;
-      slot.held_for = null;
-      released += 1;
-    }
-  }
-  for (const [id, doc] of db.invitations.entries()) {
-    if (doc.inviter_player_id === playerId) {
-      db.invitations.delete(id);
-    }
-  }
-  return released;
 }
 
 function listFriendshipsByPlayerInMemory(
@@ -222,18 +170,12 @@ export function buildMemoryWorldSocialMethods(db: MemoryDatabase): MemoryWorldSo
       if (doc) doc.revoked = true;
       return Promise.resolve();
     },
-    listExpiredInvitations: (nowMs, limit) =>
-      Promise.resolve(listExpiredInvitationsInMemory(db, nowMs, limit)),
     deleteInvitationByCode(code) {
       db.invitations.delete(code);
       return Promise.resolve();
     },
     deleteExpiredInvitationsBatch: (nowMs, limit) =>
       Promise.resolve(deleteExpiredInvitationsBatchInMemory(db, nowMs, limit)),
-    releaseExpiredInviteSlotHolds: (nowMs, limit) =>
-      Promise.resolve(releaseExpiredInviteSlotHoldsInMemory(db, nowMs, limit)),
-    releasePlayerInviteHolds: (playerId) =>
-      Promise.resolve(releasePlayerInviteHoldsInMemory(db, playerId)),
     findFriendship(playerA, playerB) {
       const found = db.friendships.get(makeOrderedPairId(playerA, playerB));
       return Promise.resolve(found ? cloneRecord(found) : null);

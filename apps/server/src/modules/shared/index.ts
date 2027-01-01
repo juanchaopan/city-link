@@ -32,6 +32,7 @@ export {
   normalizeMailCategory,
   normalizeMailKind,
   toMailItem,
+  type ResolveMailFilterOptions,
   type ServerMailDoc,
 } from './mail-helpers';
 export {
@@ -41,4 +42,5 @@ export {
   type CityRenameTxState,
 } from './city-rename-helpers';
 export { isOfflineClaimOpen } from './offline-claim-helpers';
+export { normalizeCityEndReason, resolvePublicNickname } from './public-display';
 export type { OpenidCipher } from './openid-crypto';

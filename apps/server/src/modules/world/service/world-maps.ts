@@ -12,7 +12,7 @@ import type {
   WorldRegionMapResult,
 } from '@city-link/protocol';
 import { createCountry, DIRS, type CountryLayout } from '@city-link/terrain';
-import { AppError, makeOrderedPairId } from '../../shared';
+import { AppError, makeOrderedPairId, resolvePublicNickname } from '../../shared';
 import type {
   CountryDoc,
   GatewayDoc,
@@ -29,7 +29,6 @@ import {
   isBorderPortSideConnected,
   isSlotHeldByOther,
   resolvePublicDisplayCityName,
-  resolvePublicNickname,
   resolveSlotEdgeDirection,
   type AdjacentSlotCandidates,
   type FriendRelationView,
@@ -37,7 +36,6 @@ import {
   type WorldSocialCityRecord,
   type WorldSocialPlayerRecord,
   type WorldSocialServiceDeps,
-  type WorldSocialSnapshotRecord,
 } from './world-social-helpers';
 
 interface RegionMapBuildData {
@@ -46,7 +44,6 @@ interface RegionMapBuildData {
   selfSlot: SlotDoc | null;
   regionSlots: readonly SlotDoc[];
   activeCityById: ReadonlyMap<string, WorldSocialCityRecord>;
-  snapshotByCityId: ReadonlyMap<string, WorldSocialSnapshotRecord>;
   playerById: ReadonlyMap<string, WorldSocialPlayerRecord>;
   relationByPlayerId: ReadonlyMap<string, FriendRelationView>;
   activeInviteBySlotId: ReadonlyMap<string, InvitationDoc>;
@@ -62,8 +59,7 @@ function buildRegionMapSlotCity(
     activeCity.player_id === data.player.id
       ? data.player
       : data.playerById.get(activeCity.player_id);
-  const snapshot = data.snapshotByCityId.get(activeCity.id);
-  const avatarId = owner?.avatar_id ?? snapshot?.avatar_id ?? 1;
+  const avatarId = owner?.avatar_id ?? 1;
   const relation: FriendRelationView =
     activeCity.player_id === data.player.id
       ? { friendStatus: 'none' }
@@ -278,16 +274,22 @@ async function loadRegionMapPrimaryBatch(
   region: RegionDoc,
   selfSlot: SlotDoc | null,
 ) {
-  const [regionSlots, regionCities, regionSnapshots, borderPairs, riverNetwork, adjacent] =
-    await Promise.all([
-      deps.repository.listSlotsByRegion(region.id),
-      deps.ports.listCitiesByRegion(region.id),
-      deps.ports.listCitySnapshotsByRegion(region.id),
-      deps.ports.listBorderPairsByRegion(region.id),
-      deps.repository.findRiverNetworkByCountry(region.country_id),
-      selfSlot ? computeAdjacentSlotCandidates(deps.repository, selfSlot) : Promise.resolve(null),
-    ]);
-  return { regionSlots, regionCities, regionSnapshots, borderPairs, riverNetwork, adjacent };
+  const regionSlotsPromise = deps.repository.listSlotsByRegion(region.id);
+  const adjacentPromise = selfSlot
+    ? selfSlot.region_id === region.id
+      ? regionSlotsPromise.then((slots) =>
+          computeAdjacentSlotCandidates(deps.repository, selfSlot, slots),
+        )
+      : computeAdjacentSlotCandidates(deps.repository, selfSlot)
+    : Promise.resolve(null);
+  const [regionSlots, regionCities, borderPairs, riverNetwork, adjacent] = await Promise.all([
+    regionSlotsPromise,
+    deps.ports.listCitiesByRegion(region.id),
+    deps.ports.listBorderPairsByRegion(region.id),
+    deps.repository.findRiverNetworkByCountry(region.country_id),
+    adjacentPromise,
+  ]);
+  return { regionSlots, regionCities, borderPairs, riverNetwork, adjacent };
 }
 
 function buildRegionMapLinks(
@@ -378,7 +380,6 @@ function assembleRegionMapResult(params: AssembleRegionMapParams): WorldRegionMa
       selfSlot,
       regionSlots: primary.regionSlots,
       activeCityById: new Map(activeRegionCities.map((c) => [c.id, c])),
-      snapshotByCityId: new Map(primary.regionSnapshots.map((s) => [s.city_id, s])),
       playerById: new Map(secondary.regionPlayers.map((p) => [p.id, p])),
       relationByPlayerId: secondary.relationByPlayerId,
       activeInviteBySlotId,

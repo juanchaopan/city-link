@@ -240,13 +240,6 @@ const EXPIRED_RECORD_DRAIN_STAGES: readonly DrainSubStageSpec[] = [
     },
   },
   {
-    subStage: 'invite_slot_hold',
-    run: async (deps, nowMs) => {
-      const released = await deps.world.releaseExpiredInviteSlotHolds(nowMs, RECORD_DELETE_BATCH);
-      return { count: released, hasMore: released >= RECORD_DELETE_BATCH };
-    },
-  },
-  {
     subStage: 'slot_hold',
     run: async (deps, nowMs) => {
       const r = await deps.world.clearExpiredSlotHolds(nowMs, RECORD_DELETE_BATCH);
@@ -264,7 +257,6 @@ async function runExpiredRecordsPhase(
     'mail',
     'slot_offer',
     'invitation',
-    'invite_slot_hold',
     'slot_hold',
     'credit',
   ];

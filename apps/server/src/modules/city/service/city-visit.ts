@@ -1,15 +1,13 @@
 import {
   buildViolatedCityDisplayName,
-  buildViolatedNicknameDisplayName,
   type CityVisitRequest,
   type CityVisitResult,
 } from '@city-link/protocol';
 import type { IdentityService, PlayerDoc } from '../../identity';
-import { AppError } from '../../shared';
-import { buildTerrainCacheKey } from '../../terrain';
+import { AppError, normalizeCityEndReason, resolvePublicNickname } from '../../shared';
+import { buildTerrainCacheKey, buildTerrainFilePath } from '../../terrain';
 import type { FriendRelationView, SlotContext, WorldService } from '../../world';
 import type { CityDoc, CityRepository, VerifiedDataStorage } from '../repository/city-repository';
-import { normalizeCityEndReason } from './city-my-city';
 import { capSnapshotTrunkLines } from './city-snapshot';
 
 export interface VisitCityDeps {
@@ -21,17 +19,10 @@ export interface VisitCityDeps {
 }
 
 function resolveVisitTerrainFileId(slotCtx: SlotContext): string {
-  if (slotCtx.slot.terrain_file_id) return slotCtx.slot.terrain_file_id;
-  return `terrain/c${String(slotCtx.country.seq)}/v${String(slotCtx.slot.terrain_version)}/${slotCtx.slot.id}.bin.gz`;
-}
-
-function resolveVisitOwnerNickname(
-  owner: Pick<PlayerDoc, 'nickname' | 'name_status' | 'avatar_id'>,
-): string | null {
-  if (owner.name_status === 'violated') {
-    return buildViolatedNicknameDisplayName(owner.avatar_id);
-  }
-  return owner.nickname.length > 0 ? owner.nickname : null;
+  return (
+    slotCtx.slot.terrain_file_id ??
+    buildTerrainFilePath(slotCtx.country.seq, slotCtx.slot.terrain_version, slotCtx.slot.id)
+  );
 }
 
 async function assertGreyVisitPermission(
@@ -97,7 +88,7 @@ function buildVisitBaseResult(params: {
     playerId: targetCity.player_id,
     cityName,
     cityNameStatus: targetCity.name_status,
-    ownerNickname: resolveVisitOwnerNickname(owner),
+    ownerNickname: resolvePublicNickname(owner),
     ownerAvatarId: owner.avatar_id,
     level: targetCity.level,
     regionId: slotCtx.region.id,

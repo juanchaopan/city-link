@@ -34,7 +34,6 @@ export type {
   WorldSocialCityRecord,
   WorldSocialPlayerRecord,
   WorldSocialPorts,
-  WorldSocialSnapshotRecord,
 } from './service/world-social-helpers';
 export {
   createWorldService,

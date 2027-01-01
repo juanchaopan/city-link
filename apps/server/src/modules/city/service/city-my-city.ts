@@ -2,7 +2,6 @@ import {
   buildViolatedCityDisplayName,
   validateCityName,
   type CityDeleteHistoryResult,
-  type CityEndReason,
   type CityListResult,
   type CityRegisterVisitResult,
   type CityRenameResult,
@@ -12,8 +11,8 @@ import {
 } from '@city-link/protocol';
 import { BALANCE_CONFIG_V1 } from '@city-link/sim';
 import type { IdentityService, PlayerDoc } from '../../identity';
-import { AppError, DAY_MS, isCityEndedOrEnding } from '../../shared';
-import { buildTerrainCacheKey } from '../../terrain';
+import { AppError, DAY_MS, isCityEndedOrEnding, normalizeCityEndReason } from '../../shared';
+import { buildTerrainCacheKey, buildTerrainFilePath } from '../../terrain';
 import type { SlotContext, WorldService } from '../../world';
 import type {
   CityDoc,
@@ -45,22 +44,11 @@ function assertActivePlayer(player: PlayerDoc): void {
   }
 }
 
-/** 将内部结束原因收敛为协议 v14 四种标准枚举值。 */
-export function normalizeCityEndReason(raw: string | null): CityEndReason {
-  if (
-    raw === 'inactive' ||
-    raw === 'border_deadline' ||
-    raw === 'bankrupt' ||
-    raw === 'player_ended'
-  ) {
-    return raw;
-  }
-  return 'player_ended';
-}
-
 function resolveTerrainFileId(slotCtx: SlotContext): string {
-  if (slotCtx.slot.terrain_file_id) return slotCtx.slot.terrain_file_id;
-  return `terrain/c${String(slotCtx.country.seq)}/v${String(slotCtx.slot.terrain_version)}/${slotCtx.slot.id}.bin.gz`;
+  return (
+    slotCtx.slot.terrain_file_id ??
+    buildTerrainFilePath(slotCtx.country.seq, slotCtx.slot.terrain_version, slotCtx.slot.id)
+  );
 }
 
 function resolveMaskedCityName(

@@ -462,5 +462,34 @@ describe('云开发 ops 仓储', () => {
     expect(fake.table('mail').has(mailId)).toBe(false);
     expect(fake.table('mail').has('friend_req_p1_p3')).toBe(true);
     expect(fake.table('mail').has('friend_req_p9_p2')).toBe(true);
+
+    // 5. resolveMailById 仅核销 friend_request 且匹配 requesterPlayerId，严禁误核销奖励/线头/他人申请信
+    await mailRepo.createMailIdempotent({
+      id: 'level_reward_p2_2',
+      player_id: 'p2',
+      city_id: 'p2_1',
+      category: 'pending',
+      kind: 'level_reward',
+      payload: { level: 2, amount: 10_000 },
+      created_at: 52_000,
+      read_at: null,
+      resolved_at: null,
+      expires_at: null,
+    });
+    expect(await mailRepo.resolveMailById('level_reward_p2_2', 'p2', 60_000, 99_000)).toBe(false);
+    expect(fake.table('mail').get('level_reward_p2_2')?.resolved_at).toBeNull();
+    expect(
+      await mailRepo.resolveMailById('friend_req_p9_p2', 'p2', 60_000, 99_000, {
+        kind: 'friend_request',
+        requesterPlayerId: 'p1',
+      }),
+    ).toBe(false);
+    expect(fake.table('mail').get('friend_req_p9_p2')?.resolved_at).toBeNull();
+    expect(
+      await mailRepo.resolveMailById('friend_req_p9_p2', 'p2', 60_000, 99_000, {
+        kind: 'friend_request',
+        requesterPlayerId: 'p9',
+      }),
+    ).toBe(true);
   });
 });

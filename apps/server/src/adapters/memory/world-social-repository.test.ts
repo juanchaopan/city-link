@@ -53,9 +53,6 @@ describe('内存适配器：邀请、好友、地区地图、好友信件与参�
     });
     await repo.revokeInvitation('MEMCODE00002');
     expect(await repo.tryConsumeInvitation('MEMCODE00002', 'p4', 25_000)).toBe(false);
-    expect((await repo.listExpiredInvitations(35_000, 10)).map((i) => i.code)).toEqual([
-      'MEMCODE00002',
-    ]);
     await repo.deleteInvitationByCode('MEMCODE00002');
     expect(await repo.deleteExpiredInvitationsBatch(60_000, 10)).toEqual({
       deleted: 1,
@@ -74,14 +71,23 @@ describe('内存适配器：邀请、好友、地区地图、好友信件与参�
       slot3.held_until = 90_000;
       slot3.held_for = 'invite';
     }
-    expect(await repo.releaseExpiredInviteSlotHolds(20_000, 10)).toBe(1);
+    expect(await repo.clearExpiredSlotHolds(20_000, 10)).toEqual({ cleared: 1, hasMore: false });
     expect(slot2?.held_by).toBeNull();
     expect(slot3?.held_by).toBe('p1');
 
-    await repo.createInvitation({ ...inv, id: 'MEMCODE00003', code: 'MEMCODE00003' });
-    expect(await repo.releasePlayerInviteHolds('p1')).toBe(1);
+    expect(
+      await repo.tryHoldSlot({
+        slotId: 'c_1_1_3',
+        playerId: 'p1',
+        heldUntil: 99_000,
+        heldFor: 'invite',
+        nowMs: 20_000,
+      }),
+    ).toBe(false);
+    await repo.releaseSlotHold('c_1_1_3', 'p1', { excludeHeldFor: 'invite' });
+    expect(slot3?.held_by).toBe('p1');
+    await repo.purgePlayerSlotsAndOffers('p1');
     expect(slot3?.held_by).toBeNull();
-    expect(db.invitations.size).toBe(0);
 
     // 好友：规范化主键、按玩家与目标批量查、条件更新
     expect(
@@ -173,24 +179,24 @@ describe('内存适配器：邀请、好友、地区地图、好友信件与参�
       resolved_at: null,
       expires_at: null,
     });
+    await mailRepo.createMailIdempotent({
+      id: 'level_reward_p2_2',
+      player_id: 'p2',
+      city_id: 'p2_1',
+      category: 'pending',
+      kind: 'level_reward',
+      payload: { level: 2 },
+      created_at: 1_000,
+      read_at: null,
+      resolved_at: null,
+      expires_at: null,
+    });
+    expect(await mailRepo.resolveMailById('level_reward_p2_2', 'p2', 2_000, 9_000)).toBe(false);
+    expect(db.mails.get('level_reward_p2_2')?.resolved_at).toBeNull();
+
     expect(await mailRepo.deleteUnresolvedFriendRequestMailsFrom('p1')).toBe(1);
     expect(db.mails.has('friend_req_p1_p2')).toBe(false);
 
-    db.citySnapshots.set('p1_1', {
-      id: 'p1_1',
-      city_id: 'p1_1',
-      region_id: 'c_1_1',
-      sync_seq: 1,
-      trunk_lines: [],
-      name: '甲城',
-      level: 1,
-      avatar_id: 1,
-      protected_until: 0,
-      created_at: 1_000,
-    });
-    expect((await cityRepo.listCitySnapshotsByRegion('c_1_1')).map((s) => s.city_id)).toEqual([
-      'p1_1',
-    ]);
     expect(await cityRepo.listCitiesByPlayerIds([])).toEqual([]);
     expect(await cityRepo.listCitiesByRegion('c_1_1')).toEqual([]);
   });
