@@ -1810,7 +1810,6 @@ async function runStart(rt: FlowRuntime): Promise<void> {
   rt.myCity.clearDeferredCityEnded();
   rt.adController.abortInFlight();
   rt.lastEndedCity = null;
-  invalidateHotInvite(rt);
   invalidateVerifySession(rt);
   resetNeighborLoading(rt);
   disposeSyncController(rt);
@@ -3392,7 +3391,6 @@ function resetRuntimeForAccountRestart(rt: FlowRuntime): void {
   invalidateHotInvite(rt, true);
   rt.adController.abortInFlight();
   rt.activeCitySession?.offline.clearForSessionExit();
-  invalidateHotInvite(rt);
   invalidateVerifySession(rt);
   resetNeighborLoading(rt);
   disposeSyncController(rt);
