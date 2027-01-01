@@ -11,11 +11,16 @@ import type { TerrainData } from '@city-link/terrain/codec';
 import { BufferImageSource, Container, Graphics, Sprite, Texture } from 'pixi.js';
 import { type IsoDiamondMetrics, rasterizeTerrain, type TerrainRasterSize } from './terrain-raster';
 
+/** 缩略图调色板：彩色（当前城 / 好友在用城）或棕灰（历史城市）。 */
+export type VisitThumbnailPalette = 'color' | 'sepia';
+
 export interface VisitThumbnailOptions {
   readonly width: number;
   readonly height: number;
   readonly visitSnapshot?: VisitSnapshotData | null;
   readonly terrain?: TerrainData | null;
+  /** 调色板（默认 `'sepia'` 兼容历史城市灰阶缩略图；优先于 `grayscale`）。 */
+  readonly palette?: VisitThumbnailPalette;
   readonly grayscale?: boolean;
   readonly cornerRadius?: number;
   readonly seed?: number;
@@ -419,7 +424,9 @@ function populateThumbnailContent(
 
 /** 创建 2.5D 等距城市缩略图或全景图（支持彩色与棕灰两态，缺快照/地形时自动兜底）。 */
 export function createVisitThumbnail(options: VisitThumbnailOptions): VisitThumbnailHandle {
-  const { width, height, grayscale = false } = options;
+  const { width, height } = options;
+  const grayscale =
+    options.palette !== undefined ? options.palette === 'sepia' : (options.grayscale ?? true);
   const cornerRadius = options.cornerRadius ?? 0;
 
   const view = new Container();

@@ -40,11 +40,17 @@ import {
   type TradeService,
   type TradeSettlementCityPort,
 } from './modules/trade';
-import { createWorldService, type WorldRepository, type WorldService } from './modules/world';
+import {
+  createWorldService,
+  type WorldRepository,
+  type WorldService,
+  type WorldSocialPorts,
+} from './modules/world';
 
 export interface AppDependencies {
   now: () => number;
   generateId: IdGenerator;
+  generateInviteCode?: IdGenerator;
   hashOpenid: OpenidHasher;
   moderator: ContentModerator;
   identityRepository: IdentityRepository;
@@ -166,6 +172,30 @@ function buildIdentityService(
   });
 }
 
+function buildWorldSocialPorts(
+  identity: IdentityService,
+  ops: OpsService,
+  getCity: () => CityService | null,
+): WorldSocialPorts {
+  return {
+    findPlayerById: (playerId) => identity.findPlayerById(playerId),
+    findPlayersByIds: (playerIds) => identity.findPlayersByIds(playerIds),
+    findCityById: (cityId) => getCity()?.findCityById(cityId) ?? Promise.resolve(null),
+    listCitiesByRegion: (regionId) =>
+      getCity()?.listCitiesByRegion(regionId) ?? Promise.resolve([]),
+    listCitiesByPlayerIds: (playerIds) =>
+      getCity()?.listCitiesByPlayerIds(playerIds) ?? Promise.resolve([]),
+    listBorderPairsByRegion: (regionId) =>
+      getCity()?.listBorderPairsByRegion(regionId) ?? Promise.resolve([]),
+    upsertFriendRequestMail: (doc) => ops.upsertFriendRequestMail(doc),
+    resolveMailById: (mailId, playerId, resolvedAt, expiresAt, options) =>
+      ops.resolveMailById(mailId, playerId, resolvedAt, expiresAt, options),
+    bumpPlayerMailVersion: (cityId) =>
+      getCity()?.bumpPlayerMailVersion(cityId) ?? Promise.resolve(0),
+    getPlayerMailVersion: (cityId) => getCity()?.getPlayerMailVersion(cityId) ?? Promise.resolve(0),
+  };
+}
+
 function buildDomainServices(
   deps: AppDependencies,
   getCity: () => CityService | null,
@@ -178,9 +208,11 @@ function buildDomainServices(
     repository: deps.worldRepository,
     terrain,
     generateId: deps.generateId,
+    generateInviteCode: deps.generateInviteCode,
     now: deps.now,
     lookupNeighbors: (cityIds) =>
       getCity()?.getNeighborCitySummaries(cityIds) ?? Promise.resolve(new Map()),
+    socialPorts: buildWorldSocialPorts(identity, ops, getCity),
   });
   const trade = createTradeService({
     repository: deps.tradeRepository,

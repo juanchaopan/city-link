@@ -51,6 +51,11 @@ export const errorCodeSchema = z.enum([
   'AD_GRANT_NOT_FOUND',
   'AD_ALREADY_CONSUMED',
   'NO_ALTERNATIVE_SLOT',
+  'HOLD_LIMIT_REACHED',
+  'SLOT_UNAVAILABLE',
+  'NO_ADJACENT_FREE_SLOT',
+  'FRIEND_REQUEST_COOLDOWN',
+  'FORBIDDEN',
 ]);
 export type ErrorCode = z.infer<typeof errorCodeSchema>;
 
@@ -71,6 +76,19 @@ export type EdgeDirection = z.infer<typeof edgeDirectionSchema>;
 
 export const legacyStubKindSchema = z.enum(['highway', 'rail']);
 export type LegacyStubKind = z.infer<typeof legacyStubKindSchema>;
+
+/** 玩家之间的好友关系状态，供邻居摘要、地区地图气泡与参观界面统一使用。 */
+export const friendRelationStatusSchema = z.enum([
+  'none',
+  'pending_sent',
+  'pending_received',
+  'accepted',
+  'cooldown',
+]);
+export type FriendRelationStatus = z.infer<typeof friendRelationStatusSchema>;
+
+/** 好友申请拒绝后 7 天冷却剩余天数（向上取整，最少 1 天）。 */
+export const cooldownDaysLeftSchema = z.number().int().positive();
 
 export const creditSourceSchema = z.enum([
   'opening',

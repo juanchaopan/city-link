@@ -318,11 +318,12 @@ export interface MailDoc {
   expires_at: number | null;
 }
 
-/** 已核数据文件云存储接口（路径 `verified/<cityId>/<syncSeq>_<attemptId>.ctvf.gz`，返回持久化 fileId）。 */
+/** 已核数据与参观快照文件云存储接口（路径如 `verified/<cityId>/...`、`visit/<cityId>/...`）。 */
 export interface VerifiedDataStorage {
   read(fileId: string): Promise<Uint8Array | null>;
   write(path: string, bytes: Uint8Array): Promise<string>;
   remove(fileId: string): Promise<void>;
+  getTempFileUrl(fileIdOrPath: string): Promise<string | null>;
 }
 
 /** 7 文档开新城原子事务输入。 */
@@ -330,6 +331,8 @@ export interface CreateCityTxInput {
   slotId: string;
   playerId: string;
   nowMs: number;
+  /** 受邀新玩家入住邀请留位格时，允许占用该邀请人持有的 invite 留位。 */
+  allowedInviteHolderPlayerId?: string;
   syncPlayerNickname: { nickname: string; nameStatus: NameStatus } | null;
   city: CityDoc;
   citySummary: CitySummaryDoc;
@@ -563,6 +566,8 @@ export interface CityRepository {
   findCityById(cityId: string): Promise<CityDoc | null>;
   findCitiesByIds(cityIds: readonly string[]): Promise<CityDoc[]>;
   listCitiesByPlayer(playerId: string): Promise<CityDoc[]>;
+  listCitiesByPlayerIds(playerIds: readonly string[]): Promise<CityDoc[]>;
+  listCitiesByRegion(regionId: string): Promise<CityDoc[]>;
   listHistoryCitiesByPlayers(playerIds: readonly string[]): Promise<CityDoc[]>;
   findCitySummary(cityId: string): Promise<CitySummaryDoc | null>;
   findCitySummariesByIds(cityIds: readonly string[]): Promise<CitySummaryDoc[]>;

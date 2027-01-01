@@ -11,6 +11,7 @@ import type {
   WorldRepository,
 } from '../../modules/world/repository/world-repository';
 import { cloneRecord, compareByIdAsc, createMemoryDatabase, type MemoryDatabase } from './store';
+import { buildMemoryWorldSocialMethods } from './world-social-repository';
 
 function insertBundle(
   db: MemoryDatabase,
@@ -46,11 +47,9 @@ function holdSlotInMemory(
 ): boolean {
   const slot = db.slots.get(input.slotId);
   if (!slot?.free) return false;
-  const heldByOther =
-    slot.held_by !== null &&
-    slot.held_by !== input.playerId &&
-    (slot.held_until ?? 0) > input.nowMs;
-  if (heldByOther) return false;
+  const holdExpired = slot.held_by === null || (slot.held_until ?? 0) <= input.nowMs;
+  const canOverwriteOwnNonInvite = slot.held_by === input.playerId && slot.held_for !== 'invite';
+  if (!holdExpired && !canOverwriteOwnNonInvite) return false;
   slot.held_by = input.playerId;
   slot.held_until = input.heldUntil;
   slot.held_for = input.heldFor;
@@ -151,13 +150,18 @@ function findSlotsByCoordsInMemory(
   return matched;
 }
 
-function releaseHoldInMemory(db: MemoryDatabase, slotId: string, playerId: string): void {
+function releaseHoldInMemory(
+  db: MemoryDatabase,
+  slotId: string,
+  playerId: string,
+  options?: { excludeHeldFor?: SlotHoldReason },
+): void {
   const slot = db.slots.get(slotId);
-  if (slot?.held_by === playerId) {
-    slot.held_by = null;
-    slot.held_until = null;
-    slot.held_for = null;
-  }
+  if (slot?.held_by !== playerId) return;
+  if (options?.excludeHeldFor && slot.held_for === options.excludeHeldFor) return;
+  slot.held_by = null;
+  slot.held_until = null;
+  slot.held_for = null;
 }
 
 function purgePlayerSlotsAndOffersInMemory(db: MemoryDatabase, playerId: string): void {
@@ -264,6 +268,13 @@ function findBorderPairsInMemory(
 function listRegionsInMemory(db: MemoryDatabase, countryId: string): RegionDoc[] {
   return Array.from(db.regions.values())
     .filter((r) => r.country_id === countryId)
+    .sort((a, b) => a.seq - b.seq)
+    .map(cloneRecord);
+}
+
+function listOpenRegionsInMemory(db: MemoryDatabase, countryId: string): RegionDoc[] {
+  return Array.from(db.regions.values())
+    .filter((r) => r.country_id === countryId && r.state !== 'generating')
     .sort((a, b) => a.seq - b.seq)
     .map(cloneRecord);
 }
@@ -420,12 +431,15 @@ export function createMemoryWorldRepository(
     ...buildMemoryWorldSettlementMethods(db),
     ...buildMemoryWorldMaintenanceMethods(db),
     ...buildMemoryWorldOfferMethods(db),
+    ...buildMemoryWorldSocialMethods(db),
     findCountryById: (id) => Promise.resolve(cloneMapDoc(db.countries, id)),
     findCountriesByIds: (ids) => Promise.resolve(cloneMapDocsByIds(db.countries, ids)),
     createCountryBundleIdempotent: (bundle) => Promise.resolve(insertBundle(db, bundle)),
     findRegionById: (id) => Promise.resolve(cloneMapDoc(db.regions, id)),
     findRegionsByIds: (ids) => Promise.resolve(cloneMapDocsByIds(db.regions, ids)),
     listRegionsByCountry: (countryId) => Promise.resolve(listRegionsInMemory(db, countryId)),
+    listOpenRegionsByCountry: (countryId) =>
+      Promise.resolve(listOpenRegionsInMemory(db, countryId)),
     findSlotById: (id) => Promise.resolve(cloneMapDoc(db.slots, id)),
     findSlotsByIds: (ids) => Promise.resolve(cloneMapDocsByIds(db.slots, ids)),
     listSlotsByRegion: (regionId) => Promise.resolve(listSlotsInMemory(db, regionId)),
@@ -434,8 +448,8 @@ export function createMemoryWorldRepository(
     findFreeSlotsOrdered: (limit, afterOrderKey) =>
       Promise.resolve(findFreeSlotsInMemory(db, limit, afterOrderKey)),
     tryHoldSlot: (input) => Promise.resolve(holdSlotInMemory(db, input)),
-    releaseSlotHold: (slotId, playerId) => {
-      releaseHoldInMemory(db, slotId, playerId);
+    releaseSlotHold: (slotId, playerId, options) => {
+      releaseHoldInMemory(db, slotId, playerId, options);
       return Promise.resolve();
     },
     saveSlotTerrainSummary: (slotId, summary) => {

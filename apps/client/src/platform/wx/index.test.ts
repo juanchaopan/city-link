@@ -464,4 +464,113 @@ describe('微信平台适配', () => {
     delete wxRoot.requestSubscribeMessage;
     await expect(sub(['border_deadline'])).resolves.toEqual([]);
   });
+
+  it('支持冷启动邀请码、onShow 热切前台去重且不干扰 onLifecycle、shareAppMessage 与 downloadTempFile', async () => {
+    const env = installMockWx();
+    const wxRoot = (globalThis as unknown as { wx: Record<string, unknown> }).wx;
+
+    const showListeners = new Set<(res?: { query?: Record<string, unknown> }) => void>();
+    wxRoot.getLaunchOptionsSync = vi.fn(() => ({ query: { invite: 'Cold_123456' } }));
+    wxRoot.onShow = vi.fn((cb: (res?: { query?: Record<string, unknown> }) => void) => {
+      showListeners.add(cb);
+    });
+    wxRoot.offShow = vi.fn((cb: (res?: { query?: Record<string, unknown> }) => void) => {
+      showListeners.delete(cb);
+    });
+    const shareAppMessage = vi.fn();
+    wxRoot.shareAppMessage = shareAppMessage;
+    const httpDownloadFile = vi.fn(
+      (opt: {
+        url: string;
+        success?: (res: { tempFilePath: string; statusCode: number }) => void;
+        fail?: (err: { errMsg: string }) => void;
+      }) => {
+        if (opt.url.includes('404')) {
+          env.fs.files.set('/tmp/bad', toArrayBuffer([0x3c, 0x68, 0x74, 0x6d, 0x6c]));
+          opt.success?.({ tempFilePath: '/tmp/bad', statusCode: 404 });
+          return;
+        }
+        env.fs.files.set('/tmp/visit-temp.gz', toArrayBuffer([0x1f, 0x8b, 0xaa, 0xbb]));
+        opt.success?.({ tempFilePath: '/tmp/visit-temp.gz', statusCode: 200 });
+      },
+    );
+    wxRoot.downloadFile = httpDownloadFile;
+
+    const platform = createWxPlatform();
+
+    // 1. 冷启动邀请码校验
+    expect(platform.getLaunchInviteCode()).toBe('Cold_123456');
+    wxRoot.getLaunchOptionsSync = vi.fn(() => ({ query: { invite: 'bad code!' } }));
+    expect(platform.getLaunchInviteCode()).toBeNull();
+    wxRoot.getLaunchOptionsSync = vi.fn(() => ({ query: { invite: 'Cold_123456' } }));
+
+    // 2. 同时绑定 onLifecycle 与 onReceiveInviteCode，互不干扰，且平台层不过早吞码（交由上层状态机按消费去重）
+    const onLifecycleShow = vi.fn();
+    const unsubLifecycle = platform.onLifecycle({
+      onShow: onLifecycleShow,
+      onHide: vi.fn(),
+    });
+    const receivedCodes: string[] = [];
+    const unsubInvite = platform.onReceiveInviteCode((code) => {
+      receivedCodes.push(code);
+    });
+
+    for (const cb of showListeners) cb({ query: { invite: 'Cold_123456' } });
+    expect(onLifecycleShow).toHaveBeenCalledTimes(1);
+
+    // 合法码每次透传给上层，非法码忽略
+    for (const cb of showListeners) cb({ query: { invite: 'Hot_998877' } });
+    for (const cb of showListeners) cb({ query: { invite: 'Hot_998877' } });
+    for (const cb of showListeners) cb({ query: { invite: '12' } });
+    expect(receivedCodes).toEqual(['Cold_123456', 'Hot_998877', 'Hot_998877']);
+
+    // 取消邀请监听不影响 onLifecycle
+    unsubInvite();
+    for (const cb of showListeners) cb({ query: { invite: 'AfterOff_11' } });
+    expect(receivedCodes).toEqual(['Cold_123456', 'Hot_998877', 'Hot_998877']);
+    expect(onLifecycleShow).toHaveBeenCalledTimes(5);
+    unsubLifecycle();
+    expect(showListeners.size).toBe(0);
+
+    // 3. shareInviteCard 调用 wx.shareAppMessage
+    const shareRes = await platform.shareInviteCard({
+      code: 'WxInv_001',
+      title: '滨海城邀请你来做邻居',
+      imageUrl: 'https://cdn.example.com/card.jpg',
+    });
+    expect(shareRes).toEqual({ shared: true, query: 'invite=WxInv_001' });
+    expect(shareAppMessage).toHaveBeenCalledWith({
+      title: '滨海城邀请你来做邻居',
+      query: 'invite=WxInv_001',
+      imageUrl: 'https://cdn.example.com/card.jpg',
+    });
+
+    // 4. downloadTempFile：仅允许 https:// 走 wx.downloadFile + 读取并清理临时文件；cloud:// 回退 downloadCloudFile
+    const httpBytes = await platform.downloadTempFile('https://tcb.qcloud.la/visit/1.gz');
+    expect(Array.from(httpBytes)).toEqual([0x1f, 0x8b, 0xaa, 0xbb]);
+    expect(env.fs.files.has('/tmp/visit-temp.gz')).toBe(false);
+
+    // 非 200 响应在 reject 前必须清理 tempFilePath 对应的临时文件
+    await expect(platform.downloadTempFile('https://tcb.qcloud.la/404.gz')).rejects.toThrow('404');
+    expect(env.fs.files.has('/tmp/bad')).toBe(false);
+
+    // 明文 http:// 与非法协议必须直接拒绝，不得调用 wx.downloadFile 或 wx.cloud.downloadFile
+    const wxDownloadCallsBefore = httpDownloadFile.mock.calls.length;
+    const cloudDownloadCallsBefore = env.downloadFile.mock.calls.length;
+    await expect(platform.downloadTempFile('http://tcb.qcloud.la/visit/1.gz')).rejects.toThrow(
+      '协议',
+    );
+    await expect(platform.downloadTempFile('file:///etc/passwd')).rejects.toThrow('协议');
+    await expect(platform.downloadTempFile('visit/relative/1.gz')).rejects.toThrow('协议');
+    expect(httpDownloadFile.mock.calls.length).toBe(wxDownloadCallsBefore);
+    expect(env.downloadFile.mock.calls.length).toBe(cloudDownloadCallsBefore);
+
+    env.fs.files.set('/tmp/cloud-visit.gz', toArrayBuffer([5, 6, 7]));
+    env.downloadFile.mockResolvedValueOnce({
+      tempFilePath: '/tmp/cloud-visit.gz',
+      statusCode: 200,
+    });
+    const cloudBytes = await platform.downloadTempFile('cloud://env/visit/c1/1.bin.gz');
+    expect(Array.from(cloudBytes)).toEqual([5, 6, 7]);
+  });
 });

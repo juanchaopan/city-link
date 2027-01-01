@@ -375,6 +375,7 @@ describe('服务端同步安全、并发与边界加固回归测试', () => {
         return cloudFileId;
       },
       remove: (fileId) => baseStorage.remove(fileId),
+      getTempFileUrl: (fileId) => baseStorage.getTempFileUrl(fileId),
     };
 
     const baseCityRepo = createMemoryCityRepository(server.database);

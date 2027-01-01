@@ -454,6 +454,15 @@ function createMockClient(overrides: Partial<GameClient> = {}): GameClient {
     deleteAccount: vi.fn<GameClient['deleteAccount']>(() =>
       Promise.resolve({ serverTime: BASE_TIME, deleted: true as const }),
     ),
+    getRegionMap: vi.fn<GameClient['getRegionMap']>(() => Promise.reject(new Error('unused'))),
+    getCountryMap: vi.fn<GameClient['getCountryMap']>(() => Promise.reject(new Error('unused'))),
+    createInvite: vi.fn<GameClient['createInvite']>(() => Promise.reject(new Error('unused'))),
+    requestFriend: vi.fn<GameClient['requestFriend']>(() => Promise.reject(new Error('unused'))),
+    respondFriend: vi.fn<GameClient['respondFriend']>(() => Promise.reject(new Error('unused'))),
+    listFriends: vi.fn<GameClient['listFriends']>(() =>
+      Promise.resolve({ serverTime: BASE_TIME, friends: [] }),
+    ),
+    visitCity: vi.fn<GameClient['visitCity']>(() => Promise.reject(new Error('unused'))),
     adStatus: vi.fn<GameClient['adStatus']>((adGrantId) =>
       Promise.resolve({
         serverTime: BASE_TIME,
@@ -2558,6 +2567,654 @@ describe('N2 版本更新、N3 维护态与同步状态接入', () => {
       expect(state.visitSnapshot).toBeNull();
       expect(state.terrain).not.toBeNull();
     }
+    flow.dispose();
+  });
+});
+
+describe('邀请冷启动与热切前台处理（协议 v15）', () => {
+  it('新玩家携带有效邀请码（reserved + invitedSlot）跳过 A1 直达 A2，建城透传 inviteCode 并处理 replacedTaken 提示', async () => {
+    const invitedSlot = {
+      ...makePreviewResult().current,
+      slotId: 'c_1_1_5',
+      regionName: '青川地区',
+      countryName: '华夏联邦',
+    };
+    const enter = vi.fn(() =>
+      Promise.resolve(
+        makeEnterResult({
+          state: 'new',
+          inviteOutcome: {
+            status: 'reserved',
+            inviterPlayerId: 'p-inviter',
+            inviterDisplayName: '松江城',
+            inviterAvatarId: 4,
+            targetSlotId: 'c_1_1_5',
+            inviteCode: 'Inv_AbCd12',
+          },
+          invitedSlot,
+        }),
+      ),
+    );
+    const previewSlot = vi.fn(() => Promise.resolve(makePreviewResult()));
+    const createCity = vi.fn((slotId: string, name: string) =>
+      Promise.resolve({
+        serverTime: BASE_TIME,
+        sessionId: 'sess-inv-1',
+        alreadyCreated: false,
+        usedDefaultName: false,
+        replacedTaken: true,
+        city: makeCity({ slotId, name }),
+      }),
+    );
+
+    const flow = createStartFlow({
+      client: createMockClient({ enter, previewSlot, createCity }),
+      storage: createMemoryStorage(),
+      getLaunchInviteCode: () => 'Inv_AbCd12',
+      now: () => BASE_TIME,
+    });
+
+    await flow.start();
+    expect(enter).toHaveBeenCalledWith(expect.any(Number), 'Inv_AbCd12');
+    expect(previewSlot).not.toHaveBeenCalled();
+
+    const naming = flow.store.get();
+    expect(naming).toMatchObject({
+      screen: 'naming',
+      slotId: 'c_1_1_5',
+      canBackToPreview: false,
+      invitedBy: {
+        displayName: '松江城',
+        avatarId: 4,
+        inviteCode: 'Inv_AbCd12',
+      },
+    });
+
+    // 受邀直达态禁止退回 A1
+    flow.backToPreview();
+    expect(flow.store.get().screen).toBe('naming');
+
+    flow.setInputText('新邻城');
+    await flow.submitName();
+    expect(createCity).toHaveBeenCalledWith('c_1_1_5', '新邻城', 'Inv_AbCd12');
+
+    const cityState = flow.store.get();
+    expect(cityState).toMatchObject({
+      screen: 'city',
+      replacedTakenNotice: '原来的位置被占了，已为你分配新位置',
+    });
+
+    flow.dismissReplacedTakenNotice();
+    expect(flow.store.get()).toMatchObject({
+      screen: 'city',
+      replacedTakenNotice: null,
+    });
+    flow.dispose();
+  });
+
+  it('新玩家受邀留位被占（slot_taken）降级走 A1 显示被占提示，并在 A2 建城时继续透传 inviteCode', async () => {
+    const enter = vi.fn(() =>
+      Promise.resolve(
+        makeEnterResult({
+          state: 'new',
+          inviteOutcome: {
+            status: 'slot_taken',
+            inviterPlayerId: 'p-inviter',
+            inviterDisplayName: '松江城',
+            inviterAvatarId: 4,
+            inviteCode: 'Inv_Taken99',
+          },
+        }),
+      ),
+    );
+    const previewSlot = vi.fn(() =>
+      Promise.resolve(makePreviewResult({ previousSlotTaken: true })),
+    );
+    const createCity = vi.fn((slotId: string, name: string) =>
+      Promise.resolve({
+        serverTime: BASE_TIME,
+        sessionId: 'sess-taken-1',
+        alreadyCreated: false,
+        usedDefaultName: false,
+        city: makeCity({ slotId, name }),
+      }),
+    );
+
+    const flow = createStartFlow({
+      client: createMockClient({ enter, previewSlot, createCity }),
+      storage: createMemoryStorage(),
+      getLaunchInviteCode: () => 'Inv_Taken99',
+      now: () => BASE_TIME,
+    });
+
+    await flow.start();
+    expect(previewSlot).toHaveBeenCalledTimes(1);
+    expect(flow.store.get()).toMatchObject({
+      screen: 'preview',
+      previousSlotTaken: true,
+    });
+
+    flow.confirmSlot();
+    expect(flow.store.get()).toMatchObject({ screen: 'naming', canBackToPreview: true });
+    flow.setInputText('替补城');
+    await flow.submitName();
+
+    expect(createCity).toHaveBeenCalledWith('c_1_1_1', '替补城', 'Inv_Taken99');
+    expect(flow.store.get().screen).toBe('city');
+    flow.dispose();
+  });
+
+  it('老玩家冷启动携带邀请码不中断进城并展示一次性 inviteNotice；热切前台走 hotInviteOnly 不旋转 sessionId 且后续同步不错乱', async () => {
+    const enter = vi
+      .fn()
+      .mockResolvedValueOnce(
+        makeEnterResult({
+          state: 'active_city',
+          sessionId: 'sess-cold-1',
+          city: makeCity({ cityId: 'p1_1', name: '青川城' }),
+          inviteOutcome: {
+            status: 'already_friends',
+            inviterPlayerId: 'p-friend',
+            inviterDisplayName: '松江城',
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeEnterResult({
+          state: 'active_city',
+          inviteOutcome: {
+            status: 'friend_requested',
+            inviterPlayerId: 'p-other',
+            inviterDisplayName: '望海城',
+          },
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeEnterResult({
+          state: 'active_city',
+          inviteOutcome: {
+            status: 'cooldown',
+            inviterPlayerId: 'p-cool',
+            inviterDisplayName: '云岭城',
+            cooldownDaysLeft: 5,
+          },
+        }),
+      );
+
+    const syncCity = vi.fn((input: { sessionId: string }) =>
+      Promise.resolve({
+        serverTime: BASE_TIME + 120_000,
+        syncSeq: 1,
+        adjustDelta: 0,
+        adjustPending: 0,
+        cityInbox: {
+          creditSeq: 1,
+          portsVersion: 0,
+          mailVersion: 0,
+          adjustFlag: false,
+          tollPending: 0,
+        },
+        newCredits: [],
+        adResults: [],
+        freeGrantRemaining: {},
+        gameDate: 1,
+        immediateOpResults: [],
+        syncIntervalSec: 120,
+        _echoSession: input.sessionId,
+      }),
+    );
+
+    let emitHotCode: ((code: string) => void) | null = null;
+    const flow = createStartFlow({
+      client: createMockClient({ enter, syncCity }),
+      storage: createMemoryStorage(),
+      getLaunchInviteCode: () => 'ColdInv_01',
+      onReceiveInviteCode: (listener) => {
+        emitHotCode = listener;
+        return () => {
+          emitHotCode = null;
+        };
+      },
+      now: () => BASE_TIME,
+    });
+
+    await flow.start();
+    const initialSession = flow.getCitySimSession();
+    expect(initialSession).not.toBeNull();
+    expect(flow.store.get()).toMatchObject({
+      screen: 'city',
+      sessionId: 'sess-cold-1',
+      inviteNotice: {
+        kind: 'already_friends',
+        message: '你和松江城已经是好友了',
+      },
+    });
+
+    flow.dismissInviteNotice();
+    expect(flow.store.get().inviteNotice).toBeNull();
+
+    // 与冷启动同码去重，不重复请求 enter
+    await flow.handleReceiveInviteCode('ColdInv_01');
+    expect(enter).toHaveBeenCalledTimes(1);
+
+    // 热切前台收到新邀请码：必须透传 { hotInviteOnly: true }，不旋转/覆写本地 sessionId
+    await flow.handleReceiveInviteCode('HotInv_02');
+    expect(enter).toHaveBeenNthCalledWith(2, expect.any(Number), 'HotInv_02', {
+      hotInviteOnly: true,
+    });
+    expect(flow.getCitySimSession()).toBe(initialSession);
+    expect(flow.store.get()).toMatchObject({
+      screen: 'city',
+      sessionId: 'sess-cold-1',
+      inviteNotice: {
+        kind: 'friend_requested',
+        message: '已向望海城发送好友申请',
+      },
+    });
+
+    // 触发同步：确认沿用原始 sessionId，绝不与 handleShow/city.sync 发生 SESSION_EXPIRED 竞态
+    const syncCtrl = flow.getSyncController();
+    expect(syncCtrl).not.toBeNull();
+    await syncCtrl?.syncNow({ moneyDelta: -100 });
+    expect(syncCity).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'sess-cold-1' }));
+
+    // 通过平台监听回调触发冷却提示
+    (emitHotCode as ((code: string) => void) | null)?.('HotInv_03');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(flow.store.get()).toMatchObject({
+      screen: 'city',
+      sessionId: 'sess-cold-1',
+      inviteNotice: {
+        kind: 'cooldown',
+        message: '还需等待 5 天后才能再次申请',
+        cooldownDaysLeft: 5,
+      },
+    });
+
+    flow.dispose();
+    expect(emitHotCode).toBeNull();
+  });
+
+  it('热切邀请在途期间已建城进入 city 后，晚到的 reserved 响应绝不把画面覆写回 A2', async () => {
+    const invitedSlot = {
+      ...makePreviewResult().current,
+      slotId: 'c_1_1_9',
+      regionName: '青川地区',
+      countryName: '华夏联邦',
+    };
+    const hotEnterDeferred: {
+      resolve?: (res: ReturnType<typeof makeEnterResult>) => void;
+    } = {};
+    const enter = vi
+      .fn()
+      .mockResolvedValueOnce(makeEnterResult({ state: 'new' }))
+      .mockImplementationOnce(
+        () =>
+          new Promise<ReturnType<typeof makeEnterResult>>((resolve) => {
+            hotEnterDeferred.resolve = resolve;
+          }),
+      );
+    const previewSlot = vi.fn(() => Promise.resolve(makePreviewResult()));
+    const createCity = vi.fn((slotId: string, name: string) =>
+      Promise.resolve({
+        serverTime: BASE_TIME,
+        sessionId: 'sess-new-1',
+        alreadyCreated: false,
+        usedDefaultName: false,
+        city: makeCity({ slotId, name }),
+      }),
+    );
+
+    const flow = createStartFlow({
+      client: createMockClient({ enter, previewSlot, createCity }),
+      storage: createMemoryStorage(),
+      now: () => BASE_TIME,
+    });
+
+    await flow.start();
+    expect(flow.store.get().screen).toBe('preview');
+
+    // 在 A1 选位页发起热切收码（在途未返回）
+    const hotPromise = flow.handleReceiveInviteCode('RaceInv_01');
+    // 玩家在途期间直接点确定并建城进入 city
+    flow.confirmSlot();
+    flow.setInputText('先建好的城');
+    await flow.submitName();
+    expect(flow.store.get().screen).toBe('city');
+
+    // 此前在 A1 发出的热切 enter 返回 state: 'new' + reserved -> 必须重读 latest.screen，绝不切回 A2
+    hotEnterDeferred.resolve?.(
+      makeEnterResult({
+        state: 'new',
+        inviteOutcome: {
+          status: 'reserved',
+          inviterPlayerId: 'p-inviter',
+          inviterDisplayName: '松江城',
+          inviterAvatarId: 2,
+          targetSlotId: 'c_1_1_9',
+          inviteCode: 'RaceInv_01',
+        },
+        invitedSlot,
+      }),
+    );
+    await hotPromise;
+    expect(flow.store.get().screen).toBe('city');
+    flow.dispose();
+  });
+
+  it('preview/naming 热切均传 hotInviteOnly=true；naming 提交中拦截新热切并作废在途热切', async () => {
+    const invitedSlotA = {
+      ...makePreviewResult().current,
+      slotId: 'c_1_1_6',
+      regionName: '青川地区',
+      countryName: '华夏联邦',
+    };
+    const invitedSlotB = {
+      ...makePreviewResult().current,
+      slotId: 'c_1_1_7',
+      regionName: '青川地区',
+      countryName: '华夏联邦',
+    };
+    const namingHotDeferred: {
+      resolve?: (res: ReturnType<typeof makeEnterResult>) => void;
+    } = {};
+    const createCityDeferred: {
+      resolve?: (res: CityCreateResult) => void;
+    } = {};
+
+    const enter = vi
+      .fn()
+      .mockResolvedValueOnce(makeEnterResult({ state: 'new' }))
+      .mockResolvedValueOnce(
+        makeEnterResult({
+          state: 'new',
+          inviteOutcome: {
+            status: 'reserved',
+            inviterPlayerId: 'p-inviter-a',
+            inviterDisplayName: '甲城',
+            inviterAvatarId: 2,
+            targetSlotId: 'c_1_1_6',
+            inviteCode: 'PrevHot_01',
+          },
+          invitedSlot: invitedSlotA,
+        }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<ReturnType<typeof makeEnterResult>>((resolve) => {
+            namingHotDeferred.resolve = resolve;
+          }),
+      );
+    const createCity = vi.fn(
+      () =>
+        new Promise<CityCreateResult>((resolve) => {
+          createCityDeferred.resolve = resolve;
+        }),
+    );
+
+    const flow = createStartFlow({
+      client: createMockClient({ enter, createCity }),
+      storage: createMemoryStorage(),
+      now: () => BASE_TIME,
+    });
+
+    await flow.start();
+    expect(flow.store.get().screen).toBe('preview');
+
+    // 1. preview 页面热切邀请必须携带 { hotInviteOnly: true }
+    await flow.handleReceiveInviteCode('PrevHot_01');
+    expect(enter).toHaveBeenNthCalledWith(2, expect.any(Number), 'PrevHot_01', {
+      hotInviteOnly: true,
+    });
+    expect(flow.store.get()).toMatchObject({ screen: 'naming', slotId: 'c_1_1_6' });
+
+    // 2. naming 页面热切邀请同样携带 { hotInviteOnly: true }（在途挂起）
+    const inFlightNamingHot = flow.handleReceiveInviteCode('NameHot_02');
+    expect(enter).toHaveBeenNthCalledWith(3, expect.any(Number), 'NameHot_02', {
+      hotInviteOnly: true,
+    });
+
+    // 3. 开始提交建城：立刻进入 submitting=true 并递增 hotInviteGen 作废在途热切
+    flow.setInputText('自建新城');
+    const submitPromise = flow.submitName();
+    expect(flow.store.get()).toMatchObject({
+      screen: 'naming',
+      slotId: 'c_1_1_6',
+      submitting: true,
+    });
+
+    // 4. naming.submitting 期间收到新热切邀请必须被直接拦截，不发请求、不覆写画面
+    await flow.handleReceiveInviteCode('BlockSub_03');
+    expect(enter).toHaveBeenCalledTimes(3);
+    expect(flow.store.get()).toMatchObject({
+      screen: 'naming',
+      slotId: 'c_1_1_6',
+      submitting: true,
+    });
+
+    // 5. 之前在途的 NameHot_02 晚到返回 reserved，因已被作废绝不覆写 naming.submitting 画面
+    namingHotDeferred.resolve?.(
+      makeEnterResult({
+        state: 'new',
+        inviteOutcome: {
+          status: 'reserved',
+          inviterPlayerId: 'p-inviter-b',
+          inviterDisplayName: '乙城',
+          inviterAvatarId: 3,
+          targetSlotId: 'c_1_1_7',
+          inviteCode: 'NameHot_02',
+        },
+        invitedSlot: invitedSlotB,
+      }),
+    );
+    await inFlightNamingHot;
+    expect(flow.store.get()).toMatchObject({
+      screen: 'naming',
+      slotId: 'c_1_1_6',
+      submitting: true,
+    });
+
+    // 6. 建城完成后顺利进入 city，且不被旧热切污染
+    createCityDeferred.resolve?.({
+      serverTime: BASE_TIME,
+      sessionId: 'sess-sub-1',
+      alreadyCreated: false,
+      usedDefaultName: false,
+      city: makeCity({ slotId: 'c_1_1_6', name: '自建新城' }),
+    });
+    await submitPromise;
+    expect(flow.store.get()).toMatchObject({
+      screen: 'city',
+      sessionId: 'sess-sub-1',
+      inviteNotice: null,
+    });
+    flow.dispose();
+  });
+
+  it('离线或隐私页跳过的邀请码不被吞掉；A1 热切收到 slot_taken 刷新选位并保留 inviteCode；受邀 A2 遇 NOT_FOUND 退回 A1', async () => {
+    const enter = vi
+      .fn()
+      // 1. 首次启动在隐私页拦截
+      .mockResolvedValueOnce(makeEnterResult({ state: 'new', privacyVersion: 0 }))
+      // 2. 同意隐私进入 A1 后，重发同一邀请码返回 slot_taken
+      .mockResolvedValueOnce(
+        makeEnterResult({
+          state: 'new',
+          inviteOutcome: {
+            status: 'slot_taken',
+            inviterPlayerId: 'p-inviter',
+            inviterDisplayName: '松江城',
+            inviterAvatarId: 4,
+            inviteCode: 'RetryCode_01',
+          },
+        }),
+      )
+      // 3. 再次热切收到 reserved 直达无返回键 A2
+      .mockResolvedValueOnce(
+        makeEnterResult({
+          state: 'new',
+          inviteOutcome: {
+            status: 'reserved',
+            inviterPlayerId: 'p-inviter',
+            inviterDisplayName: '松江城',
+            inviterAvatarId: 4,
+            targetSlotId: 'c_1_1_8',
+            inviteCode: 'DeadlockInv_02',
+          },
+          invitedSlot: { ...makePreviewResult().current, slotId: 'c_1_1_8' },
+        }),
+      );
+    const agreePrivacy = vi.fn(() =>
+      Promise.resolve({ privacyVersion: 1, agreedAt: BASE_TIME, serverTime: BASE_TIME }),
+    );
+    const previewSlot = vi.fn(() => Promise.resolve(makePreviewResult()));
+    const createCity = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new GameClientError({
+          kind: 'server',
+          code: 'NOT_FOUND',
+          requestId: 'r-nf',
+          message: 'NOT_FOUND',
+        }),
+      )
+      .mockResolvedValueOnce({
+        serverTime: BASE_TIME,
+        sessionId: 'sess-ok-1',
+        alreadyCreated: false,
+        usedDefaultName: false,
+        city: makeCity({ slotId: 'c_1_1_1', name: '兜底新城' }),
+      });
+
+    const flow = createStartFlow({
+      client: createMockClient({ enter, agreePrivacy, previewSlot, createCity }),
+      storage: createMemoryStorage(),
+      now: () => BASE_TIME,
+    });
+
+    await flow.start();
+    expect(flow.store.get().screen).toBe('privacy');
+
+    // 在隐私页收到邀请码被跳过，绝不吞码
+    await flow.handleReceiveInviteCode('RetryCode_01');
+    expect(enter).toHaveBeenCalledTimes(1);
+
+    // 同意隐私进入 A1 后，再次收到同一邀请码能正常处理 slot_taken 并刷新 A1 提示“原来的位置被占了”
+    await flow.agree();
+    expect(flow.store.get().screen).toBe('preview');
+    await flow.handleReceiveInviteCode('RetryCode_01');
+    expect(enter).toHaveBeenCalledTimes(2);
+    expect(previewSlot).toHaveBeenCalledTimes(2);
+    expect(flow.store.get()).toMatchObject({
+      screen: 'preview',
+      previousSlotTaken: true,
+    });
+
+    // 热切收到 reserved 进入无返回键 A2，提交时遇 NOT_FOUND 必须自动退回 A1 防死锁
+    await flow.handleReceiveInviteCode('DeadlockInv_02');
+    expect(flow.store.get()).toMatchObject({
+      screen: 'naming',
+      slotId: 'c_1_1_8',
+      canBackToPreview: false,
+    });
+    flow.setInputText('兜底新城');
+    await flow.submitName();
+    expect(flow.store.get()).toMatchObject({
+      screen: 'preview',
+      previousSlotTaken: true,
+    });
+
+    // 从退回的 A1 正常确认建城并透传邀请码
+    flow.confirmSlot();
+    flow.setInputText('兜底新城');
+    await flow.submitName();
+    expect(createCity).toHaveBeenLastCalledWith('c_1_1_1', '兜底新城', 'DeadlockInv_02');
+    expect(flow.store.get().screen).toBe('city');
+    flow.dispose();
+  });
+
+  it('四邻异步地形下载晚于本地好友乐观更新时，patchCityNeighbors 保留最新 friendStatus 与冷却天数', async () => {
+    const neighborTerrainDeferred: { resolve?: (bytes: Uint8Array) => void } = {};
+    const terrainBytes = makeEncodedTerrain();
+    const enter = vi.fn(() =>
+      Promise.resolve(
+        makeEnterResult({
+          state: 'active_city',
+          sessionId: 'sess-nb-1',
+          city: makeCity({ cityId: 'p1_1', name: '青川城', terrainCacheKey: 'k-self' }),
+        }),
+      ),
+    );
+    const getCityNeighbors = vi.fn(() =>
+      Promise.resolve({
+        serverTime: BASE_TIME,
+        neighbors: [
+          {
+            edge: 'N' as const,
+            slotId: 'c_1_1_2',
+            slotX: 1,
+            slotY: 0,
+            status: 'occupied' as const,
+            terrainFileId: 't-nb-n',
+            terrainCacheKey: 'k-nb-n',
+            terrainVersion: 1,
+            city: {
+              cityId: 'c-nb-n',
+              playerId: 'p-nb-n',
+              name: '北邻城',
+              level: 3,
+              avatarId: 2,
+              protectedUntil: 0,
+              trunkLines: [],
+              friendStatus: 'none' as const,
+            },
+          },
+        ],
+      }),
+    );
+    const downloadTerrain = vi.fn((_fileId: string, cacheKey: string) => {
+      if (cacheKey === 'k-self') return Promise.resolve(terrainBytes);
+      return new Promise<Uint8Array>((resolve) => {
+        neighborTerrainDeferred.resolve = resolve;
+      });
+    });
+
+    const flow = createStartFlow({
+      client: createMockClient({ enter, getCityNeighbors, downloadTerrain }),
+      storage: createMemoryStorage(),
+      now: () => BASE_TIME,
+    });
+    await flow.start();
+    expect(flow.store.get().screen).toBe('city');
+
+    const reqPromise = flow.requestNeighbors();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // 邻居地形仍在下载途中，玩家本地发好友申请乐观更新为 cooldown(5)
+    flow.updateNeighborFriendStatus('p-nb-n', 'cooldown', 5);
+    const beforeTerrainDone = flow.store.get();
+    expect(
+      beforeTerrainDone.screen === 'city' ? beforeTerrainDone.neighbors[0]?.city : null,
+    ).toMatchObject({
+      friendStatus: 'cooldown',
+      friendCooldownDaysLeft: 5,
+    });
+
+    // 异步地形下载完成后，不得覆盖已乐观更新的 friendStatus / friendCooldownDaysLeft
+    neighborTerrainDeferred.resolve?.(terrainBytes);
+    await reqPromise;
+    const afterTerrainDone = flow.store.get();
+    expect(afterTerrainDone.screen === 'city' ? afterTerrainDone.neighbors[0] : null).toMatchObject(
+      {
+        terrainStatus: 'ready',
+        city: {
+          cityId: 'c-nb-n',
+          friendStatus: 'cooldown',
+          friendCooldownDaysLeft: 5,
+        },
+      },
+    );
     flow.dispose();
   });
 });

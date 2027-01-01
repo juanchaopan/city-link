@@ -6,7 +6,10 @@ import {
 } from './adapters/memory/content-moderator';
 import { memoryHashOpenid } from './adapters/memory/hash-openid';
 import { createMemoryOpenidCipher } from './adapters/memory/openid-crypto';
-import { createMemoryIdGenerator } from './adapters/memory/id-generator';
+import {
+  createMemoryIdGenerator,
+  createMemoryInviteCodeGenerator,
+} from './adapters/memory/id-generator';
 import { createMemoryIdentityRepository } from './adapters/memory/identity-repository';
 import {
   createMemoryJobQueueRepository,
@@ -114,6 +117,7 @@ function createMemoryAppWithAdapters(
   const app = createGameApp({
     now: options.now,
     generateId: createMemoryIdGenerator('mem'),
+    generateInviteCode: createMemoryInviteCodeGenerator(),
     hashOpenid: memoryHashOpenid,
     moderator,
     identityRepository: createMemoryIdentityRepository(db),

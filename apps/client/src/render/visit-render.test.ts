@@ -144,6 +144,36 @@ describe('参观快照缩略图（visit-thumbnail）与只读灰色地图（visi
     expect(emptyLand.view.label).toBe('lv1-empty-land-thumbnail');
     expect(emptyLand.view.children.length).toBeGreaterThan(0);
     emptyLand.destroy();
+
+    // palette 参数：默认 sepia，显式 color/sepia 覆盖
+    const defaultSepia = createVisitThumbnail({
+      width: 120,
+      height: 80,
+      terrain,
+      visitSnapshot: snapshot,
+    });
+    expect(defaultSepia.view.label).toBe('visit-thumbnail-gray');
+    defaultSepia.destroy();
+
+    const explicitColor = createVisitThumbnail({
+      width: 120,
+      height: 80,
+      terrain,
+      visitSnapshot: snapshot,
+      palette: 'color',
+    });
+    expect(explicitColor.view.label).toBe('visit-thumbnail-color');
+    explicitColor.destroy();
+
+    const explicitSepia = createVisitThumbnail({
+      width: 120,
+      height: 80,
+      terrain,
+      visitSnapshot: snapshot,
+      palette: 'sepia',
+    });
+    expect(explicitSepia.view.label).toBe('visit-thumbnail-gray');
+    explicitSepia.destroy();
   });
 
   it('createVisitCityView 支持灰阶 2.5D 渲染、滚轮缩放与建筑/农田/设施只读拾取（无资金与税率）', () => {
@@ -168,7 +198,12 @@ describe('参观快照缩略图（visit-thumbnail）与只读灰色地图（visi
       stars: 3,
       populationOrJobs: 84,
       isResidential: true,
+      satisfactionMood: snapshot.satisfactionTier,
     });
+    // 严禁暴露税率、资金或库存字段
+    expect(bHit).not.toHaveProperty('money');
+    expect(bHit).not.toHaveProperty('tax');
+    expect(bHit).not.toHaveProperty('inventory');
 
     expect(viewer.hitTestTile(27, 21)).toMatchObject({ kind: 'farm', title: '农田', stars: 2 });
     expect(viewer.hitTestTile(32, 20)).toMatchObject({ kind: 'facility', title: '水厂' });
@@ -185,6 +220,73 @@ describe('参观快照缩略图（visit-thumbnail）与只读灰色地图（visi
     });
     expect(fallbackViewer.hitTestTile(10, 10)).toBeNull();
     fallbackViewer.destroy();
+  });
+
+  it('createVisitCityView 支持 I3 彩色模式与 I3a 灰色干线模式（干线模式点地图恒返回 null）', () => {
+    const terrain = makeTerrain();
+    const snapshot = makeRichSnapshot();
+    snapshot.satisfactionTier = 4;
+
+    // I3 彩色实地参观模式
+    const colorViewer = createVisitCityView({
+      viewport: { width: 390, height: 844 },
+      terrain,
+      visitSnapshot: snapshot,
+      palette: 'color',
+      mode: 'full',
+    });
+    const colorHit = colorViewer.hitTestTile(20, 20);
+    expect(colorHit).toMatchObject({
+      kind: 'building',
+      title: '住宅建筑',
+      stars: 3,
+      populationOrJobs: 84,
+      satisfactionMood: 4,
+    });
+    expect(colorHit).not.toHaveProperty('money');
+    expect(colorHit).not.toHaveProperty('taxRate');
+    colorViewer.destroy();
+
+    // I3 彩色模式无地形兜底
+    const colorFallback = createVisitCityView({
+      viewport: { width: 390, height: 844 },
+      terrain: null,
+      visitSnapshot: snapshot,
+      palette: 'color',
+      mode: 'full',
+    });
+    expect(colorFallback.hitTestTile(20, 20)).not.toBeNull();
+    colorFallback.destroy();
+
+    // I3a 灰色“看看”干线模式：仅绘地形与干线，即使传入快照，点选建筑坐标也恒返回 null
+    const greyTrunkViewer = createVisitCityView({
+      viewport: { width: 390, height: 844 },
+      terrain,
+      visitSnapshot: snapshot,
+      palette: 'sepia',
+      mode: 'grey_trunk',
+      trunkLines: [
+        {
+          kind: 'highway',
+          points: [
+            { x: 10, y: 0 },
+            { x: 10, y: 120 },
+          ],
+        },
+        {
+          kind: 'rail',
+          points: [
+            { x: 40, y: 0 },
+            { x: 40, y: 160 },
+          ],
+        },
+      ],
+    });
+    expect(greyTrunkViewer.hitTestTile(20, 20)).toBeNull();
+    expect(greyTrunkViewer.hitTestTile(32, 20)).toBeNull();
+    expect(greyTrunkViewer.hitTestScreen(195, 422)).toBeNull();
+    greyTrunkViewer.update(16);
+    greyTrunkViewer.destroy();
   });
 
   it('CityMapView.setGraphicsQuality 支持流畅档与标准档切换不抛错', () => {

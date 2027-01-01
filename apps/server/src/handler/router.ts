@@ -1,6 +1,4 @@
 import {
-  buildViolatedCityDisplayName,
-  type ActiveCityBootstrap,
   type CityListResult,
   type CityNeighborsResult,
   type CitySyncResult,
@@ -224,55 +222,52 @@ function checkRequestConfigVersion(request: GameRequest, ops: OpsService): void 
   }
 }
 
-const V14_PROTOCOL_VERSION = 14;
-
-function downgradeBootstrapCityForV13(
-  city: ActiveCityBootstrap,
-  avatarId: number,
-): ActiveCityBootstrap {
-  if (city.nameStatus !== 'violated') return city;
+async function resolveEnterInviteFields(
+  player: PlayerDoc,
+  inviteCode: string | undefined,
+  world: WorldService,
+  newPlayerPaused: boolean,
+): Promise<Pick<EnterResult, 'inviteOutcome' | 'invitedSlot'>> {
+  if (!inviteCode) return {};
+  const inviteEval = await world.evaluateInviteOnEnter(player, inviteCode, { newPlayerPaused });
   return {
-    ...city,
-    name: buildViolatedCityDisplayName(avatarId),
-    nameStatus: 'default',
+    inviteOutcome: inviteEval.inviteOutcome,
+    ...(inviteEval.invitedSlot ? { invitedSlot: inviteEval.invitedSlot } : {}),
   };
 }
 
-async function handleEnter(
-  openid: string,
-  protocolVersion: number,
-  services: Services,
-  maintenance: MaintenanceStatus,
-): Promise<EnterResult> {
-  const [{ player, serverTime }, newPlayerPaused, syncIntervalSec] = await Promise.all([
-    services.identity.resolveOrCreatePlayer(openid),
-    services.ops.isNewPlayerPaused(),
-    services.ops.getSyncIntervalSec(),
-  ]);
-  const isV13 = protocolVersion < V14_PROTOCOL_VERSION;
-  const compatPlayerNameStatus =
-    isV13 && player.name_status === 'violated' ? ('default' as const) : player.name_status;
-
-  const base = {
+function buildEnterBase(
+  player: PlayerDoc,
+  serverTime: number,
+  params: {
+    configVersion: number;
+    newPlayerPaused: boolean;
+    syncIntervalSec: number;
+    maintenance: MaintenanceStatus;
+  },
+) {
+  return {
     playerId: player.id,
     serverTime,
-    configVersion: services.ops.getConfigVersion(),
+    configVersion: params.configVersion,
     requiredPrivacyVersion: REQUIRED_PRIVACY_VERSION,
     privacyVersion: player.privacy_version,
     avatarId: player.avatar_id,
     nickname: player.nickname.length > 0 ? player.nickname : null,
-    playerNameStatus: compatPlayerNameStatus,
+    playerNameStatus: player.name_status,
     playerCityCount: player.city_count,
-    newPlayerPaused,
-    syncIntervalSec,
-    maintenance,
+    newPlayerPaused: params.newPlayerPaused,
+    syncIntervalSec: params.syncIntervalSec,
+    maintenance: params.maintenance,
   };
+}
 
-  if (player.status !== 'active') {
-    const adRuntime = await services.trade.getAdRuntime({ playerId: player.id });
-    return { ...base, state: 'account_restricted', adRuntime };
-  }
-
+async function buildEnterStateResponse(
+  player: PlayerDoc,
+  base: ReturnType<typeof buildEnterBase>,
+  inviteFields: Pick<EnterResult, 'inviteOutcome' | 'invitedSlot'>,
+  services: Services,
+): Promise<EnterResult> {
   const outcome = await services.city.enterCityBootstrap(player);
   if (outcome.kind === 'active_city') {
     const adRuntime = await services.trade.getAdRuntime({
@@ -282,23 +277,60 @@ async function handleEnter(
       verifiedHoursMilli: outcome.verifiedHoursMilli,
       level: outcome.city.level,
     });
-    const city = isV13
-      ? downgradeBootstrapCityForV13(outcome.city, player.avatar_id)
-      : outcome.city;
     return {
       ...base,
       state: 'active_city',
       sessionId: outcome.sessionId,
-      city,
+      city: outcome.city,
       ...(outcome.offlineClaim ? { offlineClaim: outcome.offlineClaim } : {}),
       adRuntime,
+      ...inviteFields,
     };
   }
   const adRuntime = await services.trade.getAdRuntime({ playerId: player.id });
   if (outcome.kind === 'city_ended') {
-    return { ...base, state: 'city_ended', endedCity: outcome.endedCity, adRuntime };
+    return {
+      ...base,
+      state: 'city_ended',
+      endedCity: outcome.endedCity,
+      adRuntime,
+      ...inviteFields,
+    };
   }
-  return { ...base, state: 'new', adRuntime };
+  return { ...base, state: 'new', adRuntime, ...inviteFields };
+}
+
+async function handleEnter(
+  request: Extract<GameRequest, { action: 'enter' }>,
+  openid: string,
+  services: Services,
+  maintenance: MaintenanceStatus,
+): Promise<EnterResult> {
+  const [{ player, serverTime }, newPlayerPaused, syncIntervalSec] = await Promise.all([
+    services.identity.resolveOrCreatePlayer(openid),
+    services.ops.isNewPlayerPaused(),
+    services.ops.getSyncIntervalSec(),
+  ]);
+  const base = buildEnterBase(player, serverTime, {
+    configVersion: services.ops.getConfigVersion(),
+    newPlayerPaused,
+    syncIntervalSec,
+    maintenance,
+  });
+  if (player.status !== 'active') {
+    const adRuntime = await services.trade.getAdRuntime({ playerId: player.id });
+    return { ...base, state: 'account_restricted', adRuntime };
+  }
+  const inviteFields = await resolveEnterInviteFields(
+    player,
+    request.inviteCode,
+    services.world,
+    newPlayerPaused,
+  );
+  if (request.hotInviteOnly === true && player.city_id !== null) {
+    return { ...base, state: 'active_city', ...inviteFields };
+  }
+  return buildEnterStateResponse(player, base, inviteFields, services);
 }
 
 async function resolvePlayerForSlotAction(
@@ -394,16 +426,13 @@ async function handleCityCreateAction(
   openid: string,
   services: Services,
 ) {
-  const created = await services.city.createCity({
+  return services.city.createCity({
     player,
     openid,
     slotId: request.slotId,
     name: request.name,
+    inviteCode: request.inviteCode,
   });
-  if (request.protocolVersion < V14_PROTOCOL_VERSION) {
-    return { ...created, city: downgradeBootstrapCityForV13(created.city, player.avatar_id) };
-  }
-  return created;
 }
 
 async function handleSessionResumeAction(
@@ -411,18 +440,12 @@ async function handleSessionResumeAction(
   player: PlayerDoc,
   services: Services,
 ) {
-  const resumed = await services.city.resumeSession({
+  return services.city.resumeSession({
     player,
     cityId: request.cityId,
     sessionId: request.sessionId,
     forceTakeover: request.forceTakeover,
   });
-  if (request.protocolVersion >= V14_PROTOCOL_VERSION) return resumed;
-  return {
-    ...resumed,
-    ...(resumed.city ? { city: downgradeBootstrapCityForV13(resumed.city, player.avatar_id) } : {}),
-    ...(resumed.playerNameStatus === 'violated' ? { playerNameStatus: 'default' as const } : {}),
-  };
 }
 
 async function handleCityScopedAction(
@@ -615,6 +638,61 @@ async function handleMyCityOrAccountAction(
   }
 }
 
+type SocialOrMapRequest = Extract<
+  GameRequest,
+  {
+    action:
+      | 'world.regionMap'
+      | 'world.countryMap'
+      | 'invite.create'
+      | 'friend.request'
+      | 'friend.respond'
+      | 'friend.list'
+      | 'city.visit';
+  }
+>;
+
+const SOCIAL_OR_MAP_ACTIONS = new Set<string>([
+  'world.regionMap',
+  'world.countryMap',
+  'invite.create',
+  'friend.request',
+  'friend.respond',
+  'friend.list',
+  'city.visit',
+]);
+
+function isSocialOrMapAction(request: GameRequest): request is SocialOrMapRequest {
+  return SOCIAL_OR_MAP_ACTIONS.has(request.action);
+}
+
+async function handleSocialOrMapAction(
+  request: SocialOrMapRequest,
+  caller: Caller,
+  services: Services,
+): Promise<unknown> {
+  const player = await services.identity.requireExistingPlayer(caller.openid);
+  switch (request.action) {
+    case 'world.regionMap':
+      return services.world.getRegionMap(player, { regionId: request.regionId });
+    case 'world.countryMap':
+      return services.world.getCountryMap(player);
+    case 'invite.create':
+      return services.world.createInvite(player, { targetSlotId: request.targetSlotId });
+    case 'friend.request':
+      return services.world.requestFriend(player, request.targetPlayerId);
+    case 'friend.respond':
+      return services.world.respondFriend(player, {
+        requesterPlayerId: request.requesterPlayerId,
+        accept: request.accept,
+      });
+    case 'friend.list':
+      return services.world.listFriends(player);
+    case 'city.visit':
+      return services.city.visitCity(player, { cityId: request.cityId, mode: request.mode });
+  }
+}
+
 async function routeAuthenticatedAction(
   request: Exclude<GameRequest, { action: 'ping' }>,
   caller: Caller,
@@ -630,9 +708,12 @@ async function routeAuthenticatedAction(
   if (isMailAction(request)) {
     return handleMailAction(request, caller, services);
   }
+  if (isSocialOrMapAction(request)) {
+    return handleSocialOrMapAction(request, caller, services);
+  }
   switch (request.action) {
     case 'enter':
-      return handleEnter(caller.openid, request.protocolVersion, services, maintenance);
+      return handleEnter(request, caller.openid, services, maintenance);
     case 'privacy.agree':
       return services.identity.agreePrivacy(caller.openid, request.version);
     case 'slot.preview':

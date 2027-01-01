@@ -4,6 +4,17 @@ import { DAY_MS } from './app-error';
 /** 已读通知信与已解决待处理信的保留时长（30 天）。 */
 export const MAIL_RETENTION_MS = 30 * DAY_MS;
 
+/** 构造好友申请站内信的确定性主键，避免冷却期满重发堆积多封待处理信。 */
+export function makeFriendRequestMailId(requesterPlayerId: string, targetPlayerId: string): string {
+  return `friend_req_${requesterPlayerId}_${targetPlayerId}`;
+}
+
+/** 按主键核销站内信时的附加类型与发送方约束。 */
+export interface ResolveMailFilterOptions {
+  kind?: MailKind;
+  requesterPlayerId?: string;
+}
+
 /** 服务端站内信领域文档（mail 集合，按 player_id 索引）。 */
 export interface ServerMailDoc {
   id: string;

@@ -130,9 +130,19 @@ function isSlotUnavailable(
   slot: StoredDoc<SlotDoc> | null,
   playerId: string,
   nowMs: number,
+  allowedInviteHolderPlayerId?: string,
 ): boolean {
   if (!slot?.free) return true;
-  return slot.held_by !== null && slot.held_by !== playerId && (slot.held_until ?? 0) > nowMs;
+  if (slot.held_by === null || (slot.held_until ?? 0) <= nowMs) return false;
+  if (slot.held_by === playerId) return false;
+  if (
+    allowedInviteHolderPlayerId !== undefined &&
+    slot.held_by === allowedInviteHolderPlayerId &&
+    slot.held_for === 'invite'
+  ) {
+    return false;
+  }
+  return true;
 }
 
 async function writeNewCityDocuments(
@@ -187,7 +197,7 @@ async function executeSingleCreateCityTx(
     }
 
     const slot = await getDocOrNull<StoredDoc<SlotDoc>>(tx.collection('slot').doc(input.slotId));
-    if (isSlotUnavailable(slot, input.playerId, input.nowMs)) {
+    if (isSlotUnavailable(slot, input.playerId, input.nowMs, input.allowedInviteHolderPlayerId)) {
       return { ok: false, reason: 'SLOT_TAKEN' } as const;
     }
 
@@ -210,7 +220,9 @@ async function classifyCreateCityConflict(
   if (latestPlayer && latestPlayer.city_id !== null) {
     return { ok: false, reason: 'PLAYER_ALREADY_HAS_CITY' };
   }
-  if (isSlotUnavailable(latestSlot, input.playerId, input.nowMs)) {
+  if (
+    isSlotUnavailable(latestSlot, input.playerId, input.nowMs, input.allowedInviteHolderPlayerId)
+  ) {
     return { ok: false, reason: 'SLOT_TAKEN' };
   }
   throw new AppError('SYNC_CONFLICT', '建城并发冲突，请重试');
@@ -366,6 +378,30 @@ function listCitiesByPlayerInCloudbase(
   playerId: string,
 ): Promise<CityDoc[]> {
   return listCitiesByWherePaginatedInCloudbase(db, { player_id: playerId });
+}
+
+async function listCitiesByPlayerIdsInCloudbase(
+  db: CloudbaseDatabase,
+  playerIds: readonly string[],
+): Promise<CityDoc[]> {
+  const uniqueIds = Array.from(new Set(playerIds));
+  if (uniqueIds.length === 0) return [];
+  const results: CityDoc[] = [];
+  for (let i = 0; i < uniqueIds.length; i += MAX_ID_QUERY_BATCH) {
+    const batch = uniqueIds.slice(i, i + MAX_ID_QUERY_BATCH);
+    const page = await listCitiesByWherePaginatedInCloudbase(db, {
+      player_id: db.command.in(batch),
+    });
+    results.push(...page);
+  }
+  return results;
+}
+
+function listCitiesByRegionInCloudbase(
+  db: CloudbaseDatabase,
+  regionId: string,
+): Promise<CityDoc[]> {
+  return listCitiesByWherePaginatedInCloudbase(db, { region_id: regionId, status: 'active' });
 }
 
 async function listHistoryCitiesByPlayersInCloudbase(
@@ -720,6 +756,9 @@ export function createCloudbaseCityRepository(): CityRepository {
     findCityById: (cityId) => findCityDocInCloudbase(getDatabase(), cityId),
     findCitiesByIds: (cityIds) => findCitiesByIdsInCloudbase(getDatabase(), cityIds),
     listCitiesByPlayer: (playerId) => listCitiesByPlayerInCloudbase(getDatabase(), playerId),
+    listCitiesByPlayerIds: (playerIds) =>
+      listCitiesByPlayerIdsInCloudbase(getDatabase(), playerIds),
+    listCitiesByRegion: (regionId) => listCitiesByRegionInCloudbase(getDatabase(), regionId),
     listHistoryCitiesByPlayers: (playerIds) =>
       listHistoryCitiesByPlayersInCloudbase(getDatabase(), playerIds),
     findCitySummary: (cityId) => findCitySummaryInCloudbase(getDatabase(), cityId),

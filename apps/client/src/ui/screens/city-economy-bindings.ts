@@ -59,12 +59,14 @@ export interface CityFeatureBindingDeps {
     | 'borderController'
     | 'notifySubscribeController'
     | 'adController'
+    | 'socialMapController'
     | 'getEconomyController'
     | 'getLevelController'
     | 'getMailController'
     | 'getBorderController'
     | 'getNotifySubscribeController'
     | 'getRewardedAdController'
+    | 'getSocialMapController'
     | 'frozenSim'
     | 'now'
   >;
@@ -99,6 +101,10 @@ export function attachFeatureControllersToRuntime(deps: CityFeatureBindingDeps):
   rt.economyController = pickController(actions.economyController, actions.getEconomyController);
   rt.borderController = pickController(actions.borderController, actions.getBorderController);
   rt.adController = pickController(actions.adController, actions.getRewardedAdController);
+  rt.socialMapController = pickController(
+    actions.socialMapController,
+    actions.getSocialMapController,
+  );
 }
 
 function closeRitualIfOpen(rt: CityScreenRuntime, layers: CityScreenLayers): void {
@@ -467,6 +473,81 @@ function handleDoubleMailReward(
     });
 }
 
+function readFriendRequesterId(payload: Record<string, unknown>): string | null {
+  const req = payload.requesterPlayerId;
+  if (typeof req === 'string' && req.length > 0) return req;
+  const from = payload.fromPlayerId;
+  return typeof from === 'string' && from.length > 0 ? from : null;
+}
+
+function handleRespondFriendRequestMail(
+  deps: CityFeatureBindingDeps,
+  guard: DisposalGuard,
+  item: PendingMailViewItem,
+  accept: boolean,
+): void {
+  const { rt } = deps;
+  const social = rt.socialMapController;
+  const requesterId = readFriendRequesterId(item.payload);
+  if (!social || !requesterId) {
+    showNotice(rt, accept ? '好友服务未就绪' : '已忽略好友申请');
+    return;
+  }
+  void social.respondFriendRequest(requesterId, accept, item.id).then((res) => {
+    if (guard.isDisposed()) return;
+    if (!res.ok) {
+      showNotice(rt, res.message);
+      return;
+    }
+    showNotice(rt, accept ? '已同意好友申请' : '已拒绝好友申请');
+  });
+}
+
+function handleSendNeighborFriendRequest(
+  deps: CityFeatureBindingDeps,
+  guard: DisposalGuard,
+  targetPlayerId: string,
+  acceptReceived: boolean,
+): void {
+  const { rt } = deps;
+  const social = rt.socialMapController;
+  if (!social) {
+    showNotice(rt, '好友服务未就绪');
+    return;
+  }
+  const pending = acceptReceived
+    ? social.respondFriendRequest(targetPlayerId, true)
+    : social.sendFriendRequest(targetPlayerId);
+  void pending.then((res) => {
+    if (guard.isDisposed()) return;
+    if (!res.ok) {
+      showNotice(rt, res.message);
+      return;
+    }
+    if (res.friendStatus === 'accepted') showNotice(rt, '已成为好友');
+    else if (res.friendStatus === 'pending_sent') showNotice(rt, '已发送好友申请');
+    deps.getOverlayHost().syncFromStack(rt.state, rt.clock, rt.hud.row2BottomY);
+  });
+}
+
+function handleVisitNeighborCity(
+  deps: CityFeatureBindingDeps,
+  guard: DisposalGuard,
+  cityId: string,
+): void {
+  const { rt, overlayStack } = deps;
+  const social = rt.socialMapController;
+  if (!social) {
+    showNotice(rt, '参观服务未就绪');
+    return;
+  }
+  overlayStack.dismissPrimaryOverlay();
+  void social.openVisit(cityId, 'full', 'city').then((res) => {
+    if (guard.isDisposed() || res.ok) return;
+    showNotice(rt, res.message);
+  });
+}
+
 function buildAdTouchpointGetters(deps: CityFeatureBindingDeps): Partial<CityOverlayHostOptions> {
   const { rt } = deps;
   const readAd = (purpose: 'video_money' | 'double_level_reward') =>
@@ -478,6 +559,28 @@ function buildAdTouchpointGetters(deps: CityFeatureBindingDeps): Partial<CityOve
     getVideoMoneyTouchpoint: () => readAd('video_money'),
     getDoubleRewardTouchpoint: () => readAd('double_level_reward'),
     getNowMs: () => resolveNowMs(deps),
+  };
+}
+
+function buildSocialOverlayCallbacks(
+  deps: CityFeatureBindingDeps,
+  guard: DisposalGuard,
+): Partial<CityOverlayHostOptions> {
+  return {
+    onRespondFriendRequest: (item, accept) => {
+      handleRespondFriendRequestMail(deps, guard, item, accept);
+    },
+    onSendFriendRequest: (targetPlayerId) => {
+      handleSendNeighborFriendRequest(deps, guard, targetPlayerId, false);
+    },
+    onAcceptFriendRequest: (requesterPlayerId) => {
+      handleSendNeighborFriendRequest(deps, guard, requesterPlayerId, true);
+    },
+    onVisitNeighborCity: (cityId) => {
+      handleVisitNeighborCity(deps, guard, cityId);
+    },
+    getFriendActionInFlightIds: () =>
+      deps.rt.socialMapController?.getViewModel().friendActionInFlightIds ?? [],
   };
 }
 
@@ -493,6 +596,7 @@ function buildOverlayCallbacks(
     getMailViewModel: (): MailViewModel | undefined =>
       rt.mailController?.getMailViewModel(resolveNowMs(deps)),
     ...buildAdTouchpointGetters(deps),
+    ...buildSocialOverlayCallbacks(deps, guard),
     onOpenEconomyOverlay: (category: EconomyOverlayCategory) => {
       economyViewCtrl.open(category);
     },
@@ -521,9 +625,6 @@ function buildOverlayCallbacks(
     },
     onPressBorderStubMail: (item) => {
       handleBorderStubPressed(deps, item);
-    },
-    onRespondFriendRequest: (_item, accept) => {
-      showNotice(rt, accept ? '好友功能将在后续版本开放' : '已忽略好友申请');
     },
     onPressNoticeMail: (item) => {
       handleNoticeMailPressed(deps, item);
@@ -575,9 +676,24 @@ function bindFeatureStoreSubscriptions(
   const unsubAd = rt.adController?.subscribe(() => {
     if (!guard.isDisposed()) syncUiForAdControllerChange(deps);
   });
+  let prevFriendInFlightKey = (
+    rt.socialMapController?.getViewModel().friendActionInFlightIds ?? []
+  ).join(',');
+  const unsubSocial = rt.socialMapController?.store.subscribe((socialVm) => {
+    if (guard.isDisposed()) return;
+    const nextKey = socialVm.friendActionInFlightIds.join(',');
+    if (nextKey === prevFriendInFlightKey) return;
+    prevFriendInFlightKey = nextKey;
+    const topFs = deps.overlayStack.getState().fullScreens.at(-1);
+    if (topFs?.id === 'mail' && rt.mailController) {
+      const nowMs = resolveNowMs(deps);
+      deps.getOverlayHost().refreshActiveMail(rt.mailController.getMailViewModel(nowMs), nowMs);
+    }
+  });
   return () => {
     unsubMail?.();
     unsubAd?.();
+    unsubSocial?.();
   };
 }
 

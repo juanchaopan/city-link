@@ -1,9 +1,12 @@
 import { z } from 'zod';
 import {
+  cooldownDaysLeftSchema,
   edgeDirectionSchema,
+  friendRelationStatusSchema,
   legacyStubKindSchema,
   requestEnvelopeSchema,
   requestIdSchema,
+  shortTextSchema,
 } from './base';
 
 const MAP_GRID_MAX_COORD = 255;
@@ -43,6 +46,9 @@ export const neighborCitySummarySchema = z
     avatarId: z.number().int().min(1).max(12),
     protectedUntil: z.number().int().nonnegative(),
     trunkLines: z.array(neighborTrunkLineSchema).max(MAX_NEIGHBOR_TRUNK_LINES),
+    playerId: shortTextSchema.optional(),
+    friendStatus: friendRelationStatusSchema.optional(),
+    friendCooldownDaysLeft: cooldownDaysLeftSchema.optional(),
   })
   .refine(
     (summary) =>

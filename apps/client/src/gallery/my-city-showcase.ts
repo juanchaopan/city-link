@@ -280,7 +280,8 @@ function buildShowcaseFacilities(cx: number, cy: number): VisitFacilityRecord[] 
   ];
 }
 
-function buildShowcaseVisitSnapshot(
+/** 构造确定性 CTVS v1 城市参观快照（供我的城市与社交参观效果页共用）。 */
+export function buildShowcaseVisitSnapshot(
   level: number,
   population: number,
   variantOffset: number,

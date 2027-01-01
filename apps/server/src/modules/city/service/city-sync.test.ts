@@ -335,6 +335,7 @@ describe('15 步盖章同步、并发交错、中断补做、线头信换主与�
         return fileId;
       },
       remove: (path) => baseStorage.remove(path),
+      getTempFileUrl: (path) => baseStorage.getTempFileUrl(path),
     };
 
     const customApp = buildCustomApp({

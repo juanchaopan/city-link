@@ -3,7 +3,10 @@ import { createCloudbaseCityRepository } from './adapters/cloudbase/city-reposit
 import { createCloudbaseContentModerator } from './adapters/cloudbase/content-moderator';
 import { createCloudbaseOpenidHasher } from './adapters/cloudbase/hash-openid';
 import { createCloudbaseOpenidCipher } from './adapters/cloudbase/openid-crypto';
-import { cloudbaseGenerateId } from './adapters/cloudbase/id-generator';
+import {
+  cloudbaseGenerateId,
+  cloudbaseGenerateInviteCode,
+} from './adapters/cloudbase/id-generator';
 import { createCloudbaseIdentityRepository } from './adapters/cloudbase/identity-repository';
 import {
   createCloudbaseJobQueueRepository,
@@ -44,6 +47,7 @@ function isTimerTriggerEvent(event: unknown, callContext: CloudCallContext): boo
 const app = createGameApp({
   now: () => Date.now(),
   generateId: cloudbaseGenerateId,
+  generateInviteCode: cloudbaseGenerateInviteCode,
   hashOpenid: createCloudbaseOpenidHasher(),
   moderator: createCloudbaseContentModerator(),
   identityRepository: createCloudbaseIdentityRepository(),

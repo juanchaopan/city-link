@@ -30,6 +30,7 @@ import type {
   MailRepository,
   NotifyQuotaRepository,
   OpsSwitchRepository,
+  ResolveMailFilterOptions,
   WeChatSubscribeSender,
 } from '../repository/ops-repository';
 import {
@@ -240,6 +241,15 @@ export interface OpsService {
   completePendingAccountDeleteJob?(playerId: string): Promise<void>;
   runTick(options: TickOptions, handlers: TickHandlers): Promise<TickResult>;
   createMail(doc: MailDoc): Promise<CreateMailResult>;
+  upsertFriendRequestMail(doc: MailDoc): Promise<MailDoc>;
+  resolveMailById(
+    mailId: string,
+    playerId: string,
+    resolvedAt: number,
+    expiresAt: number,
+    options?: ResolveMailFilterOptions,
+  ): Promise<boolean>;
+  deleteUnresolvedFriendRequestMailsFrom(requesterPlayerId: string): Promise<number>;
   listMails(player: PlayerDoc, options?: ListMailsOptions): Promise<MailListResult>;
   markMailsRead(player: PlayerDoc, mailIds: readonly string[]): Promise<MailMarkReadResult>;
   deleteMailsByPlayerBatch(
@@ -1016,6 +1026,9 @@ function buildOpsMailAndQuotaMethods(
 ): Pick<
   OpsService,
   | 'createMail'
+  | 'upsertFriendRequestMail'
+  | 'resolveMailById'
+  | 'deleteUnresolvedFriendRequestMailsFrom'
   | 'listMails'
   | 'markMailsRead'
   | 'deleteMailsByPlayerBatch'
@@ -1026,6 +1039,18 @@ function buildOpsMailAndQuotaMethods(
   const { mailRepository, notifyQuotaRepository } = deps;
   return {
     createMail: (doc) => executeCreateMail(mailRepository, doc),
+    upsertFriendRequestMail: (doc) => {
+      if (!mailRepository) throw new Error('mailRepository 未配置');
+      return mailRepository.upsertFriendRequestMail(doc);
+    },
+    resolveMailById: (mailId, playerId, resolvedAt, expiresAt, options) =>
+      mailRepository
+        ? mailRepository.resolveMailById(mailId, playerId, resolvedAt, expiresAt, options)
+        : Promise.resolve(false),
+    deleteUnresolvedFriendRequestMailsFrom: (requesterPlayerId) =>
+      mailRepository
+        ? mailRepository.deleteUnresolvedFriendRequestMailsFrom(requesterPlayerId)
+        : Promise.resolve(0),
     listMails: (player, options) => executeListMails(mailDeps, player, options),
     markMailsRead: (player, mailIds) => executeMarkMailsRead(mailDeps, player, mailIds),
     deleteMailsByPlayerBatch: (playerId, limit) =>

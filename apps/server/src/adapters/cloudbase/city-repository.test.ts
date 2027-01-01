@@ -1156,4 +1156,44 @@ describe('云开发 city 仓储', () => {
     expect(byPlayers).toHaveLength(1_050);
     expect(new Set(byPlayers.map((c) => c.id)).size).toBe(1_050);
   });
+
+  it('listCitiesByPlayerIds 与 listCitiesByRegion 批量查询契约', async () => {
+    const repo = createCloudbaseCityRepository();
+    const { city } = makeCreateCityInput('p1', 'c_1_1_1');
+    seed('city', 'p1_1', {
+      ...city,
+      id: 'p1_1',
+      player_id: 'p1',
+      region_id: 'c_1_1',
+      status: 'active',
+    });
+    seed('city', 'p1_0', {
+      ...city,
+      id: 'p1_0',
+      player_id: 'p1',
+      region_id: 'c_1_1',
+      status: 'history',
+    });
+    seed('city', 'p2_1', {
+      ...city,
+      id: 'p2_1',
+      player_id: 'p2',
+      region_id: 'c_1_1',
+      status: 'active',
+    });
+    seed('city', 'p3_1', {
+      ...city,
+      id: 'p3_1',
+      player_id: 'p3',
+      region_id: 'c_1_2',
+      status: 'active',
+    });
+
+    expect(await repo.listCitiesByPlayerIds([])).toEqual([]);
+    const byPlayers = await repo.listCitiesByPlayerIds(['p1', 'p2', 'p1']);
+    expect(byPlayers.map((c) => c.id).sort()).toEqual(['p1_0', 'p1_1', 'p2_1']);
+
+    const byRegion = await repo.listCitiesByRegion('c_1_1');
+    expect(byRegion.map((c) => c.id).sort()).toEqual(['p1_1', 'p2_1']);
+  });
 });

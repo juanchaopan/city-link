@@ -2,7 +2,11 @@ export type {
   BorderPortSideView,
   BorderPortView,
   CountryDoc,
+  FriendshipDoc,
+  FriendshipSource,
+  FriendshipStatus,
   GatewayDoc,
+  InvitationDoc,
   NewCountryBundle,
   RegionDoc,
   RegionState,
@@ -11,15 +15,26 @@ export type {
   SlotHoldReason,
   SlotOfferDoc,
   SlotTerrainUpdate,
+  TryUpdateFriendshipInput,
   WorldBorderPairView,
   WorldRepository,
 } from './repository/world-repository';
 export { buildCountryBundle, computeNextRegionSettleAt } from './service/world-country';
+export type { EvaluateInviteOnEnterResult } from './service/world-invite';
 export type {
+  ActiveInviteHoldEntry,
   NeighborCityInfo,
   NeighborCityLookup,
+  PlayerHoldCountSummary,
   ValidOfferEntry,
 } from './service/world-preview';
+export type {
+  FriendRelationView,
+  WorldSocialBorderPairRecord,
+  WorldSocialCityRecord,
+  WorldSocialPlayerRecord,
+  WorldSocialPorts,
+} from './service/world-social-helpers';
 export {
   createWorldService,
   resolveAdjacentSlotEdge,

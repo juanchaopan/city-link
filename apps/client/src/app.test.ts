@@ -33,6 +33,12 @@ function makeFakePlatform(): {
     evictTerrainCache: vi.fn(),
     uploadCloudFile: vi.fn(),
     downloadCloudFile: vi.fn(),
+    downloadTempFile: vi.fn(),
+    getLaunchInviteCode: () => null,
+    onReceiveInviteCode: () => () => undefined,
+    shareInviteCard: vi.fn<Platform['shareInviteCard']>((opt) =>
+      Promise.resolve({ shared: true, query: `invite=${opt.code}` }),
+    ),
     readLocalBytes: () => null,
     writeLocalBytes: vi.fn(),
     removeLocalBytes: vi.fn(),

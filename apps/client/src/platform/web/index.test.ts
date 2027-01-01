@@ -8,7 +8,12 @@ import { createMemoryServer } from '@city-link/server/memory';
 import { CONFIG_VERSION, createInitialCitySave, encodeCitySave } from '@city-link/sim';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EDGE_GUARD_PX, isInEdgeGuardZone } from '../types';
-import { createWebPlatform, createWebRewardedAdMock } from './index';
+import {
+  createWebInviteBridge,
+  createWebPlatform,
+  createWebRewardedAdMock,
+  WEB_INVITE_CODE_EVENT,
+} from './index';
 
 interface FakeElement {
   tagName: string;
@@ -719,5 +724,144 @@ describe('网页平台适配', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('支持 URL 邀请码冷启动解析与热切前台事件/桥接去重', () => {
+    const winHandlers = new Map<string, Set<(ev: unknown) => void>>();
+    const emitWin = (type: string, ev: unknown) => {
+      for (const fn of winHandlers.get(type) ?? []) fn(ev);
+    };
+    let locationSearch = '?invite=AbCd_1234';
+    const root = globalThis as unknown as Record<string, unknown>;
+    root.window = {
+      innerWidth: 390,
+      innerHeight: 844,
+      devicePixelRatio: 2,
+      location: {
+        get search() {
+          return locationSearch;
+        },
+      },
+      localStorage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+      addEventListener: (type: string, fn: (ev: unknown) => void) => {
+        const set = winHandlers.get(type) ?? new Set();
+        set.add(fn);
+        winHandlers.set(type, set);
+      },
+      removeEventListener: (type: string, fn: (ev: unknown) => void) => {
+        winHandlers.get(type)?.delete(fn);
+      },
+    };
+    root.document = {
+      body: makeFakeElement('body'),
+      createElement: makeFakeElement,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+
+    const bridge = createWebInviteBridge();
+    const platform = createWebPlatform(
+      { style: {} } as unknown as HTMLCanvasElement,
+      vi.fn(),
+      undefined,
+      { inviteBridge: bridge },
+    );
+
+    expect(platform.getLaunchInviteCode()).toBe('AbCd_1234');
+    locationSearch = '?invite=bad!';
+    expect(platform.getLaunchInviteCode()).toBeNull();
+    locationSearch = '?invite=AbCd_1234';
+
+    const received: string[] = [];
+    const unsub = platform.onReceiveInviteCode((code) => {
+      received.push(code);
+    });
+    // 平台层不过早吞码：重复合法码均透传给上层状态机按消费结果去重，非法码忽略
+    emitWin('popstate', {});
+    emitWin(WEB_INVITE_CODE_EVENT, { detail: { code: 'NewCode_99' } });
+    emitWin(WEB_INVITE_CODE_EVENT, { detail: { code: 'NewCode_99' } });
+    emitWin(WEB_INVITE_CODE_EVENT, { detail: { code: 'short' } });
+    bridge.emitReceiveInviteCode('Bridge_8888');
+    bridge.emitReceiveInviteCode('Bridge_8888');
+    locationSearch = '?invite=PopCode_777';
+    emitWin('popstate', {});
+    expect(received).toEqual([
+      'AbCd_1234',
+      'NewCode_99',
+      'NewCode_99',
+      'Bridge_8888',
+      'Bridge_8888',
+      'PopCode_777',
+    ]);
+
+    unsub();
+    bridge.emitReceiveInviteCode('AfterUnsub_123');
+    expect(received).toEqual([
+      'AbCd_1234',
+      'NewCode_99',
+      'NewCode_99',
+      'Bridge_8888',
+      'Bridge_8888',
+      'PopCode_777',
+    ]);
+    expect(winHandlers.get('popstate')?.size ?? 0).toBe(0);
+    expect(winHandlers.get(WEB_INVITE_CODE_EVENT)?.size ?? 0).toBe(0);
+  });
+
+  it('支持模拟分享卡片记录与 downloadTempFile 双路径下载', async () => {
+    const root = globalThis as unknown as Record<string, unknown>;
+    root.window = {
+      innerWidth: 390,
+      innerHeight: 844,
+      devicePixelRatio: 2,
+      localStorage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+    };
+    root.document = {
+      body: makeFakeElement('body'),
+      createElement: makeFakeElement,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+
+    const bridge = createWebInviteBridge();
+    const fetchTempFile = vi.fn(() => Promise.resolve(new Uint8Array([9, 8, 7])));
+    const downloadCloudFile = vi.fn((path: string) =>
+      Promise.resolve(path === 'visit/c1/2.bin.gz' ? new Uint8Array([1, 2, 3]) : null),
+    );
+    const platform = createWebPlatform(
+      { style: {} } as unknown as HTMLCanvasElement,
+      vi.fn(),
+      undefined,
+      { inviteBridge: bridge, fetchTempFile, downloadCloudFile },
+    );
+
+    const shareRes = await platform.shareInviteCard({
+      code: 'Share_001',
+      title: '青川城邀请你来做邻居',
+    });
+    expect(shareRes).toEqual({ shared: true, query: 'invite=Share_001' });
+    expect(bridge.getLastShare()).toMatchObject({
+      code: 'Share_001',
+      title: '青川城邀请你来做邻居',
+      shared: true,
+      query: 'invite=Share_001',
+    });
+
+    await expect(platform.downloadTempFile('https://cdn.example.com/visit.gz')).resolves.toEqual(
+      new Uint8Array([9, 8, 7]),
+    );
+    expect(fetchTempFile).toHaveBeenCalledWith('https://cdn.example.com/visit.gz');
+
+    // 明文 http:// 必须拒绝，不调用 fetchTempFile 或 downloadCloudFile
+    await expect(platform.downloadTempFile('http://cdn.example.com/visit.gz')).rejects.toThrow(
+      'HTTPS',
+    );
+    expect(fetchTempFile).toHaveBeenCalledTimes(1);
+    expect(downloadCloudFile).not.toHaveBeenCalled();
+
+    await expect(platform.downloadTempFile('visit/c1/2.bin.gz')).resolves.toEqual(
+      new Uint8Array([1, 2, 3]),
+    );
+    expect(downloadCloudFile).toHaveBeenCalledWith('visit/c1/2.bin.gz');
   });
 });

@@ -539,6 +539,8 @@ describe('city.neighbors 与 city_snapshot 服务', () => {
       avatarId: db.players.get(cityE.playerId)?.avatar_id,
       protectedUntil: db.cities.get(cityE.cityId)?.protected_until,
       trunkLines: [],
+      playerId: cityE.playerId,
+      friendStatus: 'none',
     });
     expect(parsed.neighbors[2]?.city?.name).toBe('南邻');
     expect(parsed.neighbors[3]?.status).toBe('empty');

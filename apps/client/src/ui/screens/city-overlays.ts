@@ -22,8 +22,6 @@ import type {
 } from '../../game/mail-controller';
 import type { NeighborMapEntry } from '../../game/neighbor-loader';
 import type { CityScreenState } from '../../game/start-flow';
-import { resolveAvatarLabel } from '../../render/neighbor-gray-map';
-import { createActionButton } from '../components';
 import { formatGameDateLabel } from '../format';
 import {
   type BubbleOverlayHandle,
@@ -53,10 +51,11 @@ import {
   type SatisfactionFactorTarget,
 } from './satisfaction-card';
 import type { ActiveServiceDataViewMode, DataViewEntrySource } from './service-views';
+import { createFriendProfileBubbleContent } from './social-map-shared';
 import type { UiLayoutMetrics } from './types';
 import { createViewTrayBody } from './view-tray';
 
-const { color, fontSize, radius, size, space } = tokens;
+const { color, fontSize, radius, space } = tokens;
 
 export type CityMiniCardKind = 'level' | 'money' | 'population' | 'satisfaction' | 'build' | 'view';
 
@@ -89,6 +88,10 @@ export interface CityOverlayHostOptions {
   readonly onRespondFriendRequest?: (item: PendingMailViewItem, accept: boolean) => void;
   readonly onPressNoticeMail?: (item: NoticeMailViewItem) => void;
   readonly onRetryMails?: () => void;
+  readonly onSendFriendRequest?: (targetPlayerId: string) => void;
+  readonly onAcceptFriendRequest?: (requesterPlayerId: string) => void;
+  readonly onVisitNeighborCity?: (cityId: string) => void;
+  readonly getFriendActionInFlightIds?: () => readonly string[];
   readonly onOpenPopulationView?: (
     source: PopulationViewEntrySource,
     mode?: 'population' | 'unemployed' | 'mall',
@@ -251,41 +254,37 @@ function buildMiniCardSpec(_kind: 'build', metrics: UiLayoutMetrics): MiniCardSp
   };
 }
 
-function populateNeighborHeader(
-  content: Container,
-  city: NonNullable<NeighborMapEntry['city']>,
-): void {
-  const avatarMeta = resolveAvatarLabel(city.avatarId);
-
-  content.addChild(
-    new Graphics()
-      .circle(26, 26, 15)
-      .fill(avatarMeta.color)
-      .stroke({ color: color.goldStroke, width: 2 }),
-  );
-  const initial = createText(
-    avatarMeta.initial,
-    { fill: color.navyDark, fontSize: fontSize.caption, fontWeight: 'bold' },
-    false,
-  );
-  initial.anchor.set(0.5, 0.5);
-  initial.position.set(26, 26);
-
-  const title = createText(
-    `${city.name} · Lv${String(city.level)}`,
-    { fill: color.ink, fontSize: fontSize.body, fontWeight: 'bold' },
-    false,
-  );
-  title.position.set(48, 17);
-  content.addChild(initial, title);
+function buildNeighborFriendActionCallbacks(
+  playerId: string | undefined,
+  cityId: string,
+  options?: CityOverlayHostOptions,
+) {
+  return {
+    onSendRequest: playerId
+      ? () => {
+          options?.onSendFriendRequest?.(playerId);
+        }
+      : undefined,
+    onAcceptRequest: playerId
+      ? () => {
+          options?.onAcceptFriendRequest?.(playerId);
+        }
+      : undefined,
+    onVisitFull: () => {
+      options?.onVisitNeighborCity?.(cityId);
+    },
+  };
 }
 
 function buildNeighborBubbleContent(
   entry: NeighborMapEntry,
   cardW: number,
+  state: CityScreenState,
+  options?: CityOverlayHostOptions,
 ): { readonly content: Container; readonly height: number } {
-  const content = new Container();
-  if (entry.status !== 'occupied' || !entry.city) {
+  const latestEntry = state.neighbors.find((item) => item.edge === entry.edge) ?? entry;
+  if (latestEntry.status !== 'occupied' || !latestEntry.city) {
+    const content = new Container();
     const emptyText = createText(
       '空白位置 · 暂无城市入住',
       { fill: color.brown, fontSize: fontSize.body, fontWeight: 'bold' },
@@ -297,30 +296,21 @@ function buildNeighborBubbleContent(
     return { content, height: 56 };
   }
 
-  populateNeighborHeader(content, entry.city);
-  const btnW = Math.floor((cardW - space.m * 3) / 2);
-  const addFriendBtn = createActionButton({
-    label: '加好友',
-    variant: 'green',
-    width: btnW,
-    height: size.minTouch,
-    fontSize: fontSize.caption,
+  const city = latestEntry.city;
+  const inFlightList = options?.getFriendActionInFlightIds?.() ?? [];
+  const inFlight = city.playerId !== undefined && inFlightList.includes(city.playerId);
+  return createFriendProfileBubbleContent({
+    avatarId: city.avatarId,
+    cityName: city.name,
+    level: city.level,
+    friendStatus: city.friendStatus ?? 'none',
+    cooldownDaysLeft: city.friendCooldownDaysLeft,
+    width: cardW,
+    isOffline: resolveConnectionStatus(state) !== 'online',
+    loading: inFlight,
+    labelPrefix: 'neighbor-bubble',
+    ...buildNeighborFriendActionCallbacks(city.playerId, city.cityId, options),
   });
-  addFriendBtn.label = 'neighbor-bubble-add-friend';
-  addFriendBtn.position.set(space.m, 50);
-
-  const visitBtn = createActionButton({
-    label: '实地参观',
-    variant: 'cyan',
-    width: btnW,
-    height: size.minTouch,
-    fontSize: fontSize.caption,
-  });
-  visitBtn.label = 'neighbor-bubble-visit';
-  visitBtn.position.set(space.m * 2 + btnW, 50);
-
-  content.addChild(addFriendBtn, visitBtn);
-  return { content, height: 106 };
 }
 
 function buildMailFullScreenContent(
@@ -353,7 +343,10 @@ function buildMailFullScreenContent(
       },
     },
     options?.getNowMs?.(),
-    options?.getDoubleRewardTouchpoint?.(),
+    {
+      doubleRewardTouchpoint: options?.getDoubleRewardTouchpoint?.(),
+      friendActionInFlightIds: options?.getFriendActionInFlightIds?.(),
+    },
   );
 }
 
@@ -471,13 +464,16 @@ function createCheckedBubbleFromSpec(
   return handle;
 }
 
-function mountBubbleForEntry(
-  entry: PrimaryOverlayEntry,
-  metrics: UiLayoutMetrics,
-  stack: OverlayStack,
-  clock: GameClockSnapshot,
-  row2BottomY: number,
-): BubbleOverlayHandle | null {
+function mountBubbleForEntry(params: {
+  readonly entry: PrimaryOverlayEntry;
+  readonly metrics: UiLayoutMetrics;
+  readonly stack: OverlayStack;
+  readonly state: CityScreenState;
+  readonly clock: GameClockSnapshot;
+  readonly row2BottomY: number;
+  readonly options?: CityOverlayHostOptions;
+}): BubbleOverlayHandle | null {
+  const { entry, metrics, stack, state, clock, row2BottomY, options } = params;
   const meta = (entry.meta ?? {}) as CityOverlayMeta;
   if (entry.id === 'game-date') {
     const dateText = createText(
@@ -500,7 +496,7 @@ function mountBubbleForEntry(
   }
   if (entry.id === 'neighbor' && meta.neighbor) {
     const width = 224;
-    const built = buildNeighborBubbleContent(meta.neighbor, width);
+    const built = buildNeighborBubbleContent(meta.neighbor, width, state, options);
     return createCheckedBubbleFromSpec(metrics, stack, {
       content: built.content,
       width,
@@ -743,13 +739,15 @@ function syncPrimaryLayer(
   clearOverlayPrimary(st, primaryLayer);
   const primary = params.stack.getState().primary;
   if (primary?.kind === 'bubble') {
-    st.activeBubble = mountBubbleForEntry(
-      primary,
-      params.metrics,
-      params.stack,
-      params.clock,
-      params.row2BottomY,
-    );
+    st.activeBubble = mountBubbleForEntry({
+      entry: primary,
+      metrics: params.metrics,
+      stack: params.stack,
+      state: params.state,
+      clock: params.clock,
+      row2BottomY: params.row2BottomY,
+      options: params.options,
+    });
     if (st.activeBubble) primaryLayer.addChild(st.activeBubble.view);
     else if (!params.stack.hasPrimary()) return false;
   } else if (primary?.kind === 'mini-card') {
@@ -793,7 +791,12 @@ export function createCityOverlayHost(
       }
     },
     refreshActiveMail(vm, nowMs) {
-      st.activeMailHandle?.update(vm, nowMs, options?.getDoubleRewardTouchpoint?.());
+      st.activeMailHandle?.update(
+        vm,
+        nowMs,
+        options?.getDoubleRewardTouchpoint?.(),
+        options?.getFriendActionInFlightIds?.(),
+      );
     },
     setActiveMailTab(tab) {
       st.activeMailHandle?.setActiveTab(tab);

@@ -1,5 +1,7 @@
 import type { NotifyTemplate } from '@city-link/protocol';
-import type { ServerMailDoc } from '../../shared';
+import type { ResolveMailFilterOptions, ServerMailDoc } from '../../shared';
+
+export type { ResolveMailFilterOptions };
 
 /** job_queue 支持的分段任务种类。 */
 export type JobKind =
@@ -150,6 +152,15 @@ export interface CreateMailResult {
 /** mail 仓储接口。 */
 export interface MailRepository {
   createMailIdempotent(doc: MailDoc): Promise<CreateMailResult>;
+  upsertFriendRequestMail(doc: MailDoc): Promise<MailDoc>;
+  resolveMailById(
+    mailId: string,
+    playerId: string,
+    resolvedAt: number,
+    expiresAt: number,
+    options?: ResolveMailFilterOptions,
+  ): Promise<boolean>;
+  deleteUnresolvedFriendRequestMailsFrom(requesterPlayerId: string): Promise<number>;
   listMailsByPlayer(playerId: string): Promise<MailDoc[]>;
   markMailsRead(
     playerId: string,

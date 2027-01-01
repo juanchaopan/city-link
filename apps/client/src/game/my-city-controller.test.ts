@@ -399,6 +399,15 @@ function createMockClient(overrides: Partial<GameClient> = {}): GameClient {
     deleteAccount: vi.fn<GameClient['deleteAccount']>(() =>
       Promise.resolve({ serverTime: BASE_TIME, deleted: true as const }),
     ),
+    getRegionMap: vi.fn<GameClient['getRegionMap']>(() => Promise.reject(new Error('unused'))),
+    getCountryMap: vi.fn<GameClient['getCountryMap']>(() => Promise.reject(new Error('unused'))),
+    createInvite: vi.fn<GameClient['createInvite']>(() => Promise.reject(new Error('unused'))),
+    requestFriend: vi.fn<GameClient['requestFriend']>(() => Promise.reject(new Error('unused'))),
+    respondFriend: vi.fn<GameClient['respondFriend']>(() => Promise.reject(new Error('unused'))),
+    listFriends: vi.fn<GameClient['listFriends']>(() =>
+      Promise.resolve({ serverTime: BASE_TIME, friends: [] }),
+    ),
+    visitCity: vi.fn<GameClient['visitCity']>(() => Promise.reject(new Error('unused'))),
     downloadTerrain: vi.fn(() => Promise.resolve(SAMPLE_TERRAIN_BYTES)),
     evictTerrainCache: vi.fn(),
     ...overrides,

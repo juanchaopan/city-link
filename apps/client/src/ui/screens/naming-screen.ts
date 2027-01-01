@@ -1,5 +1,5 @@
-import { Container } from 'pixi.js';
-import type { NamingScreenState } from '../../game/start-flow';
+import { Container, Graphics } from 'pixi.js';
+import type { InvitedByInfo, NamingScreenState } from '../../game/start-flow';
 import {
   createActionButton,
   createNavyBackdrop,
@@ -8,10 +8,65 @@ import {
 } from '../components';
 import { createText } from '../text';
 import { tokens } from '../tokens';
+import { createSystemAvatarBadge } from './my-city-icons';
 import { createNameDiceButton, createNameInputField } from './name-input-card';
 import type { ScreenView, StartFlowUiActions, UiLayoutMetrics } from './types';
 
 const { color, fontSize, size, space } = tokens;
+
+const INVITED_PILL_HEIGHT = 36;
+const INVITED_AVATAR_RADIUS = 11;
+
+/** 创建 S3 受邀态顶部绿底金边胶囊：`你在 <系统动物头像> <邀请人名> 旁边`。 */
+function createInvitedByPill(invitedBy: InvitedByInfo, maxWidth: number): Container {
+  const pill = new Container();
+  pill.label = 'naming-invited-by-pill';
+
+  const prefixText = createText(
+    '你在',
+    { fill: color.textPrimary, fontSize: fontSize.body, fontWeight: 'bold' },
+    false,
+  );
+  const avatar = createSystemAvatarBadge(invitedBy.avatarId, INVITED_AVATAR_RADIUS);
+  const suffixText = createText(
+    `${invitedBy.displayName} 旁边`,
+    { fill: color.textPrimary, fontSize: fontSize.body, fontWeight: 'bold' },
+    false,
+  );
+
+  const padX = 14;
+  const gap = 6;
+  const innerW =
+    Math.ceil(prefixText.width) +
+    gap +
+    INVITED_AVATAR_RADIUS * 2 +
+    gap +
+    Math.ceil(suffixText.width);
+  const pillW = Math.min(maxWidth, innerW + padX * 2);
+
+  pill.addChild(
+    new Graphics()
+      .roundRect(0, 2, pillW, INVITED_PILL_HEIGHT, INVITED_PILL_HEIGHT / 2)
+      .fill({ color: color.scrim, alpha: 0.25 })
+      .roundRect(0, 0, pillW, INVITED_PILL_HEIGHT, INVITED_PILL_HEIGHT / 2)
+      .fill(color.green)
+      .stroke({ color: color.gold, width: 2 }),
+  );
+
+  const centerY = INVITED_PILL_HEIGHT / 2;
+  let cursorX = Math.max(padX, Math.round((pillW - innerW) / 2));
+  prefixText.anchor.set(0, 0.5);
+  prefixText.position.set(cursorX, centerY);
+  cursorX += Math.ceil(prefixText.width) + gap;
+
+  avatar.position.set(cursorX, Math.round(centerY - INVITED_AVATAR_RADIUS));
+  cursorX += INVITED_AVATAR_RADIUS * 2 + gap;
+
+  suffixText.anchor.set(0, 0.5);
+  suffixText.position.set(cursorX, centerY);
+  pill.addChild(prefixText, avatar, suffixText);
+  return pill;
+}
 
 function populateNamingPanel(
   panel: ReturnType<typeof createParchmentPanel>,
@@ -89,15 +144,22 @@ export function createNamingScreen(
   const topBar = createTopBar({
     title: '给城市取名',
     metrics,
-    showBack: true,
+    showBack: state.canBackToPreview,
     onBack: actions.onBackToPreview,
   });
   view.addChild(topBar.view);
 
   const panelW = Math.min(358, metrics.width - space.l * 2);
   const panelH = 212;
+  let panelY = topBar.bottomY + 18;
+  if (state.invitedBy) {
+    const invitedPill = createInvitedByPill(state.invitedBy, panelW);
+    invitedPill.position.set(Math.round((metrics.width - panelW) / 2), panelY);
+    view.addChild(invitedPill);
+    panelY += INVITED_PILL_HEIGHT + space.m;
+  }
+
   const panel = createParchmentPanel({ title: '你的城市叫什么？', width: panelW, height: panelH });
-  const panelY = topBar.bottomY + 18;
   panel.view.position.set(Math.round((metrics.width - panelW) / 2), panelY);
   populateNamingPanel(panel, { w: panelW, h: panelH }, state, actions);
   view.addChild(panel.view);

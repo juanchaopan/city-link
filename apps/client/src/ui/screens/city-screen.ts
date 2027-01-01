@@ -84,6 +84,7 @@ import type { OfflineCollectFxStaticFrameOptions } from './offline-collect-fx';
 import type { ActivePopulationViewMode } from './population-view';
 import type { SatisfactionFactorTarget } from './satisfaction-card';
 import type { ActiveServiceDataViewMode } from './service-views';
+import { createSocialMapFlowHost } from './social-map-flow-host';
 import type { ScreenView, StartFlowUiActions, UiLayoutMetrics, WheelZoomInput } from './types';
 import { resolveUpdateOverlayMode } from './update-overlay';
 
@@ -146,6 +147,15 @@ export interface CityScreenView extends ScreenView {
   handlePointerCancel(pointerId: number | null): void;
 }
 
+function openRegionScreenFromHud(rt: CityScreenRuntime, overlayStack: OverlayStack): void {
+  overlayStack.dismissPrimaryOverlay();
+  if (rt.socialMapController) {
+    void rt.socialMapController.openRegionMap();
+    return;
+  }
+  overlayStack.pushFullScreen({ id: 'region', title: rt.state.city.regionName });
+}
+
 function createHudActionHandlers(
   rt: CityScreenRuntime,
   overlayStack: OverlayStack,
@@ -197,7 +207,7 @@ function createHudActionHandlers(
     onPressView: unlockedMini('view'),
     onPressRegion: ifUnlocked(() => {
       closeBuild();
-      overlayStack.pushFullScreen({ id: 'region', title: rt.state.city.regionName });
+      openRegionScreenFromHud(rt, overlayStack);
     }),
     onPressOverview: () => {
       rt.mapView?.flyToOverview();
@@ -297,6 +307,7 @@ function mountMapOrFallback(params: MapMountParams): CityMapView | null {
     isInteractionDisabled: () =>
       overlayStack.hasFullScreen() ||
       Boolean(rt.myCityFlow?.isOpen()) ||
+      Boolean(rt.socialMapFlow?.isOpen()) ||
       rt.s2Modal !== null ||
       resolveUpdateOverlayMode(rt.state) !== 'none' ||
       Boolean(rt.isOfflineMapInputBlocked?.()),
@@ -339,6 +350,28 @@ function syncNeighborAnchorForRuntime(
   overlayHost.updateWorldBubbleAnchor(screen.x, screen.y);
 }
 
+function stepCityClockTick(
+  rt: CityScreenRuntime,
+  deltaMs: number,
+  deps: {
+    featureBindings: CityFeatureBindings;
+    onProtectionDaysChanged: (daysLeft: number) => void;
+    nowFn?: () => number;
+  },
+): void {
+  rt.clockAccumMs += Math.max(0, deltaMs);
+  if (rt.clockAccumMs < CLOCK_REFRESH_INTERVAL_MS) return;
+  rt.clockAccumMs %= CLOCK_REFRESH_INTERVAL_MS;
+  rt.clock = computeCurrentClock(rt.state, deps.nowFn);
+  rt.hud.updateClock(rt.clock);
+  const nowMs = rt.state.clockNowMs ?? (deps.nowFn?.() ?? Date.now()) + rt.state.serverTimeOffsetMs;
+  const nextProtDays = resolveProtectionDaysLeft(rt.state, nowMs);
+  if (nextProtDays !== rt.state.protectionDaysLeft) {
+    deps.onProtectionDaysChanged(nextProtDays);
+  }
+  deps.featureBindings.stepSecondTick(nowMs);
+}
+
 function stepCityScreenFrame(
   rt: CityScreenRuntime,
   deltaMs: number,
@@ -353,24 +386,13 @@ function stepCityScreenFrame(
   rt.mapView?.update(deltaMs);
   rt.buildHost?.tickFrame(deltaMs);
   rt.myCityFlow?.tickFrame(deltaMs);
+  rt.socialMapFlow?.tickFrame(deltaMs);
   rt.trafficFlow.step();
   rt.adPendingFx?.update(deltaMs);
   deps.overlayHost.step(deltaMs);
   deps.featureBindings.stepFrame(deltaMs);
   deps.offlineBindings.stepFrame(deltaMs);
-  rt.clockAccumMs += Math.max(0, deltaMs);
-  if (rt.clockAccumMs >= CLOCK_REFRESH_INTERVAL_MS) {
-    rt.clockAccumMs %= CLOCK_REFRESH_INTERVAL_MS;
-    rt.clock = computeCurrentClock(rt.state, deps.nowFn);
-    rt.hud.updateClock(rt.clock);
-    const nowMs =
-      rt.state.clockNowMs ?? (deps.nowFn?.() ?? Date.now()) + rt.state.serverTimeOffsetMs;
-    const nextProtDays = resolveProtectionDaysLeft(rt.state, nowMs);
-    if (nextProtDays !== rt.state.protectionDaysLeft) {
-      deps.onProtectionDaysChanged(nextProtDays);
-    }
-    deps.featureBindings.stepSecondTick(nowMs);
-  }
+  stepCityClockTick(rt, deltaMs, deps);
 }
 
 function resolveAlignedBankruptcyFields(
@@ -511,6 +533,24 @@ function syncHudSideEffects(
   }
 }
 
+function syncOpenNeighborBubbleIfChanged(
+  rt: CityScreenRuntime,
+  prevState: CityScreenState,
+  overlayStack?: OverlayStack,
+  overlayHost?: CityOverlayHost,
+): void {
+  if (!overlayStack || !overlayHost) return;
+  const primary = overlayStack.getState().primary;
+  if (primary?.kind !== 'bubble' || primary.id !== 'neighbor') return;
+  if (
+    rt.state.neighbors === prevState.neighbors &&
+    resolveConnectionStatus(rt.state) === resolveConnectionStatus(prevState)
+  ) {
+    return;
+  }
+  overlayHost.syncFromStack(rt.state, rt.clock, rt.hud.row2BottomY);
+}
+
 function applyHudUpdate(
   rt: CityScreenRuntime,
   next: CityScreenState,
@@ -533,6 +573,7 @@ function applyHudUpdate(
   syncHudSideEffects(rt, prevState, aligned);
   applyHudVisuals(rt, aligned, deps);
   syncOpenEconomyOrLevelCard(rt, prevState, deps.overlayStack, deps.overlayHost);
+  syncOpenNeighborBubbleIfChanged(rt, prevState, deps.overlayStack, deps.overlayHost);
 }
 
 function destroyCityScreenResources(params: {
@@ -552,6 +593,8 @@ function destroyCityScreenResources(params: {
   params.featureBindings.dispose();
   params.rt.s2Modal?.handle.destroy();
   params.rt.s2Modal = null;
+  params.rt.socialMapFlow?.destroy();
+  params.rt.socialMapFlow = null;
   params.rt.myCityFlow?.destroy();
   params.rt.myCityFlow = null;
   params.rt.populationViewUi?.destroy();
@@ -764,6 +807,10 @@ function createCityScreenHandle(params: CityScreenHandleParams): CityScreenView 
       });
     },
     handleWheelZoom: (event) => {
+      if (rt.socialMapFlow?.isOpen()) {
+        rt.socialMapFlow.handleWheelZoom(event);
+        return;
+      }
       if (rt.myCityFlow?.isOpen()) {
         rt.myCityFlow.handleWheelZoom(event);
         return;
@@ -774,6 +821,7 @@ function createCityScreenHandle(params: CityScreenHandleParams): CityScreenView 
       rt.mapView?.cancelPointer(pointerId);
       rt.buildHost?.cancelActiveHold();
       rt.myCityFlow?.handlePointerCancel(pointerId);
+      rt.socialMapFlow?.handlePointerCancel(pointerId);
     },
     destroy: () => {
       destroyCityScreenResources(params);
@@ -828,6 +876,7 @@ type CityScreenActions = Pick<
   | 'getRewardedAdController'
   | 'getOfflineReturnController'
   | 'getMyCityController'
+  | 'getSocialMapController'
   | 'getClientSettingsStore'
   | 'onRequestCustomTextInput'
   | 'onDismissTextInput'
@@ -842,6 +891,7 @@ type CityScreenActions = Pick<
   | 'adController'
   | 'offlineReturnController'
   | 'myCityController'
+  | 'socialMapController'
   | 'clientSettingsStore'
   | 'buildController'
   | 'frozenSim'
@@ -1202,6 +1252,7 @@ function assembleCityScreenLayers(
     layers.ritualLayer,
     layers.offlineCardLayer,
     layers.myCityFlowLayer,
+    layers.socialMapLayer,
     layers.s2Layer,
   );
 }
@@ -1336,6 +1387,29 @@ function attachOfflineBindingsToScreen(
   return offlineBindings;
 }
 
+function attachCitySocialMapFlow(
+  deps: DataViewDeps,
+  actions: Pick<CityScreenActions, 'now' | 'frozenSim'>,
+): void {
+  const { metrics, rt, layers } = deps;
+  if (!rt.socialMapController) return;
+  rt.socialMapFlow = createSocialMapFlowHost({
+    metrics,
+    controller: rt.socialMapController,
+    isOnline: () => resolveConnectionStatus(rt.state) === 'online',
+    now: () => rt.state.clockNowMs ?? (actions.now?.() ?? Date.now()) + rt.state.serverTimeOffsetMs,
+    instant: actions.frozenSim,
+    onOpenStateChanged: (open) => {
+      if (open) {
+        rt.mapView?.cancelPointer(null);
+        rt.buildHost?.cancelActiveHold();
+      }
+      rt.onOfflineGateChanged?.();
+    },
+  });
+  layers.socialMapLayer.addChild(rt.socialMapFlow.view);
+}
+
 function setupCityScreenControllers(deps: DataViewDeps, actions: CityScreenActions) {
   const { metrics, rt, layers, overlayStack } = deps;
   rt.trafficFlow = createCityTrafficFlow(deps, Boolean(actions.frozenSim));
@@ -1377,6 +1451,7 @@ function setupCityScreenControllers(deps: DataViewDeps, actions: CityScreenActio
   });
   ensureFallbackEconomyController(rt, actions);
   attachCityMyCityFlow({ metrics, rt, layers, actions });
+  attachCitySocialMapFlow(deps, actions);
   const offlineBindings = attachOfflineBindingsToScreen(deps, actions, hudCallbacks, overlayHost);
   assembleCityScreenLayers(layers, rt.buildHost, overlayHost);
   syncForcedRenameOverlay({ metrics, rt, layers, actions });

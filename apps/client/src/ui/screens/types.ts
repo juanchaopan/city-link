@@ -10,6 +10,7 @@ import type { MyCityController } from '../../game/my-city-controller';
 import type { NotifySubscribeController } from '../../game/notify-subscribe';
 import type { OfflineReturnController } from '../../game/offline-return-controller';
 import type { RewardedAdController } from '../../game/rewarded-ad-controller';
+import type { SocialMapController } from '../../game/social-map-controller';
 import type { PrivacyDocumentKind } from '../../game/start-flow';
 
 /** 自定义弹窗软键盘输入请求结构（与 platform/types 解耦）。 */
@@ -72,7 +73,10 @@ export interface StartFlowUiActions {
   readonly getRewardedAdController?: () => RewardedAdController | undefined;
   readonly getOfflineReturnController?: () => OfflineReturnController | undefined;
   readonly getMyCityController?: () => MyCityController | undefined;
+  readonly getSocialMapController?: () => SocialMapController | undefined;
   readonly getClientSettingsStore?: () => ClientSettingsStore | undefined;
+  readonly onDismissInviteNotice?: () => void;
+  readonly onDismissReplacedTakenNotice?: () => void;
   readonly onRequestCustomTextInput?: (request: CustomTextInputRequest) => void;
   readonly onDismissTextInput?: () => void;
   readonly onOfflineCardGateChange?: (patch: {
@@ -89,6 +93,7 @@ export interface StartFlowUiActions {
   readonly adController?: RewardedAdController;
   readonly offlineReturnController?: OfflineReturnController;
   readonly myCityController?: MyCityController;
+  readonly socialMapController?: SocialMapController;
   readonly clientSettingsStore?: ClientSettingsStore;
   readonly buildController?: BuildController;
   readonly frozenSim?: boolean;

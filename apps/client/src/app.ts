@@ -51,7 +51,14 @@ function createControllerGetters(
     getRewardedAdController: () => controller.getRewardedAdController(),
     getOfflineReturnController: () => controller.getOfflineReturnController() ?? undefined,
     getMyCityController: () => controller.getMyCityController(),
+    getSocialMapController: () => controller.getSocialMapController(),
     getClientSettingsStore: () => settingsStore,
+    onDismissInviteNotice: () => {
+      controller.dismissInviteNotice();
+    },
+    onDismissReplacedTakenNotice: () => {
+      controller.dismissReplacedTakenNotice();
+    },
     onOfflineCardGateChange: (patch: {
       readonly hasBlockingUiOverlay?: boolean;
       readonly isDrawingOnMap?: boolean;
@@ -188,6 +195,31 @@ function applyGraphicsQualityToApp(
   }
 }
 
+function createAppController(platform: Platform): StartFlowController {
+  const client = createGameClient({
+    callGame: platform.callGame,
+    downloadTerrain: platform.downloadTerrain,
+    downloadTempFile: platform.downloadTempFile,
+    evictTerrainCache: platform.evictTerrainCache,
+  });
+  return createStartFlow({
+    client,
+    storage: platform.storage,
+    binaryStorage: platform,
+    cloudStorage: platform,
+    adPort: platform,
+    requestSubscribeMessage: (templates) => platform.requestSubscribeMessage(templates),
+    getLaunchInviteCode: () => platform.getLaunchInviteCode(),
+    onReceiveInviteCode: (listener) => platform.onReceiveInviteCode(listener),
+    shareInviteCard: (options) => platform.shareInviteCard(options),
+    applyAppUpdate: () => {
+      platform.applyAppUpdate();
+    },
+    now: () => platform.now(),
+    monotonicNow: () => platform.monotonicNow(),
+  });
+}
+
 /** 组装各层并启动。网页版和微信版共用这里，只是传入的 platform 不同。 */
 export async function startApp(platform: Platform): Promise<void> {
   const app = await createStage(platform, tokens.color.navy);
@@ -202,24 +234,7 @@ export async function startApp(platform: Platform): Promise<void> {
     applyGraphicsQualityToApp(app, viewport, next.graphicsQuality);
   });
 
-  const client = createGameClient({
-    callGame: platform.callGame,
-    downloadTerrain: platform.downloadTerrain,
-    evictTerrainCache: platform.evictTerrainCache,
-  });
-  const controller = createStartFlow({
-    client,
-    storage: platform.storage,
-    binaryStorage: platform,
-    cloudStorage: platform,
-    adPort: platform,
-    requestSubscribeMessage: (templates) => platform.requestSubscribeMessage(templates),
-    applyAppUpdate: () => {
-      platform.applyAppUpdate();
-    },
-    now: () => platform.now(),
-    monotonicNow: () => platform.monotonicNow(),
-  });
+  const controller = createAppController(platform);
 
   const rootView = createRootView(
     metrics,

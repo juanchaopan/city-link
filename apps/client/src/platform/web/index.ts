@@ -1,20 +1,24 @@
 import type { NotifyTemplate } from '@city-link/protocol';
-import type {
-  BinaryStorage,
-  CallGame,
-  CloudFileDownloader,
-  CloudFileUploader,
-  KeyValueStorage,
-  LifecycleListener,
-  Platform,
-  RewardedVideoAdOptions,
-  RewardedVideoAdOutcome,
-  RewardedVideoAdUnavailableReason,
-  SafeInsets,
-  TerrainCacheEvictor,
-  TerrainDownloader,
-  TextInputRequest,
-  WheelZoomEvent,
+import {
+  type BinaryStorage,
+  type CallGame,
+  type CloudFileDownloader,
+  type CloudFileUploader,
+  type InviteShareOptions,
+  type InviteShareResult,
+  type KeyValueStorage,
+  type LifecycleListener,
+  parseInviteCode,
+  type Platform,
+  type RewardedVideoAdOptions,
+  type RewardedVideoAdOutcome,
+  type RewardedVideoAdUnavailableReason,
+  type SafeInsets,
+  type TempFileDownloader,
+  type TerrainCacheEvictor,
+  type TerrainDownloader,
+  type TextInputRequest,
+  type WheelZoomEvent,
 } from '../types';
 
 /** 网页端按文件标识读取压缩地形字节的适配函数（通常接内存后端）。 */
@@ -39,13 +43,62 @@ export interface WebRewardedAdMock {
   getConfig(): Required<WebRewardedAdMockConfig>;
 }
 
+/** 网页端热切前台模拟收到邀请码的自定义窗口事件名。 */
+export const WEB_INVITE_CODE_EVENT = 'city-link:invite-code';
+
+/** 网页端最近一次模拟分享记录（供本地联调与 Playwright 视觉测试核对）。 */
+export interface WebRecordedInviteShare extends InviteShareOptions, InviteShareResult {}
+
+/** 网页端可注入的邀请码与模拟分享控制桥。 */
+export interface WebInviteBridge {
+  getLaunchInviteCode(): string | null;
+  emitReceiveInviteCode(code: string): void;
+  subscribeReceiveInviteCode(listener: (code: string) => void): () => void;
+  recordShare(options: InviteShareOptions, result: InviteShareResult): void;
+  getLastShare(): WebRecordedInviteShare | null;
+}
+
+/** 创建网页端邀请码注入与分享记录桥（供本地开发、单测与 Playwright 测试复用）。 */
+export function createWebInviteBridge(initialCode?: string | null): WebInviteBridge {
+  const listeners = new Set<(code: string) => void>();
+  let lastShare: WebRecordedInviteShare | null = null;
+
+  return {
+    getLaunchInviteCode: () => parseInviteCode(initialCode),
+    emitReceiveInviteCode(rawCode) {
+      const code = parseInviteCode(rawCode);
+      if (!code) return;
+      for (const listener of listeners) listener(code);
+    },
+    subscribeReceiveInviteCode(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    recordShare(options, result) {
+      lastShare = { ...options, ...result };
+    },
+    getLastShare: () => lastShare,
+  };
+}
+
 /** 网页端可选云存储与版本更新适配选项（便于内存后端和单测注入）。 */
 export interface WebPlatformOptions {
   uploadCloudFile?: (cloudPath: string, bytes: Uint8Array) => Promise<string>;
   downloadCloudFile?: (fileIdOrPath: string) => Promise<Uint8Array | null>;
+  /** 网页端 HTTP(S) 临时链接下载实现（默认走 fetch）。 */
+  fetchTempFile?: (url: string) => Promise<Uint8Array>;
   subscribeAppUpdateReady?: (listener: () => void) => () => void;
   subscribeNetworkOnline?: (listener: () => void) => () => void;
   onApplyAppUpdate?: () => void;
+  /** 网页开发/测试可注入邀请码与分享记录桥。 */
+  inviteBridge?: WebInviteBridge;
+  /** 网页端邀请分享回调（可用于记录或覆写分享回执）。 */
+  onShareInviteCard?: (
+    options: InviteShareOptions,
+    result: InviteShareResult,
+  ) => Promise<InviteShareResult | undefined> | InviteShareResult | undefined;
   /** 网页开发/效果页/测试可注入模拟订阅授权结果（默认返回空数组）。 */
   requestSubscribeMessage?: (
     templates: readonly NotifyTemplate[],
@@ -208,11 +261,41 @@ function createWebBinaryStorage(): BinaryStorage {
   };
 }
 
+function isHttpsUrl(urlOrFileId: string): boolean {
+  return /^https:\/\//i.test(urlOrFileId);
+}
+
+function isInsecureHttpUrl(urlOrFileId: string): boolean {
+  return /^http:\/\//i.test(urlOrFileId);
+}
+
+async function fetchWebTempBytes(url: string, options?: WebPlatformOptions): Promise<Uint8Array> {
+  if (options?.fetchTempFile) {
+    return (await options.fetchTempFile(url)).slice();
+  }
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`下载临时文件失败（状态码 ${String(response.status)}）`);
+  }
+  return new Uint8Array(await response.arrayBuffer());
+}
+
 function createWebCloudFiles(options?: WebPlatformOptions): {
   uploadCloudFile: CloudFileUploader;
   downloadCloudFile: CloudFileDownloader;
+  downloadTempFile: TempFileDownloader;
 } {
   const memoryFiles = new Map<string, Uint8Array>();
+
+  const downloadCloudFile: CloudFileDownloader = async (fileIdOrPath) => {
+    if (options?.downloadCloudFile) {
+      const remote = await options.downloadCloudFile(fileIdOrPath);
+      if (remote) return remote.slice();
+    }
+    const local = memoryFiles.get(fileIdOrPath);
+    if (local) return local.slice();
+    throw new Error(`云存储文件不存在：${fileIdOrPath}`);
+  };
 
   return {
     async uploadCloudFile(cloudPath, bytes) {
@@ -224,14 +307,82 @@ function createWebCloudFiles(options?: WebPlatformOptions): {
       memoryFiles.set(fileId, copy);
       return fileId;
     },
-    async downloadCloudFile(fileIdOrPath) {
-      if (options?.downloadCloudFile) {
-        const remote = await options.downloadCloudFile(fileIdOrPath);
-        if (remote) return remote.slice();
+    downloadCloudFile,
+    downloadTempFile: (urlOrFileId) => {
+      if (isHttpsUrl(urlOrFileId)) return fetchWebTempBytes(urlOrFileId, options);
+      if (isInsecureHttpUrl(urlOrFileId)) {
+        return Promise.reject(new Error('临时文件仅支持 HTTPS 协议'));
       }
-      const local = memoryFiles.get(fileIdOrPath);
-      if (local) return local.slice();
-      throw new Error(`云存储文件不存在：${fileIdOrPath}`);
+      return downloadCloudFile(urlOrFileId);
+    },
+  };
+}
+
+function readLocationInviteCode(): string | null {
+  try {
+    const search = (window.location as { search?: string } | undefined)?.search;
+    if (typeof search !== 'string' || search.length === 0) return null;
+    return parseInviteCode(new URLSearchParams(search).get('invite'));
+  } catch {
+    return null;
+  }
+}
+
+function extractInviteCodeFromEvent(event: unknown): string | null {
+  if (typeof event !== 'object' || event === null) return null;
+  const detail = (event as { detail?: unknown }).detail;
+  if (typeof detail === 'string') return parseInviteCode(detail);
+  if (typeof detail === 'object' && detail !== null) {
+    return parseInviteCode((detail as { code?: unknown }).code);
+  }
+  return null;
+}
+
+function createWebInviteMethods(
+  options?: WebPlatformOptions,
+): Pick<Platform, 'getLaunchInviteCode' | 'onReceiveInviteCode' | 'shareInviteCard'> {
+  const getLaunchInviteCode = (): string | null =>
+    options?.inviteBridge?.getLaunchInviteCode() ?? readLocationInviteCode();
+
+  return {
+    getLaunchInviteCode,
+    onReceiveInviteCode(listener) {
+      const dispatch = (raw: unknown) => {
+        const code = parseInviteCode(raw);
+        if (!code) return;
+        listener(code);
+      };
+
+      const unsubBridge = options?.inviteBridge?.subscribeReceiveInviteCode(dispatch);
+      const win = window as unknown as EventTargetLike;
+      const onPopState = () => {
+        dispatch(readLocationInviteCode());
+      };
+      const onCustomInvite = (event: unknown) => {
+        dispatch(extractInviteCodeFromEvent(event));
+      };
+      if (typeof win.addEventListener === 'function') {
+        win.addEventListener('popstate', onPopState);
+        win.addEventListener(WEB_INVITE_CODE_EVENT, onCustomInvite);
+      }
+
+      return () => {
+        unsubBridge?.();
+        if (typeof win.removeEventListener === 'function') {
+          win.removeEventListener('popstate', onPopState);
+          win.removeEventListener(WEB_INVITE_CODE_EVENT, onCustomInvite);
+        }
+      };
+    },
+    async shareInviteCard(shareOptions) {
+      const baseResult: InviteShareResult = {
+        shared: true,
+        query: `invite=${shareOptions.code}`,
+      };
+      const finalResult =
+        (await options?.onShareInviteCard?.(shareOptions, baseResult)) ?? baseResult;
+      options?.inviteBridge?.recordShare(shareOptions, finalResult);
+      return finalResult;
     },
   };
 }
@@ -613,6 +764,8 @@ export function createWebPlatform(
     evictTerrainCache: terrainCache.evictTerrainCache,
     uploadCloudFile: cloudFiles.uploadCloudFile,
     downloadCloudFile: cloudFiles.downloadCloudFile,
+    downloadTempFile: cloudFiles.downloadTempFile,
+    ...createWebInviteMethods(options),
     readLocalBytes: binaryStorage.readLocalBytes,
     writeLocalBytes: binaryStorage.writeLocalBytes,
     removeLocalBytes: binaryStorage.removeLocalBytes,

@@ -91,6 +91,7 @@ function computeHasBlockingUiOverlay(rt: CityScreenRuntime, overlayStack: Overla
   return (
     overlayStack.hasAnyOverlay() ||
     Boolean(rt.myCityFlow?.isOpen()) ||
+    Boolean(rt.socialMapFlow?.isOpen()) ||
     rt.s2Modal !== null ||
     isAnyStandaloneViewOpen(rt) ||
     rt.levelUpRitual !== null ||

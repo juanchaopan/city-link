@@ -17,7 +17,10 @@ import {
   createWxSubscribeMessage,
   createWxUpdateManager,
   ensureWxDirectory,
+  readWxLaunchInviteCode,
   sanitizeWxFileKey,
+  shareWxInviteCard,
+  subscribeWxReceiveInviteCode,
   tryReadWxBinaryFile,
   tryUnlinkWxFile,
   writeWxFileAtomically,
@@ -273,50 +276,11 @@ function subscribeWxPrivacyAuthorization(
   };
 }
 
-export function createWxPlatform(): Platform {
-  wx.cloud.init({ env: __CLOUD_ENV__ });
-  const canvas = screenCanvas as unknown as ICanvas;
-  const fs = wx.getFileSystemManager();
-  const terrainCache = createWxTerrainCache(fs);
-  const binaryStorage = createWxBinaryStorage(fs);
-  const cloudFiles = createWxCloudFiles(fs);
-  const updateManager = createWxUpdateManager();
-  const textInput = createWxTextInput();
-  const rewardedAd = createWxRewardedVideoAd();
+function createWxInputMethods(
+  canvas: ICanvas,
+): Pick<Platform, 'connectInput' | 'onWheelZoom' | 'onPointerCancel'> {
   const pointerCancelListeners = new Set<(pointerId: number | null) => void>();
-
   return {
-    canvas,
-    viewport: () => ({
-      width: windowInfo.windowWidth,
-      height: windowInfo.windowHeight,
-      resolution: windowInfo.pixelRatio,
-    }),
-    safeInsets,
-    callGame: async (request) => {
-      const { result } = await wx.cloud.callFunction({ name: CLOUD_FUNCTION, data: request });
-      return result;
-    },
-    storage: createWxStorage(),
-    downloadTerrain: terrainCache.downloadTerrain,
-    evictTerrainCache: terrainCache.evictTerrainCache,
-    uploadCloudFile: cloudFiles.uploadCloudFile,
-    downloadCloudFile: cloudFiles.downloadCloudFile,
-    readLocalBytes: binaryStorage.readLocalBytes,
-    writeLocalBytes: binaryStorage.writeLocalBytes,
-    removeLocalBytes: binaryStorage.removeLocalBytes,
-    onAppUpdateReady: updateManager.onAppUpdateReady,
-    applyAppUpdate: updateManager.applyAppUpdate,
-    onLifecycle: subscribeWxLifecycle,
-    onNetworkOnline: subscribeWxNetworkOnline,
-    requestTextInput: textInput.requestTextInput,
-    dismissTextInput: textInput.dismissTextInput,
-    onNeedPrivacyAuthorization: subscribeWxPrivacyAuthorization,
-    requestSubscribeMessage: createWxSubscribeMessage(),
-    showRewardedVideoAd: rewardedAd.showRewardedVideoAd,
-    isRewardedVideoAdConfigured: rewardedAd.isRewardedVideoAdConfigured,
-    now: () => Date.now(),
-    monotonicNow: () => performance.now(),
     connectInput: (renderer) => {
       connectTouches(renderer.events, canvas, (pointerId) => {
         for (const listener of pointerCancelListeners) {
@@ -331,5 +295,48 @@ export function createWxPlatform(): Platform {
         pointerCancelListeners.delete(listener);
       };
     },
+  };
+}
+
+export function createWxPlatform(): Platform {
+  wx.cloud.init({ env: __CLOUD_ENV__ });
+  const canvas = screenCanvas as unknown as ICanvas;
+  const fs = wx.getFileSystemManager();
+  const terrainCache = createWxTerrainCache(fs);
+  const binaryStorage = createWxBinaryStorage(fs);
+  const cloudFiles = createWxCloudFiles(fs);
+  const updateManager = createWxUpdateManager();
+  const textInput = createWxTextInput();
+  const rewardedAd = createWxRewardedVideoAd();
+
+  return {
+    canvas,
+    viewport: () => ({
+      width: windowInfo.windowWidth,
+      height: windowInfo.windowHeight,
+      resolution: windowInfo.pixelRatio,
+    }),
+    safeInsets,
+    callGame: async (request) => {
+      const { result } = await wx.cloud.callFunction({ name: CLOUD_FUNCTION, data: request });
+      return result;
+    },
+    storage: createWxStorage(),
+    ...terrainCache,
+    ...cloudFiles,
+    ...binaryStorage,
+    ...updateManager,
+    ...textInput,
+    ...rewardedAd,
+    getLaunchInviteCode: readWxLaunchInviteCode,
+    onReceiveInviteCode: subscribeWxReceiveInviteCode,
+    shareInviteCard: shareWxInviteCard,
+    onLifecycle: subscribeWxLifecycle,
+    onNetworkOnline: subscribeWxNetworkOnline,
+    onNeedPrivacyAuthorization: subscribeWxPrivacyAuthorization,
+    requestSubscribeMessage: createWxSubscribeMessage(),
+    now: () => Date.now(),
+    monotonicNow: () => performance.now(),
+    ...createWxInputMethods(canvas),
   };
 }

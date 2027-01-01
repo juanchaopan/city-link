@@ -1,5 +1,6 @@
 import type {
   EdgeDirection,
+  FriendRelationStatus,
   NeighborCitySummary,
   NeighborOverview,
   NeighborSlotStatus,
@@ -187,6 +188,37 @@ async function fetchSingleNeighborTerrain(
     client.evictTerrainCache(item.terrainCacheKey);
     return null;
   }
+}
+
+/** 本地乐观更新四邻列表中指定玩家的好友关系状态（供 G4b / I1 / I3c 联动同步）。 */
+export function updateNeighborFriendStatus(
+  entries: readonly NeighborMapEntry[],
+  targetPlayerId: string,
+  patch: {
+    readonly friendStatus: FriendRelationStatus;
+    readonly friendCooldownDaysLeft?: number;
+  },
+): readonly NeighborMapEntry[] {
+  let changed = false;
+  const next: NeighborMapEntry[] = [];
+  for (const entry of entries) {
+    if (entry.city?.playerId !== targetPlayerId) {
+      next.push(entry);
+      continue;
+    }
+    changed = true;
+    const nextCity: NeighborCitySummary = {
+      ...entry.city,
+      friendStatus: patch.friendStatus,
+    };
+    if (patch.friendCooldownDaysLeft !== undefined) {
+      nextCity.friendCooldownDaysLeft = patch.friendCooldownDaysLeft;
+    } else {
+      delete nextCity.friendCooldownDaysLeft;
+    }
+    next.push({ ...entry, city: nextCity });
+  }
+  return changed ? next : entries;
 }
 
 /**

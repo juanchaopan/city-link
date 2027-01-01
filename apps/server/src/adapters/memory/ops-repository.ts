@@ -9,6 +9,7 @@ import type {
   MailRepository,
   NotifyQuotaRepository,
   OpsSwitchRepository,
+  ResolveMailFilterOptions,
   SubscribeMessageSendInput,
   WeChatSubscribeSender,
 } from '../../modules/ops/repository/ops-repository';
@@ -185,6 +186,67 @@ function deleteMailsMatchingInMemory(
   return { deleted: toDelete.length, hasMore };
 }
 
+function upsertFriendRequestMailInMemory(db: MemoryDatabase, doc: MailDoc): MailDoc {
+  const normalized: MailDoc = {
+    ...cloneRecord(doc),
+    category: 'pending',
+    kind: 'friend_request',
+    read_at: null,
+    resolved_at: null,
+    expires_at: null,
+  };
+  db.mails.set(normalized.id, normalized);
+  return cloneRecord(normalized);
+}
+
+function resolveMailByIdInMemory(
+  db: MemoryDatabase,
+  params: {
+    mailId: string;
+    playerId: string;
+    resolvedAt: number;
+    expiresAt: number;
+    options?: ResolveMailFilterOptions;
+  },
+): boolean {
+  const mail = db.mails.get(params.mailId);
+  const expectedKind = params.options?.kind ?? 'friend_request';
+  if (
+    mail?.player_id !== params.playerId ||
+    mail.resolved_at !== null ||
+    normalizeMailKind(mail.kind) !== expectedKind
+  ) {
+    return false;
+  }
+  if (
+    params.options?.requesterPlayerId !== undefined &&
+    mail.payload.requesterPlayerId !== params.options.requesterPlayerId
+  ) {
+    return false;
+  }
+  mail.resolved_at = params.resolvedAt;
+  mail.expires_at = params.expiresAt;
+  return true;
+}
+
+function deleteUnresolvedFriendRequestMailsFromInMemory(
+  db: MemoryDatabase,
+  requesterPlayerId: string,
+): number {
+  let deleted = 0;
+  for (const [id, mail] of db.mails.entries()) {
+    if (
+      normalizeMailKind(mail.kind) === 'friend_request' &&
+      mail.resolved_at === null &&
+      mail.payload.requesterPlayerId === requesterPlayerId
+    ) {
+      db.mails.delete(id);
+      deleted += 1;
+    }
+  }
+  return deleted;
+}
+
 /** 内存版 mail 仓储。 */
 export function createMemoryMailRepository(
   db: MemoryDatabase = createMemoryDatabase(),
@@ -199,6 +261,16 @@ export function createMemoryMailRepository(
       db.mails.set(stored.id, stored);
       return Promise.resolve({ created: true, mail: cloneRecord(stored) });
     },
+
+    upsertFriendRequestMail: (doc) => Promise.resolve(upsertFriendRequestMailInMemory(db, doc)),
+
+    resolveMailById: (mailId, playerId, resolvedAt, expiresAt, options) =>
+      Promise.resolve(
+        resolveMailByIdInMemory(db, { mailId, playerId, resolvedAt, expiresAt, options }),
+      ),
+
+    deleteUnresolvedFriendRequestMailsFrom: (requesterPlayerId) =>
+      Promise.resolve(deleteUnresolvedFriendRequestMailsFromInMemory(db, requesterPlayerId)),
 
     listMailsByPlayer(playerId) {
       const matched = Array.from(db.mails.values())
