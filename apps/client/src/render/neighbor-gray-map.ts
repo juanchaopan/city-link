@@ -263,11 +263,43 @@ function drawPolyline(g: Graphics, points: readonly WorldPoint[]): void {
   }
 }
 
+export interface TrunkLineRenderStyle {
+  readonly highwayBaseColor: number;
+  readonly highwayBaseWidth: number;
+  readonly highwayCenterColor: number;
+  readonly highwayCenterWidth: number;
+  readonly railBaseColor: number;
+  readonly railBaseWidth: number;
+  readonly railSleeperColor: number;
+  readonly railSleeperWidth: number;
+  readonly sleeperDashLength?: number;
+  readonly sleeperDashGap?: number;
+}
+
+const NEIGHBOR_TRUNK_LINE_STYLE: TrunkLineRenderStyle = {
+  highwayBaseColor: HIGHWAY_BASE_COLOR,
+  highwayBaseWidth: 50,
+  highwayCenterColor: HIGHWAY_CENTER_COLOR,
+  highwayCenterWidth: 8,
+  railBaseColor: RAIL_BASE_COLOR,
+  railBaseWidth: 26,
+  railSleeperColor: RAIL_SLEEPER_COLOR,
+  railSleeperWidth: 10,
+  sleeperDashLength: RAIL_SLEEPER_DASH_LENGTH,
+  sleeperDashGap: RAIL_SLEEPER_DASH_GAP,
+};
+
 function drawAllRailSleepers(
   g: Graphics,
   railPolylines: readonly (readonly WorldPoint[])[],
   maxSleepers: number,
+  style: Pick<
+    TrunkLineRenderStyle,
+    'railSleeperColor' | 'railSleeperWidth' | 'sleeperDashLength' | 'sleeperDashGap'
+  >,
 ): void {
+  const dashLength = style.sleeperDashLength ?? RAIL_SLEEPER_DASH_LENGTH;
+  const dashGap = style.sleeperDashGap ?? RAIL_SLEEPER_DASH_GAP;
   let remaining = maxSleepers;
   let drawnTotal = 0;
 
@@ -277,8 +309,8 @@ function drawAllRailSleepers(
       const b = worldPts[i + 1];
       if (!a || !b) continue;
       const drawn = appendDashedSegmentPath(g, a, b, {
-        length: RAIL_SLEEPER_DASH_LENGTH,
-        gap: RAIL_SLEEPER_DASH_GAP,
+        length: dashLength,
+        gap: dashGap,
         maxCount: remaining,
       });
       drawnTotal += drawn;
@@ -288,15 +320,50 @@ function drawAllRailSleepers(
   }
 
   if (drawnTotal > 0) {
-    g.stroke({ color: RAIL_SLEEPER_COLOR, width: 10, cap: 'butt' });
+    g.stroke({ color: style.railSleeperColor, width: style.railSleeperWidth, cap: 'butt' });
   }
 }
 
-/** 绘制单邻高速与铁路干线：强制总点数与轨枕段数硬上限，并将整邻全部轨枕虚线合并为单次 stroke。 */
-export function drawNeighborTrunkLines(
+function strokeSingleTrunkPolyline(
   g: Graphics,
-  edge: EdgeDirection,
+  kind: NeighborTrunkLine['kind'],
+  worldPts: readonly WorldPoint[],
+  style: TrunkLineRenderStyle,
+  railPolylines: WorldPoint[][],
+): void {
+  if (kind === 'highway') {
+    drawPolyline(g, worldPts);
+    g.stroke({
+      color: style.highwayBaseColor,
+      width: style.highwayBaseWidth,
+      cap: 'round',
+      join: 'round',
+    });
+    drawPolyline(g, worldPts);
+    g.stroke({
+      color: style.highwayCenterColor,
+      width: style.highwayCenterWidth,
+      cap: 'round',
+      join: 'round',
+    });
+    return;
+  }
+  drawPolyline(g, worldPts);
+  g.stroke({
+    color: style.railBaseColor,
+    width: style.railBaseWidth,
+    cap: 'butt',
+    join: 'miter',
+  });
+  railPolylines.push([...worldPts]);
+}
+
+/** 绘制高速与铁路干线：强制总点数与轨枕段数硬上限，并将全部轨枕虚线合并为单次 stroke。 */
+export function drawTrunkLines(
+  g: Graphics,
   lines: readonly NeighborTrunkLine[],
+  projectTilePoint: (tx: number, ty: number) => WorldPoint,
+  style: TrunkLineRenderStyle,
 ): void {
   let remainingPoints = MAX_RENDER_TRUNK_POINTS;
   const railPolylines: WorldPoint[][] = [];
@@ -310,25 +377,29 @@ export function drawNeighborTrunkLines(
     const worldPts: WorldPoint[] = [];
     for (let i = 0; i < takeCount; i += 1) {
       const pt = line.points[i];
-      if (pt) worldPts.push(neighborTileToWorld(edge, pt.x + 0.5, pt.y + 0.5, 0));
+      if (pt) worldPts.push(projectTilePoint(pt.x, pt.y));
     }
     if (worldPts.length < 2) continue;
-
-    if (line.kind === 'highway') {
-      drawPolyline(g, worldPts);
-      g.stroke({ color: HIGHWAY_BASE_COLOR, width: 50, cap: 'round', join: 'round' });
-      drawPolyline(g, worldPts);
-      g.stroke({ color: HIGHWAY_CENTER_COLOR, width: 8, cap: 'round', join: 'round' });
-    } else {
-      drawPolyline(g, worldPts);
-      g.stroke({ color: RAIL_BASE_COLOR, width: 26, cap: 'butt', join: 'miter' });
-      railPolylines.push(worldPts);
-    }
+    strokeSingleTrunkPolyline(g, line.kind, worldPts, style, railPolylines);
   }
 
   if (railPolylines.length > 0) {
-    drawAllRailSleepers(g, railPolylines, MAX_RAIL_SLEEPERS_PER_NEIGHBOR);
+    drawAllRailSleepers(g, railPolylines, MAX_RAIL_SLEEPERS_PER_NEIGHBOR, style);
   }
+}
+
+/** 绘制单邻高速与铁路干线：强制总点数与轨枕段数硬上限，并将整邻全部轨枕虚线合并为单次 stroke。 */
+export function drawNeighborTrunkLines(
+  g: Graphics,
+  edge: EdgeDirection,
+  lines: readonly NeighborTrunkLine[],
+): void {
+  drawTrunkLines(
+    g,
+    lines,
+    (tx, ty) => neighborTileToWorld(edge, tx + 0.5, ty + 0.5, 0),
+    NEIGHBOR_TRUNK_LINE_STYLE,
+  );
 }
 
 function resolveBorderEndpoints(edge: EdgeDirection): {

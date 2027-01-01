@@ -776,20 +776,34 @@ describe('网页平台适配', () => {
     const unsub = platform.onReceiveInviteCode((code) => {
       received.push(code);
     });
+    // 平台层不过早吞码：重复合法码均透传给上层状态机按消费结果去重，非法码忽略
     emitWin('popstate', {});
-    expect(received).toEqual([]);
-
     emitWin(WEB_INVITE_CODE_EVENT, { detail: { code: 'NewCode_99' } });
     emitWin(WEB_INVITE_CODE_EVENT, { detail: { code: 'NewCode_99' } });
     emitWin(WEB_INVITE_CODE_EVENT, { detail: { code: 'short' } });
     bridge.emitReceiveInviteCode('Bridge_8888');
+    bridge.emitReceiveInviteCode('Bridge_8888');
     locationSearch = '?invite=PopCode_777';
     emitWin('popstate', {});
-    expect(received).toEqual(['NewCode_99', 'Bridge_8888', 'PopCode_777']);
+    expect(received).toEqual([
+      'AbCd_1234',
+      'NewCode_99',
+      'NewCode_99',
+      'Bridge_8888',
+      'Bridge_8888',
+      'PopCode_777',
+    ]);
 
     unsub();
     bridge.emitReceiveInviteCode('AfterUnsub_123');
-    expect(received).toEqual(['NewCode_99', 'Bridge_8888', 'PopCode_777']);
+    expect(received).toEqual([
+      'AbCd_1234',
+      'NewCode_99',
+      'NewCode_99',
+      'Bridge_8888',
+      'Bridge_8888',
+      'PopCode_777',
+    ]);
     expect(winHandlers.get('popstate')?.size ?? 0).toBe(0);
     expect(winHandlers.get(WEB_INVITE_CODE_EVENT)?.size ?? 0).toBe(0);
   });
@@ -837,6 +851,13 @@ describe('网页平台适配', () => {
       new Uint8Array([9, 8, 7]),
     );
     expect(fetchTempFile).toHaveBeenCalledWith('https://cdn.example.com/visit.gz');
+
+    // 明文 http:// 必须拒绝，不调用 fetchTempFile 或 downloadCloudFile
+    await expect(platform.downloadTempFile('http://cdn.example.com/visit.gz')).rejects.toThrow(
+      'HTTPS',
+    );
+    expect(fetchTempFile).toHaveBeenCalledTimes(1);
+    expect(downloadCloudFile).not.toHaveBeenCalled();
 
     await expect(platform.downloadTempFile('visit/c1/2.bin.gz')).resolves.toEqual(
       new Uint8Array([1, 2, 3]),

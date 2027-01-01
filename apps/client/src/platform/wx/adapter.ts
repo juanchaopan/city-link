@@ -156,9 +156,14 @@ export function createWxBinaryStorage(fs: WechatMinigame.FileSystemManager): Bin
   };
 }
 
-/** 判断是否为标准 HTTP(S) 临时下载链接。 */
-function isHttpUrl(urlOrFileId: string): boolean {
-  return /^https?:\/\//i.test(urlOrFileId);
+/** 判断是否为安全的 HTTPS 临时下载链接（严禁明文 HTTP）。 */
+function isHttpsUrl(urlOrFileId: string): boolean {
+  return /^https:\/\//i.test(urlOrFileId);
+}
+
+/** 判断是否为微信云存储文件 ID。 */
+function isCloudFileId(urlOrFileId: string): boolean {
+  return /^cloud:\/\//i.test(urlOrFileId);
 }
 
 interface MaybeWxDownloadFileApi {
@@ -169,7 +174,7 @@ interface MaybeWxDownloadFileApi {
   }) => void;
 }
 
-function downloadWxHttpTempFile(
+function downloadWxHttpsTempFile(
   fs: WechatMinigame.FileSystemManager,
   url: string,
 ): Promise<Uint8Array> {
@@ -183,6 +188,7 @@ function downloadWxHttpTempFile(
       success: (res) => {
         const tempPath = res.tempFilePath ?? '';
         if (res.statusCode !== 200 || tempPath.length === 0) {
+          if (tempPath.length > 0) tryUnlinkWxFile(fs, tempPath);
           reject(new Error(`微信下载临时文件失败（状态码 ${String(res.statusCode)}）`));
           return;
         }
@@ -206,7 +212,7 @@ function downloadWxHttpTempFile(
   });
 }
 
-/** 微信云存储与临时链接下载：HTTP(S) 走 wx.downloadFile 并清理临时文件，其余走云存储下载。 */
+/** 微信云存储与临时链接下载：仅允许 HTTPS 走 wx.downloadFile 或 cloud:// 走云存储下载，其余拒绝。 */
 export function createWxCloudFiles(fs: WechatMinigame.FileSystemManager): {
   uploadCloudFile: CloudFileUploader;
   downloadCloudFile: CloudFileDownloader;
@@ -246,10 +252,11 @@ export function createWxCloudFiles(fs: WechatMinigame.FileSystemManager): {
       }
     },
     downloadCloudFile,
-    downloadTempFile: (urlOrFileId) =>
-      isHttpUrl(urlOrFileId)
-        ? downloadWxHttpTempFile(fs, urlOrFileId)
-        : downloadCloudFile(urlOrFileId),
+    downloadTempFile: (urlOrFileId) => {
+      if (isHttpsUrl(urlOrFileId)) return downloadWxHttpsTempFile(fs, urlOrFileId);
+      if (isCloudFileId(urlOrFileId)) return downloadCloudFile(urlOrFileId);
+      return Promise.reject(new Error('临时文件仅支持 HTTPS 或云存储协议'));
+    },
   };
 }
 
@@ -276,17 +283,15 @@ export function readWxLaunchInviteCode(): string | null {
   }
 }
 
-/** 订阅微信热切前台（wx.onShow）携带的新邀请码，独立于 onLifecycle 并按最近处理码去重。 */
+/** 订阅微信热切前台（wx.onShow）携带的合法邀请码，独立于 onLifecycle，交由上层状态机按消费结果去重。 */
 export function subscribeWxReceiveInviteCode(listener: (code: string) => void): () => void {
   const wxApi = wx as unknown as MaybeWxLaunchAndShareApi;
   if (typeof wxApi.onShow !== 'function') {
     return () => undefined;
   }
-  let lastHandledCode = readWxLaunchInviteCode();
   const handleShow = (res?: { readonly query?: Readonly<Record<string, unknown>> }) => {
     const code = parseInviteCode(res?.query?.invite);
-    if (!code || code === lastHandledCode) return;
-    lastHandledCode = code;
+    if (!code) return;
     listener(code);
   };
   wxApi.onShow(handleShow);

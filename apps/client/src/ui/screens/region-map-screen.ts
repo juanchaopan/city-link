@@ -8,7 +8,7 @@
 
 import type { VisitMode } from '@city-link/protocol';
 import { Container, Graphics, Rectangle } from 'pixi.js';
-import type { SocialMapViewModel } from '../../game/social-map-types';
+import type { FriendCityPreviewState, SocialMapViewModel } from '../../game/social-map-types';
 import { createNavyBackdrop } from '../components';
 import type { BubbleOverlayHandle } from '../overlay';
 import { type AsyncScreenStateHandle, createAsyncScreenState } from '../state-views';
@@ -139,6 +139,26 @@ function createRegionTopBar(
   return { view, bottomY: bar.bottomY };
 }
 
+interface RegionRenderSnapshot {
+  readonly region: NonNullable<SocialMapViewModel['regionMap']>['region'] | undefined;
+  readonly regionMap: SocialMapViewModel['regionMap'];
+  readonly regionMapLoading: boolean;
+  readonly regionMapError: string | null;
+  readonly invitingSlotId: string | null;
+  readonly holdLimitHintVisible: boolean;
+  readonly isOffline: boolean;
+  readonly friends: SocialMapViewModel['friends'];
+  readonly selectedFriendId: string | null;
+  readonly atHoldLimit: boolean;
+  readonly invitingAuto: boolean;
+  readonly selection: SocialMapViewModel['selection'];
+  readonly selectedCityInFlight: boolean;
+  readonly selectedHoldLoading: boolean;
+  readonly selectedFriendPreviews: readonly (FriendCityPreviewState | undefined)[];
+  readonly notice: string | null;
+  readonly lastShareFeedback: SocialMapViewModel['lastShareFeedback'];
+}
+
 interface RegionMapScreenRuntime {
   readonly metrics: UiLayoutMetrics;
   readonly options: RegionMapScreenOptions;
@@ -150,6 +170,7 @@ interface RegionMapScreenRuntime {
   readonly panZoom: PanZoomState;
   readonly baseCenter: IsoPoint;
   vm: SocialMapViewModel;
+  lastRender: RegionRenderSnapshot | null;
   slotPositions: ReadonlyMap<string, IsoPoint>;
   activeBubble: BubbleOverlayHandle | null;
   activeFriendPopover: FriendPreviewPopoverHandle | null;
@@ -344,27 +365,125 @@ function renderRegionNoticeLayer(rt: RegionMapScreenRuntime): void {
   );
 }
 
-function renderAllRegionLayers(rt: RegionMapScreenRuntime): void {
+function collectSelectedFriendPreviews(
+  vm: SocialMapViewModel,
+): readonly (FriendCityPreviewState | undefined)[] {
+  if (vm.selection.kind !== 'friend') return [];
+  const playerId = vm.selection.playerId;
+  const friend = vm.friends.find((item) => item.playerId === playerId);
+  if (!friend) return [];
+  const list: (FriendCityPreviewState | undefined)[] = [];
+  if (friend.currentCity) list.push(vm.friendPreviews[friend.currentCity.cityId]);
+  for (const hc of friend.historyCities) list.push(vm.friendPreviews[hc.cityId]);
+  return list;
+}
+
+function arePreviewListsEqual(
+  a: readonly (FriendCityPreviewState | undefined)[],
+  b: readonly (FriendCityPreviewState | undefined)[],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function buildRegionRenderSnapshot(rt: RegionMapScreenRuntime): RegionRenderSnapshot {
+  const { vm } = rt;
+  const isOffline = !rt.options.isOnline() || vm.regionMapOffline;
+  const sel = vm.selection;
+  return {
+    region: vm.regionMap?.region,
+    regionMap: vm.regionMap,
+    regionMapLoading: vm.regionMapLoading,
+    regionMapError: vm.regionMapError,
+    invitingSlotId: vm.invitingSlotId,
+    holdLimitHintVisible: vm.holdLimitHintVisible,
+    isOffline,
+    friends: vm.friends,
+    selectedFriendId: sel.kind === 'friend' ? sel.playerId : null,
+    atHoldLimit: vm.regionMap !== null && vm.regionMap.activeHoldCount >= vm.regionMap.maxHoldCount,
+    invitingAuto: vm.invitingSlotId === '__auto__',
+    selection: sel,
+    selectedCityInFlight:
+      sel.kind === 'city' && vm.friendActionInFlightIds.includes(sel.city.playerId),
+    selectedHoldLoading: sel.kind === 'hold' && vm.invitingSlotId === sel.slotId,
+    selectedFriendPreviews: collectSelectedFriendPreviews(vm),
+    notice: vm.notice,
+    lastShareFeedback: vm.lastShareFeedback,
+  };
+}
+
+function shouldRebuildRegionBottomBar(
+  prev: RegionRenderSnapshot | null,
+  next: RegionRenderSnapshot,
+): boolean {
+  if (!prev) return true;
+  return (
+    prev.friends !== next.friends ||
+    prev.selectedFriendId !== next.selectedFriendId ||
+    prev.atHoldLimit !== next.atHoldLimit ||
+    prev.invitingAuto !== next.invitingAuto ||
+    prev.isOffline !== next.isOffline
+  );
+}
+
+function shouldRebuildRegionMap(
+  prev: RegionRenderSnapshot | null,
+  next: RegionRenderSnapshot,
+): boolean {
+  if (!prev) return true;
+  if (
+    prev.regionMap !== next.regionMap ||
+    prev.invitingSlotId !== next.invitingSlotId ||
+    prev.holdLimitHintVisible !== next.holdLimitHintVisible ||
+    prev.isOffline !== next.isOffline
+  ) {
+    return true;
+  }
+  return (
+    !next.regionMap &&
+    (prev.regionMapLoading !== next.regionMapLoading || prev.regionMapError !== next.regionMapError)
+  );
+}
+
+function shouldRebuildRegionOverlay(
+  prev: RegionRenderSnapshot | null,
+  next: RegionRenderSnapshot,
+): boolean {
+  if (!prev) return true;
+  return (
+    prev.selection !== next.selection ||
+    prev.isOffline !== next.isOffline ||
+    prev.selectedCityInFlight !== next.selectedCityInFlight ||
+    prev.selectedHoldLoading !== next.selectedHoldLoading ||
+    !arePreviewListsEqual(prev.selectedFriendPreviews, next.selectedFriendPreviews)
+  );
+}
+
+function renderRegionTopBarLayer(rt: RegionMapScreenRuntime): void {
   for (const ch of rt.topBarLayer.removeChildren()) ch.destroy({ children: true });
   const topBar = createRegionTopBar(rt.metrics, rt.vm, rt.options.callbacks.onBack);
   rt.topBarBottomY = topBar.bottomY;
   rt.topBarLayer.addChild(topBar.view);
+}
 
+function renderRegionBottomBarLayer(rt: RegionMapScreenRuntime, snap: RegionRenderSnapshot): void {
   for (const ch of rt.bottomLayer.removeChildren()) ch.destroy({ children: true });
-  const isOffline = !rt.options.isOnline() || rt.vm.regionMapOffline;
-  const atHoldLimit =
-    rt.vm.regionMap !== null && rt.vm.regionMap.activeHoldCount >= rt.vm.regionMap.maxHoldCount;
-  const selectedFriendId = rt.vm.selection.kind === 'friend' ? rt.vm.selection.playerId : null;
   const bottomBar = createRegionBottomBar({
     metrics: rt.metrics,
-    friends: rt.vm.friends,
-    selectedFriendId,
-    isOffline,
-    atHoldLimit,
-    invitingAuto: rt.vm.invitingSlotId === '__auto__',
+    friends: snap.friends,
+    selectedFriendId: snap.selectedFriendId,
+    isOffline: snap.isOffline,
+    atHoldLimit: snap.atHoldLimit,
+    invitingAuto: snap.invitingAuto,
     onSelectFriend: (playerId) => {
-      if (selectedFriendId === playerId) rt.options.callbacks.onClearSelection();
-      else rt.options.callbacks.onSelectFriend(playerId);
+      if (rt.vm.selection.kind === 'friend' && rt.vm.selection.playerId === playerId) {
+        rt.options.callbacks.onClearSelection();
+      } else {
+        rt.options.callbacks.onSelectFriend(playerId);
+      }
     },
     onInviteAuto: () => {
       rt.options.callbacks.onInviteSlot();
@@ -375,10 +494,33 @@ function renderAllRegionLayers(rt: RegionMapScreenRuntime): void {
   });
   rt.bottomBarTopY = bottomBar.topY;
   rt.bottomLayer.addChild(bottomBar.view);
+}
 
-  renderRegionMapLayer(rt);
-  mountRegionSelectionOverlay(rt);
-  renderRegionNoticeLayer(rt);
+function shouldRebuildRegionNotice(
+  prev: RegionRenderSnapshot | null,
+  next: RegionRenderSnapshot,
+  needTopBar: boolean,
+): boolean {
+  if (!prev || needTopBar) return true;
+  return prev.notice !== next.notice || prev.lastShareFeedback !== next.lastShareFeedback;
+}
+
+function syncRegionLayers(rt: RegionMapScreenRuntime): void {
+  const prev = rt.lastRender;
+  const next = buildRegionRenderSnapshot(rt);
+  const needTopBar = !prev || prev.region !== next.region;
+  const needBottomBar = shouldRebuildRegionBottomBar(prev, next);
+  const needMap = shouldRebuildRegionMap(prev, next);
+  const needOverlay =
+    needTopBar || needBottomBar || needMap || shouldRebuildRegionOverlay(prev, next);
+  const needNotice = shouldRebuildRegionNotice(prev, next, needTopBar);
+
+  if (needTopBar) renderRegionTopBarLayer(rt);
+  if (needBottomBar) renderRegionBottomBarLayer(rt, next);
+  if (needMap) renderRegionMapLayer(rt);
+  if (needOverlay) mountRegionSelectionOverlay(rt);
+  if (needNotice) renderRegionNoticeLayer(rt);
+  rt.lastRender = next;
 }
 
 function createInitialRegionRuntime(
@@ -407,6 +549,7 @@ function createInitialRegionRuntime(
     },
     baseCenter: { x: Math.round(metrics.width / 2), y: Math.round(metrics.height * 0.45) },
     vm: options.initialViewModel,
+    lastRender: null,
     slotPositions: new Map(),
     activeBubble: null,
     activeFriendPopover: null,
@@ -464,12 +607,12 @@ export function createRegionMapScreen(options: RegionMapScreenOptions): RegionMa
     },
   });
 
-  renderAllRegionLayers(rt);
+  syncRegionLayers(rt);
   return {
     view,
     update(nextVm) {
       rt.vm = nextVm;
-      renderAllRegionLayers(rt);
+      syncRegionLayers(rt);
     },
     tickFrame(deltaMs) {
       rt.activeBubble?.step(deltaMs);

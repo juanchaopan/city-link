@@ -24,12 +24,11 @@ import {
   type MapCameraState,
   TILE_W,
   tileToWorld,
-  type WorldPoint,
   worldToTile,
   ZOOM_TIERS,
 } from './map-camera';
 import { attachMapGestures } from './map-gesture';
-import { MAX_RAIL_SLEEPERS_PER_NEIGHBOR, MAX_RENDER_TRUNK_POINTS } from './neighbor-gray-map';
+import { drawTrunkLines, type TrunkLineRenderStyle } from './neighbor-gray-map';
 import { FULL_TERRAIN_RASTER_SIZE, rasterizeTerrain } from './terrain-raster';
 import { applySepiaGrayToPixels, toSepiaGray } from './visit-thumbnail';
 
@@ -178,12 +177,18 @@ const COLOR_THEME: VisitSceneTheme = {
   sepiaTerrain: false,
 };
 
-const TRUNK_HIGHWAY_BASE = 0x747b80;
-const TRUNK_HIGHWAY_STRIPE = 0xcad0d4;
-const TRUNK_RAIL_BASE = 0x7a6554;
-const TRUNK_RAIL_SLEEPER = 0xedeae4;
-const TRUNK_SLEEPER_DASH = 16;
-const TRUNK_SLEEPER_GAP = 20;
+const VISIT_TRUNK_LINE_STYLE: TrunkLineRenderStyle = {
+  highwayBaseColor: 0x747b80,
+  highwayBaseWidth: 42,
+  highwayCenterColor: 0xcad0d4,
+  highwayCenterWidth: 7,
+  railBaseColor: 0x7a6554,
+  railBaseWidth: 22,
+  railSleeperColor: 0xedeae4,
+  railSleeperWidth: 9,
+  sleeperDashLength: 16,
+  sleeperDashGap: 20,
+};
 
 function resolveVisitTheme(palette: VisitCityPalette, mode: VisitCityViewMode): VisitSceneTheme {
   if (mode === 'grey_trunk') return SEPIA_THEME;
@@ -381,77 +386,6 @@ function drawSnapshotNetworks(
   }
   for (const rail of snapshot.rails) {
     strokeTilePolyline(g, rail.tiles, gs, { color: theme.railColor, width: 8, cap: 'butt' });
-  }
-}
-
-function drawWorldPolyline(g: Graphics, points: readonly WorldPoint[]): void {
-  const first = points[0];
-  if (!first) return;
-  g.moveTo(first.x, first.y);
-  for (let i = 1; i < points.length; i += 1) {
-    const pt = points[i];
-    if (pt) g.lineTo(pt.x, pt.y);
-  }
-}
-
-function drawTrunkRailSleepers(
-  g: Graphics,
-  railPolylines: readonly (readonly WorldPoint[])[],
-): void {
-  let remaining = MAX_RAIL_SLEEPERS_PER_NEIGHBOR;
-  let drawn = 0;
-  const stride = TRUNK_SLEEPER_DASH + TRUNK_SLEEPER_GAP;
-  for (const pts of railPolylines) {
-    for (let i = 0; i < pts.length - 1 && remaining > 0; i += 1) {
-      const a = pts[i];
-      const b = pts[i + 1];
-      if (!a || !b) continue;
-      const dx = b.x - a.x;
-      const dy = b.y - a.y;
-      const total = Math.hypot(dx, dy);
-      if (total < 1) continue;
-      const ux = dx / total;
-      const uy = dy / total;
-      for (let dist = 0; dist < total && remaining > 0; dist += stride) {
-        const end = Math.min(total, dist + TRUNK_SLEEPER_DASH);
-        g.moveTo(a.x + ux * dist, a.y + uy * dist).lineTo(a.x + ux * end, a.y + uy * end);
-        remaining -= 1;
-        drawn += 1;
-      }
-    }
-  }
-  if (drawn > 0) {
-    g.stroke({ color: TRUNK_RAIL_SLEEPER, width: 9, cap: 'butt' });
-  }
-}
-
-/** I3a 灰色“看看”模式：仅绘高速灰线与铁路棕/白轨枕虚线，不绘普通道路与楼宇。 */
-function drawGreyTrunkLines(g: Graphics, trunkLines: readonly NeighborTrunkLine[]): void {
-  let remainingPoints = MAX_RENDER_TRUNK_POINTS;
-  const railPolylines: WorldPoint[][] = [];
-  for (const line of trunkLines) {
-    if (line.points.length < 2 || remainingPoints < 2) continue;
-    const takeCount = Math.min(line.points.length, remainingPoints);
-    remainingPoints -= takeCount;
-    const pts: WorldPoint[] = [];
-    for (let i = 0; i < takeCount; i += 1) {
-      const pt = line.points[i];
-      if (pt) pts.push(tileToWorld(pt.x + 0.5, pt.y + 0.5, 0));
-    }
-    if (pts.length < 2) continue;
-    if (line.kind === 'highway') {
-      drawWorldPolyline(g, pts);
-      g.stroke({ color: TRUNK_HIGHWAY_BASE, width: 42, cap: 'round', join: 'round' });
-      drawWorldPolyline(g, pts);
-      g.stroke({ color: TRUNK_HIGHWAY_STRIPE, width: 7, cap: 'round', join: 'round' });
-    } else {
-      drawWorldPolyline(g, pts);
-      g.stroke({ color: TRUNK_RAIL_BASE, width: 22, cap: 'butt', join: 'miter' });
-      railPolylines.push(pts);
-    }
-  }
-  if (railPolylines.length > 0) {
-    drawTrunkRailSleepers(g, railPolylines);
   }
 }
 
@@ -680,7 +614,12 @@ function buildVisitWorldScene(params: {
   if (mode === 'grey_trunk') {
     if (trunkLines && trunkLines.length > 0) {
       const trunkG = new Graphics();
-      drawGreyTrunkLines(trunkG, trunkLines);
+      drawTrunkLines(
+        trunkG,
+        trunkLines,
+        (tx, ty) => tileToWorld(tx + 0.5, ty + 0.5, 0),
+        VISIT_TRUNK_LINE_STYLE,
+      );
       worldContainer.addChild(trunkG);
     }
   } else if (visitSnapshot) {

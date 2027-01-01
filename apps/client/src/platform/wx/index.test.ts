@@ -486,6 +486,7 @@ describe('微信平台适配', () => {
         fail?: (err: { errMsg: string }) => void;
       }) => {
         if (opt.url.includes('404')) {
+          env.fs.files.set('/tmp/bad', toArrayBuffer([0x3c, 0x68, 0x74, 0x6d, 0x6c]));
           opt.success?.({ tempFilePath: '/tmp/bad', statusCode: 404 });
           return;
         }
@@ -503,7 +504,7 @@ describe('微信平台适配', () => {
     expect(platform.getLaunchInviteCode()).toBeNull();
     wxRoot.getLaunchOptionsSync = vi.fn(() => ({ query: { invite: 'Cold_123456' } }));
 
-    // 2. 同时绑定 onLifecycle 与 onReceiveInviteCode，互不干扰
+    // 2. 同时绑定 onLifecycle 与 onReceiveInviteCode，互不干扰，且平台层不过早吞码（交由上层状态机按消费去重）
     const onLifecycleShow = vi.fn();
     const unsubLifecycle = platform.onLifecycle({
       onShow: onLifecycleShow,
@@ -514,21 +515,19 @@ describe('微信平台适配', () => {
       receivedCodes.push(code);
     });
 
-    // 与冷启动同码不重复回调；onLifecycle 仍正常收到
     for (const cb of showListeners) cb({ query: { invite: 'Cold_123456' } });
     expect(onLifecycleShow).toHaveBeenCalledTimes(1);
-    expect(receivedCodes).toEqual([]);
 
-    // 新的合法码触发回调，同码再次触发去重，非法码忽略
+    // 合法码每次透传给上层，非法码忽略
     for (const cb of showListeners) cb({ query: { invite: 'Hot_998877' } });
     for (const cb of showListeners) cb({ query: { invite: 'Hot_998877' } });
     for (const cb of showListeners) cb({ query: { invite: '12' } });
-    expect(receivedCodes).toEqual(['Hot_998877']);
+    expect(receivedCodes).toEqual(['Cold_123456', 'Hot_998877', 'Hot_998877']);
 
     // 取消邀请监听不影响 onLifecycle
     unsubInvite();
     for (const cb of showListeners) cb({ query: { invite: 'AfterOff_11' } });
-    expect(receivedCodes).toEqual(['Hot_998877']);
+    expect(receivedCodes).toEqual(['Cold_123456', 'Hot_998877', 'Hot_998877']);
     expect(onLifecycleShow).toHaveBeenCalledTimes(5);
     unsubLifecycle();
     expect(showListeners.size).toBe(0);
@@ -546,12 +545,25 @@ describe('微信平台适配', () => {
       imageUrl: 'https://cdn.example.com/card.jpg',
     });
 
-    // 4. downloadTempFile：https:// 走 wx.downloadFile + 读取并清理临时文件；cloud:// 回退 downloadCloudFile
+    // 4. downloadTempFile：仅允许 https:// 走 wx.downloadFile + 读取并清理临时文件；cloud:// 回退 downloadCloudFile
     const httpBytes = await platform.downloadTempFile('https://tcb.qcloud.la/visit/1.gz');
     expect(Array.from(httpBytes)).toEqual([0x1f, 0x8b, 0xaa, 0xbb]);
     expect(env.fs.files.has('/tmp/visit-temp.gz')).toBe(false);
 
+    // 非 200 响应在 reject 前必须清理 tempFilePath 对应的临时文件
     await expect(platform.downloadTempFile('https://tcb.qcloud.la/404.gz')).rejects.toThrow('404');
+    expect(env.fs.files.has('/tmp/bad')).toBe(false);
+
+    // 明文 http:// 与非法协议必须直接拒绝，不得调用 wx.downloadFile 或 wx.cloud.downloadFile
+    const wxDownloadCallsBefore = httpDownloadFile.mock.calls.length;
+    const cloudDownloadCallsBefore = env.downloadFile.mock.calls.length;
+    await expect(platform.downloadTempFile('http://tcb.qcloud.la/visit/1.gz')).rejects.toThrow(
+      '协议',
+    );
+    await expect(platform.downloadTempFile('file:///etc/passwd')).rejects.toThrow('协议');
+    await expect(platform.downloadTempFile('visit/relative/1.gz')).rejects.toThrow('协议');
+    expect(httpDownloadFile.mock.calls.length).toBe(wxDownloadCallsBefore);
+    expect(env.downloadFile.mock.calls.length).toBe(cloudDownloadCallsBefore);
 
     env.fs.files.set('/tmp/cloud-visit.gz', toArrayBuffer([5, 6, 7]));
     env.downloadFile.mockResolvedValueOnce({

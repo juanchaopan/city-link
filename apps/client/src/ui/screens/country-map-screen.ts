@@ -58,7 +58,7 @@ export interface CountryMapScreenHandle extends ScreenView {
   update(vm: SocialMapViewModel): void;
 }
 
-interface GridBounds {
+export interface CountryGridBounds {
   readonly minX: number;
   readonly maxX: number;
   readonly minY: number;
@@ -67,7 +67,7 @@ interface GridBounds {
   readonly centerY: number;
 }
 
-function computeGridBounds(regions: readonly CountryMapRegion[]): GridBounds {
+export function computeCountryGridBounds(regions: readonly CountryMapRegion[]): CountryGridBounds {
   if (regions.length === 0) {
     return { minX: 0, maxX: 0, minY: 0, maxY: 0, centerX: 0.5, centerY: 0.5 };
   }
@@ -91,11 +91,23 @@ function computeGridBounds(regions: readonly CountryMapRegion[]): GridBounds {
   };
 }
 
+/** 将服务端 `[grid_x, grid_x + 1]` 连续格坐标投影到全国地图世界坐标系。 */
+export function projectCountryRiverPoint(
+  gx: number,
+  gy: number,
+  bounds: CountryGridBounds,
+): { readonly x: number; readonly y: number } {
+  return {
+    x: (gx - bounds.centerX) * REGION_CELL_W,
+    y: (gy - bounds.centerY) * REGION_CELL_H,
+  };
+}
+
 /** 确定性微扰网格交点，使相邻地区共享完全一致的略微有机边界，零缝隙。 */
 function gridVertexPoint(
   vx: number,
   vy: number,
-  bounds: GridBounds,
+  bounds: CountryGridBounds,
 ): { readonly x: number; readonly y: number } {
   const hash = Math.abs((vx * 73 + vy * 137 + 19) * 31) % 19;
   const jitterX = ((hash % 7) - 3) * 2.4;
@@ -108,7 +120,7 @@ function gridVertexPoint(
 
 function regionQuadPoints(
   region: CountryMapRegion,
-  bounds: GridBounds,
+  bounds: CountryGridBounds,
 ): {
   readonly tl: { readonly x: number; readonly y: number };
   readonly tr: { readonly x: number; readonly y: number };
@@ -135,7 +147,7 @@ function drawCoastalSeaPolygon(
   g: Graphics,
   region: CountryMapRegion,
   edge: EdgeDirection,
-  bounds: GridBounds,
+  bounds: CountryGridBounds,
 ): { readonly labelX: number; readonly labelY: number } {
   const q = regionQuadPoints(region, bounds);
   const seaDepth = 74;
@@ -195,7 +207,7 @@ function drawCoastalSeaPolygon(
 function drawCountryCoastalSea(
   world: Container,
   countryMap: WorldCountryMapResult,
-  bounds: GridBounds,
+  bounds: CountryGridBounds,
 ): void {
   if (!countryMap.hasCoast) return;
   const seaG = new Graphics();
@@ -225,7 +237,11 @@ function drawCountryCoastalSea(
 }
 
 /** 全国仅 1 个已开放地区时按 S1 空态在周围绘制柔和雾气遮罩。 */
-function drawSingleRegionFog(world: Container, region: CountryMapRegion, bounds: GridBounds): void {
+function drawSingleRegionFog(
+  world: Container,
+  region: CountryMapRegion,
+  bounds: CountryGridBounds,
+): void {
   const q = regionQuadPoints(region, bounds);
   const fog = new Graphics();
   fog.label = 'country-map-single-fog';
@@ -240,17 +256,15 @@ function drawSingleRegionFog(world: Container, region: CountryMapRegion, bounds:
 function drawCountryRivers(
   g: Graphics,
   riverPaths: readonly CountryMapRiverSegment[],
-  bounds: GridBounds,
+  bounds: CountryGridBounds,
 ): void {
   for (const seg of riverPaths) {
-    const sx = (seg.fromX - bounds.centerX + 0.5) * REGION_CELL_W;
-    const sy = (seg.fromY - bounds.centerY + 0.5) * REGION_CELL_H;
-    const ex = (seg.toX - bounds.centerX + 0.5) * REGION_CELL_W;
-    const ey = (seg.toY - bounds.centerY + 0.5) * REGION_CELL_H;
-    const mx = (sx + ex) / 2 + 8;
-    const my = (sy + ey) / 2 - 4;
-    g.moveTo(sx, sy)
-      .quadraticCurveTo(mx, my, ex, ey)
+    const start = projectCountryRiverPoint(seg.fromX, seg.fromY, bounds);
+    const end = projectCountryRiverPoint(seg.toX, seg.toY, bounds);
+    const mx = (start.x + end.x) / 2 + 8;
+    const my = (start.y + end.y) / 2 - 4;
+    g.moveTo(start.x, start.y)
+      .quadraticCurveTo(mx, my, end.x, end.y)
       .stroke({ color: 0x3b8ec4, width: 5, cap: 'round', join: 'round' });
   }
 }
@@ -258,7 +272,7 @@ function drawCountryRivers(
 function drawCountryGateways(
   g: Graphics,
   gateways: readonly CountryMapGateway[],
-  bounds: GridBounds,
+  bounds: CountryGridBounds,
 ): void {
   for (const gw of gateways) {
     const gx = (gw.fromGridX + gw.toGridX) / 2 + 0.5;
@@ -274,7 +288,7 @@ function drawCountryGateways(
 
 function regionQuadPolygon(
   region: CountryMapRegion,
-  bounds: GridBounds,
+  bounds: CountryGridBounds,
 ): {
   readonly polyPts: number[];
   readonly cx: number;
@@ -290,7 +304,7 @@ function regionQuadPolygon(
 
 function createRegionFillButton(
   region: CountryMapRegion,
-  bounds: GridBounds,
+  bounds: CountryGridBounds,
   onSelect: (regionId: string) => void,
 ): { readonly view: Container; readonly cx: number; readonly cy: number } {
   const { polyPts, cx, cy } = regionQuadPolygon(region, bounds);
@@ -319,7 +333,7 @@ function createRegionFillButton(
 function drawCountryRegionBorders(
   g: Graphics,
   regions: readonly CountryMapRegion[],
-  bounds: GridBounds,
+  bounds: CountryGridBounds,
 ): void {
   const ordered = [
     ...regions.filter((r) => !r.isSelfRegion),
@@ -337,7 +351,7 @@ function drawCountryRegionBorders(
 
 function createCountryRegionLabelsLayer(
   regions: readonly CountryMapRegion[],
-  bounds: GridBounds,
+  bounds: CountryGridBounds,
 ): Container {
   const layer = new Container();
   layer.label = 'country-map-region-labels';
@@ -449,12 +463,15 @@ function createCountryTopBar(
 
 function buildCountryMapWorld(
   countryMap: WorldCountryMapResult,
-  selectedRegionId: string | null,
   onSelectRegion: (regionId: string) => void,
-): Container {
+): {
+  readonly world: Container;
+  readonly calloutLayer: Container;
+  readonly regionCenters: ReadonlyMap<string, { readonly cx: number; readonly cy: number }>;
+} {
   const world = new Container();
   world.label = 'country-map-world';
-  const bounds = computeGridBounds(countryMap.regions);
+  const bounds = computeCountryGridBounds(countryMap.regions);
 
   if (countryMap.regions.length === 1 && countryMap.regions[0]) {
     drawSingleRegionFog(world, countryMap.regions[0], bounds);
@@ -487,18 +504,19 @@ function buildCountryMapWorld(
   drawCountryGateways(gatewayG, countryMap.gateways, bounds);
 
   const labelLayer = createCountryRegionLabelsLayer(countryMap.regions, bounds);
-  world.addChild(riverG, borderG, gatewayG, labelLayer);
+  const calloutLayer = new Container();
+  calloutLayer.label = 'country-map-callout-layer';
+  world.addChild(riverG, borderG, gatewayG, labelLayer, calloutLayer);
 
-  if (selectedRegionId) {
-    const selected = countryMap.regions.find((r) => r.id === selectedRegionId);
-    const pos = centers.get(selectedRegionId);
-    if (selected && pos) {
-      const callout = createRegionCallout(selected);
-      callout.position.set(Math.round(pos.cx - 20), Math.round(pos.cy - 68));
-      world.addChild(callout);
-    }
-  }
-  return world;
+  return { world, calloutLayer, regionCenters: centers };
+}
+
+interface CountryRenderSnapshot {
+  readonly countryMap: WorldCountryMapResult | null;
+  readonly countryMapLoading: boolean;
+  readonly countryMapError: string | null;
+  readonly selectedCountryRegionId: string | null;
+  readonly notice: string | null;
 }
 
 interface CountryScreenRuntime {
@@ -510,6 +528,9 @@ interface CountryScreenRuntime {
   readonly baseCenter: { readonly x: number; readonly y: number };
   readonly panZoom: PanZoomState;
   vm: SocialMapViewModel;
+  lastRender: CountryRenderSnapshot | null;
+  calloutLayer: Container | null;
+  regionCenters: ReadonlyMap<string, { readonly cx: number; readonly cy: number }>;
   asyncState: AsyncScreenStateHandle | null;
 }
 
@@ -520,11 +541,12 @@ function applyCountryMapTransform(rt: CountryScreenRuntime): void {
   world.scale.set(rt.panZoom.scale, rt.panZoom.scale);
 }
 
-function renderCountryScreenContent(rt: CountryScreenRuntime): void {
+function renderCountryMapLayer(rt: CountryScreenRuntime): void {
   rt.asyncState?.destroy();
   rt.asyncState = null;
+  rt.calloutLayer = null;
+  rt.regionCenters = new Map();
   for (const ch of rt.mapLayer.removeChildren()) ch.destroy({ children: true });
-  for (const ch of rt.noticeLayer.removeChildren()) ch.destroy({ children: true });
 
   if (!rt.vm.countryMap) {
     const phase = rt.vm.countryMapError
@@ -540,29 +562,75 @@ function renderCountryScreenContent(rt: CountryScreenRuntime): void {
     });
     rt.asyncState.view.position.set(space.l, rt.topBarBottomY + 48);
     rt.mapLayer.addChild(rt.asyncState.view);
-  } else {
-    const world = buildCountryMapWorld(
-      rt.vm.countryMap,
-      rt.vm.selectedCountryRegionId,
-      (regionId) => {
-        rt.callbacks.onSelectRegion(regionId === rt.vm.selectedCountryRegionId ? null : regionId);
-      },
-    );
-    rt.mapLayer.addChild(world);
-    applyCountryMapTransform(rt);
+    return;
   }
 
-  if (rt.vm.notice) {
-    rt.noticeLayer.addChild(
-      createDismissibleNoticeBanner({
-        message: rt.vm.notice,
-        metrics: rt.metrics,
-        topY: rt.topBarBottomY + space.s,
-        label: 'country-map-notice-banner',
-        onDismiss: rt.callbacks.onDismissNotice,
-      }),
-    );
-  }
+  const built = buildCountryMapWorld(rt.vm.countryMap, (regionId) => {
+    rt.callbacks.onSelectRegion(regionId === rt.vm.selectedCountryRegionId ? null : regionId);
+  });
+  rt.calloutLayer = built.calloutLayer;
+  rt.regionCenters = built.regionCenters;
+  rt.mapLayer.addChild(built.world);
+  applyCountryMapTransform(rt);
+}
+
+function renderCountryCalloutLayer(rt: CountryScreenRuntime): void {
+  if (!rt.calloutLayer) return;
+  for (const ch of rt.calloutLayer.removeChildren()) ch.destroy({ children: true });
+  const selectedRegionId = rt.vm.selectedCountryRegionId;
+  if (!rt.vm.countryMap || !selectedRegionId) return;
+  const selected = rt.vm.countryMap.regions.find((r) => r.id === selectedRegionId);
+  const pos = rt.regionCenters.get(selectedRegionId);
+  if (!selected || !pos) return;
+  const callout = createRegionCallout(selected);
+  callout.position.set(Math.round(pos.cx - 20), Math.round(pos.cy - 68));
+  rt.calloutLayer.addChild(callout);
+}
+
+function renderCountryNoticeLayer(rt: CountryScreenRuntime): void {
+  for (const ch of rt.noticeLayer.removeChildren()) ch.destroy({ children: true });
+  if (!rt.vm.notice) return;
+  rt.noticeLayer.addChild(
+    createDismissibleNoticeBanner({
+      message: rt.vm.notice,
+      metrics: rt.metrics,
+      topY: rt.topBarBottomY + space.s,
+      label: 'country-map-notice-banner',
+      onDismiss: rt.callbacks.onDismissNotice,
+    }),
+  );
+}
+
+function shouldRebuildCountryMap(
+  prev: CountryRenderSnapshot | null,
+  next: CountryRenderSnapshot,
+): boolean {
+  if (!prev) return true;
+  if (prev.countryMap !== next.countryMap) return true;
+  return (
+    !next.countryMap &&
+    (prev.countryMapLoading !== next.countryMapLoading ||
+      prev.countryMapError !== next.countryMapError)
+  );
+}
+
+function syncCountryScreenLayers(rt: CountryScreenRuntime): void {
+  const prev = rt.lastRender;
+  const next: CountryRenderSnapshot = {
+    countryMap: rt.vm.countryMap,
+    countryMapLoading: rt.vm.countryMapLoading,
+    countryMapError: rt.vm.countryMapError,
+    selectedCountryRegionId: rt.vm.selectedCountryRegionId,
+    notice: rt.vm.notice,
+  };
+  const needMap = shouldRebuildCountryMap(prev, next);
+  const needCallout = needMap || prev?.selectedCountryRegionId !== next.selectedCountryRegionId;
+  const needNotice = prev?.notice !== next.notice;
+
+  if (needMap) renderCountryMapLayer(rt);
+  if (needCallout) renderCountryCalloutLayer(rt);
+  if (needNotice) renderCountryNoticeLayer(rt);
+  rt.lastRender = next;
 }
 
 function createInitialCountryRuntime(
@@ -589,6 +657,9 @@ function createInitialCountryRuntime(
       maxPanY: 180,
     },
     vm: options.initialViewModel,
+    lastRender: null,
+    calloutLayer: null,
+    regionCenters: new Map(),
     asyncState: null,
   };
 }
@@ -624,12 +695,12 @@ export function createCountryMapScreen(options: CountryMapScreenOptions): Countr
     },
   });
 
-  renderCountryScreenContent(rt);
+  syncCountryScreenLayers(rt);
   return {
     view,
     update(nextVm) {
       rt.vm = nextVm;
-      renderCountryScreenContent(rt);
+      syncCountryScreenLayers(rt);
     },
     tickFrame(deltaMs) {
       rt.asyncState?.step(deltaMs);

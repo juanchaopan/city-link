@@ -1397,7 +1397,7 @@ function attachCitySocialMapFlow(
     metrics,
     controller: rt.socialMapController,
     isOnline: () => resolveConnectionStatus(rt.state) === 'online',
-    now: actions.now,
+    now: () => rt.state.clockNowMs ?? (actions.now?.() ?? Date.now()) + rt.state.serverTimeOffsetMs,
     instant: actions.frozenSim,
     onOpenStateChanged: (open) => {
       if (open) {

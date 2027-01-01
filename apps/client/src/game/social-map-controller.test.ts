@@ -606,7 +606,7 @@ describe('SocialMapController 好友状态同步、LRU 缓存与参观模式', (
     expect(ctrl.getViewModel().activeView).toBe('region');
     expect(ctrl.getViewModel().visit).toBeNull();
 
-    // 4. 从主城进入参观，关闭回到 none（主城）
+    // 4. 从主城进入参观遇 FORBIDDEN -> 立即回退到 none、清空 visit 并展示轻提示
     vi.mocked(client.visitCity).mockRejectedValueOnce(
       new GameClientError({
         kind: 'server',
@@ -617,8 +617,179 @@ describe('SocialMapController 好友状态同步、LRU 缓存与参观模式', (
     );
     const forbidden = await ctrl.openVisit('c-stranger', 'full', 'city');
     expect(forbidden).toMatchObject({ ok: false, reason: 'forbidden' });
-    ctrl.closeVisit();
     expect(ctrl.getViewModel().activeView).toBe('none');
+    expect(ctrl.getViewModel().visit).toBeNull();
+    expect(ctrl.getViewModel().notice).toBe('暂无权参观该城市');
+
+    // 5. 从地区图进入参观遇 NOT_FOUND -> 回退 region、清空 visit、清理缓存与好友条目并刷新好友列表
+    await ctrl.openRegionMap();
+    await ctrl.loadFriendCityPreview('c-friend-cur', 'full', 7);
+    expect(ctrl.getCachedFriendCityPreview('c-friend-cur', 7)).not.toBeNull();
+    const listCallsBefore = vi.mocked(client.listFriends).mock.calls.length;
+    const listDeferred: {
+      resolve?: (res: { serverTime: number; friends: FriendSummary[] }) => void;
+    } = {};
+    vi.mocked(client.listFriends).mockImplementationOnce(
+      () =>
+        new Promise<{ serverTime: number; friends: FriendSummary[] }>((resolve) => {
+          listDeferred.resolve = resolve;
+        }),
+    );
+    vi.mocked(client.visitCity).mockRejectedValueOnce(
+      new GameClientError({
+        kind: 'server',
+        code: 'NOT_FOUND',
+        requestId: 'r-404',
+        message: 'NOT_FOUND',
+      }),
+    );
+    const notFound = await ctrl.openVisit('c-friend-cur', 'full', 'region');
+    expect(notFound).toMatchObject({ ok: false, reason: 'not_found' });
+    expect(ctrl.getViewModel().activeView).toBe('region');
+    expect(ctrl.getViewModel().visit).toBeNull();
+    expect(ctrl.getViewModel().notice).toBe('该城市已结束或暂不可访问');
+    expect(ctrl.getViewModel().friends[0]?.currentCity).toBeUndefined();
+    expect(ctrl.getViewModel().regionMap?.friends[0]?.currentCity).toBeUndefined();
+    expect(ctrl.getCachedFriendCityPreview('c-friend-cur', 7)).toBeNull();
+    expect(vi.mocked(client.listFriends).mock.calls.length).toBe(listCallsBefore + 1);
+    const updatedFriend = makeFriend();
+    delete updatedFriend.currentCity;
+    listDeferred.resolve?.({ serverTime: BASE_TIME, friends: [updatedFriend] });
+    await Promise.resolve();
+    expect(ctrl.getViewModel().friends[0]?.currentCity).toBeUndefined();
+
+    // 6. fetchFriendCityPreview 遇 NOT_FOUND 按 full / history 区分文案
+    vi.mocked(client.visitCity).mockRejectedValueOnce(
+      new GameClientError({
+        kind: 'server',
+        code: 'NOT_FOUND',
+        requestId: 'r-404-full',
+        message: 'NOT_FOUND',
+      }),
+    );
+    await ctrl.loadFriendCityPreview('c-ended-full', 'full', 1);
+    expect(ctrl.getViewModel().notice).toBe('该城市已结束或暂不可访问');
+
+    vi.mocked(client.visitCity).mockRejectedValueOnce(
+      new GameClientError({
+        kind: 'server',
+        code: 'NOT_FOUND',
+        requestId: 'r-404-hist',
+        message: 'NOT_FOUND',
+      }),
+    );
+    await ctrl.loadFriendCityPreview('c-friend-hist', 'history', 4);
+    expect(ctrl.getViewModel().notice).toBe('该历史城市已被删除');
+    ctrl.dispose();
+  });
+
+  it('reset / closeMap / 断网早退与代次隔离：在途旧请求绝不回写缓存或状态，刷新地区图同步清理失效选中态', async () => {
+    const deferred: {
+      listFriends?: (res: { serverTime: number; friends: FriendSummary[] }) => void;
+      visitPreview?: (res: CityVisitResult) => void;
+      regionSlow?: (res: WorldRegionMapResult) => void;
+      offlineRace?: (res: WorldRegionMapResult) => void;
+    } = {};
+    let online = true;
+
+    const client = makeMockSocialClient({
+      listFriends: vi.fn(
+        () =>
+          new Promise<{ serverTime: number; friends: FriendSummary[] }>((resolve) => {
+            deferred.listFriends = resolve;
+          }),
+      ),
+      visitCity: vi.fn(
+        () =>
+          new Promise<CityVisitResult>((resolve) => {
+            deferred.visitPreview = resolve;
+          }),
+      ),
+      getRegionMap: vi
+        .fn()
+        .mockResolvedValueOnce(makeRegionMap())
+        .mockImplementationOnce(
+          () =>
+            new Promise<WorldRegionMapResult>((resolve) => {
+              deferred.regionSlow = resolve;
+            }),
+        ),
+    });
+
+    const ctrl = createSocialMapController({ client, getIsOnline: () => online });
+    await ctrl.openRegionMap();
+
+    // 1. 发起在途 refreshFriends 与 loadFriendCityPreview，期间 reset() -> 旧请求晚到绝不回写
+    const friendsPending = ctrl.refreshFriends();
+    const previewPending = ctrl.loadFriendCityPreview('c-stale', 'full', 3);
+    ctrl.reset();
+
+    deferred.listFriends?.({ serverTime: BASE_TIME, friends: [makeFriend()] });
+    deferred.visitPreview?.(makeVisitResult({ cityId: 'c-stale', syncSeq: 3 }));
+    await expect(friendsPending).resolves.toBe(false);
+    await previewPending;
+    expect(ctrl.getViewModel().friends).toEqual([]);
+    expect(ctrl.getViewModel().friendPreviews).toEqual({});
+    expect(ctrl.getCachedFriendCityPreview('c-stale', 3)).toBeNull();
+
+    // 2. 在途 getRegionMap 遇到 closeMap() -> 晚到响应被 regionRequestGen 丢弃
+    const slowRegionPromise = ctrl.openRegionMap();
+    ctrl.closeMap();
+    deferred.regionSlow?.(makeRegionMap());
+    await expect(slowRegionPromise).resolves.toBe(false);
+    expect(ctrl.getViewModel().activeView).toBe('none');
+    expect(ctrl.getViewModel().regionMap).toBeNull();
+
+    // 3. 刷新地区图后，若当前选中城市/留位已消失则清理 selection；仍存在则更新为最新数据
+    vi.mocked(client.getRegionMap)
+      .mockResolvedValueOnce(makeRegionMap())
+      .mockImplementationOnce(
+        () =>
+          new Promise<WorldRegionMapResult>((resolve) => {
+            deferred.offlineRace = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(
+        makeRegionMap({
+          slots: makeRegionMap().slots.map((s) =>
+            s.slotId === 'c_1_1_3' ? { ...s, city: undefined } : s,
+          ),
+        }),
+      );
+
+    await ctrl.openRegionMap();
+    ctrl.selectRegionCity('c_1_1_3');
+    expect(ctrl.getViewModel().selection.kind).toBe('city');
+
+    // 离线早退同样递增 regionRequestGen，使此前在途请求失效
+    const racingRefresh = ctrl.refreshRegionMap();
+    online = false;
+    await expect(ctrl.refreshRegionMap()).resolves.toBe(false);
+    online = true;
+    deferred.offlineRace?.(makeRegionMap());
+    await expect(racingRefresh).resolves.toBe(false);
+
+    // 再次刷新：c_1_1_3 城市已消失 -> selection 自动清空为 none
+    await expect(ctrl.refreshRegionMap()).resolves.toBe(true);
+    expect(ctrl.getViewModel().selection).toEqual({ kind: 'none' });
+
+    // 4. inFlightPreviews 按 cityId:mode 隔离，同城 full 与 history 并发不互相串用
+    const visitDeferreds: ((res: CityVisitResult) => void)[] = [];
+    vi.mocked(client.visitCity).mockImplementation(
+      () =>
+        new Promise<CityVisitResult>((resolve) => {
+          visitDeferreds.push(resolve);
+        }),
+    );
+    const fullP = ctrl.loadFriendCityPreview('c-same', 'full', 1);
+    const histP = ctrl.loadFriendCityPreview('c-same', 'history', 1);
+    expect(visitDeferreds).toHaveLength(2);
+    visitDeferreds[0]?.(makeVisitResult({ cityId: 'c-same', mode: 'full', syncSeq: 1 }));
+    visitDeferreds[1]?.(makeVisitResult({ cityId: 'c-same', mode: 'history', syncSeq: 1 }));
+    const [fullRes, histRes] = await Promise.all([fullP, histP]);
+    expect(fullRes.mode).toBe('full');
+    expect(histRes.mode).toBe('history');
+
     ctrl.dispose();
   });
 });
@@ -743,7 +914,8 @@ describe('协议 v15 客户端控制器与内存服务端端到端闭环', () =>
         message: '已向青川主城发送好友申请',
       },
     });
-    expect(afterHot.screen === 'city' ? afterHot.sessionId : null).not.toBe(oldSessionId);
+    // 热切前台走 hotInviteOnly: true，不旋转 sessionId，避免与 handleShow / city.sync 竞态
+    expect(afterHot.screen === 'city' ? afterHot.sessionId : null).toBe(oldSessionId);
 
     // 用同步控制器提交变更：绝不报 SESSION_EXPIRED
     const syncC = flowC.getSyncController();

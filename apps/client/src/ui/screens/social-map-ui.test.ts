@@ -1,5 +1,6 @@
 import type {
   CityVisitResult,
+  CountryMapRegion,
   FriendRelationStatus,
   FriendSummary,
   RegionMapSlot,
@@ -9,8 +10,9 @@ import type {
 import { createGoldenTestTerrain, SIM_MAP_SIZE } from '@city-link/sim';
 import type { TerrainData } from '@city-link/terrain/codec';
 import type { ButtonContainer } from '@pixi/ui';
+import type { FederatedPointerEvent } from 'pixi.js';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import type { MailViewModel } from '../../game/mail-controller';
+import type { MailController, MailViewModel } from '../../game/mail-controller';
 import type { NeighborMapEntry } from '../../game/neighbor-loader';
 import { createSocialMapController } from '../../game/social-map-controller';
 import type {
@@ -25,7 +27,11 @@ import { createRootView } from '../root-view';
 import { collectTexts, findByLabel, installMockCanvasAdapter, pressButton } from '../test-helpers';
 import { createCityOverlayHost } from './city-overlays';
 import { createCityScreen } from './city-screen';
-import { createCountryMapScreen } from './country-map-screen';
+import {
+  computeCountryGridBounds,
+  createCountryMapScreen,
+  projectCountryRiverPoint,
+} from './country-map-screen';
 import { createMailScreenContent } from './mail-screen';
 import { createNamingScreen } from './naming-screen';
 import { createRegionMapScreen } from './region-map-screen';
@@ -611,6 +617,83 @@ describe('I1 / I1b 地区地图界面与交互', () => {
     expect(onOpenVisit).toHaveBeenCalledWith('c-nanwan', 'history');
     friendScreen.destroy();
   });
+
+  it('底部好友栏与好友缩略图浮层支持横向拖拽改变 track.x，拖动松手不误触选中且局部更新保留底栏实例', () => {
+    const baseHistory = SAMPLE_FRIEND.historyCities[0];
+    if (!baseHistory) throw new Error('missing sample history city');
+    const manyFriends: FriendSummary[] = Array.from({ length: 8 }, (_, idx) => ({
+      ...SAMPLE_FRIEND,
+      playerId: `p-f-${String(idx)}`,
+      nickname: `友${String(idx)}`,
+      avatarId: (idx % 12) + 1,
+      historyCities: Array.from({ length: 4 }, (_, hIdx) => ({
+        ...baseHistory,
+        cityId: `c-hist-${String(idx)}-${String(hIdx)}`,
+        name: `旧城${String(hIdx)}`,
+      })),
+    }));
+    const onSelectFriend = vi.fn();
+    const onOpenVisit = vi.fn();
+    const initialVm = makeSocialVm({
+      friends: manyFriends,
+      regionMap: makeRegionMap({ friends: manyFriends }),
+      selection: { kind: 'friend', playerId: 'p-f-0' },
+    });
+    const screen = createRegionMapScreen({
+      metrics: METRICS,
+      initialViewModel: initialVm,
+      isOnline: () => true,
+      callbacks: { ...baseCallbacks, onSelectFriend, onOpenVisit },
+      now: () => NOW_MS,
+      instant: true,
+    });
+
+    // 1. 底部好友栏拖动超过 6px 更新 track.x，拖动后触发头像 onPress 不误选
+    const stripVp = findByLabel(screen.view, 'region-friends-strip-viewport');
+    const stripTrack = findByLabel(screen.view, 'region-friends-strip-track');
+    const avatarBtn = findByLabel(
+      screen.view,
+      'region-friend-avatar-p-f-1',
+    ) as ButtonContainer | null;
+    if (!stripVp || !stripTrack) throw new Error('missing friend strip nodes');
+    const mkEvt = (x: number) =>
+      ({ global: { x, y: 780 }, stopPropagation: vi.fn() }) as unknown as FederatedPointerEvent;
+    stripVp.emit('pointerdown', mkEvt(200));
+    stripVp.emit('globalpointermove', mkEvt(140));
+    stripVp.emit('pointerup', mkEvt(140));
+    expect(stripTrack.x).toBe(-60);
+    pressButton(avatarBtn);
+    expect(onSelectFriend).not.toHaveBeenCalled();
+
+    // 轻点（未拖动）正常触发选中
+    stripVp.emit('pointerdown', mkEvt(200));
+    stripVp.emit('pointerup', mkEvt(200));
+    pressButton(avatarBtn);
+    expect(onSelectFriend).toHaveBeenCalledWith('p-f-1');
+
+    // 2. 好友城市缩略图卡片浮层同样支持横向拖拽且拖动后不误触发参观
+    const cardsVp = findByLabel(screen.view, 'friend-cards-viewport');
+    const cardsTrack = findByLabel(screen.view, 'friend-cards-track');
+    const cardBtn = findByLabel(
+      screen.view,
+      'friend-city-card-c-beiling',
+    ) as ButtonContainer | null;
+    if (!cardsVp || !cardsTrack) throw new Error('missing friend card nodes');
+    cardsVp.emit('pointerdown', mkEvt(240));
+    cardsVp.emit('globalpointermove', mkEvt(180));
+    cardsVp.emit('pointerup', mkEvt(180));
+    expect(cardsTrack.x).toBe(-60);
+    pressButton(cardBtn);
+    expect(onOpenVisit).not.toHaveBeenCalled();
+
+    // 3. 仅更新 notice 时不重建 bottomLayer 与 mapLayer（保留当前好友栏滚动位置）
+    const worldBefore = findByLabel(screen.view, 'region-map-world');
+    screen.update({ ...initialVm, notice: '测试轻提示' });
+    expect(findByLabel(screen.view, 'region-friends-strip-track')).toBe(stripTrack);
+    expect(stripTrack.x).toBe(-60);
+    expect(findByLabel(screen.view, 'region-map-world')).toBe(worldBefore);
+    screen.destroy();
+  });
 });
 
 describe('I2 全国地图整屏', () => {
@@ -688,18 +771,87 @@ describe('I2 全国地图整屏', () => {
       const bordersIdx = layerIndex('country-map-borders');
       const gatewaysIdx = layerIndex('country-map-gateways');
       const labelsIdx = layerIndex('country-map-region-labels');
-      const calloutIdx = layerIndex('country-region-callout');
+      const calloutLayerIdx = layerIndex('country-map-callout-layer');
       expect(seaIdx).toBeGreaterThanOrEqual(0);
       expect(seaIdx).toBeLessThan(fillsIdx);
       expect(fillsIdx).toBeLessThan(riversIdx);
       expect(riversIdx).toBeLessThan(bordersIdx);
       expect(bordersIdx).toBeLessThan(gatewaysIdx);
       expect(gatewaysIdx).toBeLessThan(labelsIdx);
-      expect(labelsIdx).toBeLessThan(calloutIdx);
+      expect(labelsIdx).toBeLessThan(calloutLayerIdx);
     }
 
+    // 切换 selectedCountryRegionId / notice 时不重建 country-map-world，仅局部更新小签层或提示层
+    const worldBefore = findByLabel(screen.view, 'country-map-world');
+    screen.update(
+      makeSocialVm({
+        activeView: 'country',
+        countryMap: sampleCountry,
+        selectedCountryRegionId: 'r-1',
+        notice: '测试全国提示',
+      }),
+    );
+    expect(findByLabel(screen.view, 'country-map-world')).toBe(worldBefore);
+    const updatedCallout = findByLabel(screen.view, 'country-region-callout');
+    expect(updatedCallout ? collectTexts(updatedCallout) : []).toContain('临江地区');
+    expect(findByLabel(screen.view, 'country-map-notice-banner')).not.toBeNull();
+
     pressButton(findByLabel(screen.view, 'country-region-r-2') as ButtonContainer | null);
-    expect(onSelectRegion).toHaveBeenCalledWith(null);
+    expect(onSelectRegion).toHaveBeenCalledWith('r-2');
+    screen.destroy();
+  });
+
+  it('I2 riverPaths 与服务端 [grid_x, grid_x + 1] 连续格坐标严格对齐，单地区内 [0.125, 0.875] 河段完全落在 [-56,+56]×[-61,+61] 内', () => {
+    const singleRegion: CountryMapRegion = {
+      id: 'r-only',
+      seq: 1,
+      name: '临江地区',
+      climate: 'temperate',
+      gridX: 0,
+      gridY: 0,
+      cityCount: 4,
+      isSelfRegion: true,
+      coastalEdges: [],
+    };
+    const bounds = computeCountryGridBounds([singleRegion]);
+    const pMin = projectCountryRiverPoint(0.125, 0.125, bounds);
+    const pMax = projectCountryRiverPoint(0.875, 0.875, bounds);
+    expect(pMin.x).toBeGreaterThanOrEqual(-56);
+    expect(pMin.x).toBeLessThanOrEqual(56);
+    expect(pMax.x).toBeGreaterThanOrEqual(-56);
+    expect(pMax.x).toBeLessThanOrEqual(56);
+    expect(pMin.y).toBeGreaterThanOrEqual(-61);
+    expect(pMin.y).toBeLessThanOrEqual(61);
+    expect(pMax.y).toBeGreaterThanOrEqual(-61);
+    expect(pMax.y).toBeLessThanOrEqual(61);
+    expect(pMin.x).toBe(-42);
+    expect(pMax.x).toBe(42);
+
+    const screen = createCountryMapScreen({
+      metrics: METRICS,
+      initialViewModel: makeSocialVm({
+        activeView: 'country',
+        countryMap: {
+          serverTime: NOW_MS,
+          country: { id: 'co-1', seq: 1, name: '华夏国' },
+          regions: [singleRegion],
+          gateways: [],
+          riverPaths: [
+            { fromX: 0.125, fromY: 0.125, toX: 0.875, toY: 0.875 },
+            { fromX: 0.875, fromY: 0.125, toX: 0.875, toY: 0.875 },
+          ],
+          hasCoast: false,
+        },
+      }),
+      callbacks: { onBack: vi.fn(), onRetry: vi.fn(), onSelectRegion: vi.fn() },
+    });
+    const riverG = findByLabel(screen.view, 'country-map-rivers');
+    expect(riverG).not.toBeNull();
+    const localBounds = riverG?.getLocalBounds();
+    expect(localBounds?.minX).toBeGreaterThanOrEqual(-56);
+    expect(localBounds?.maxX).toBeLessThanOrEqual(56);
+    expect(localBounds?.minY).toBeGreaterThanOrEqual(-61);
+    expect(localBounds?.maxY).toBeLessThanOrEqual(61);
     screen.destroy();
   });
 
@@ -1019,32 +1171,118 @@ describe('G4b 邻居气泡、H1 好友申请与主城地区按钮全链路接线
     ) as ButtonContainer | null;
     expect(acceptOff?.enabled).toBe(false);
     expect(findByLabel(mail.view, 'mail-friend-offline-friend_req_p2_p1')).not.toBeNull();
+
+    // 在途审批 friendActionInFlightIds 命中 requesterPlayerId -> 同意/拒绝均进入 S4 禁用等待态
+    mail.update({ ...vm, isOffline: false }, NOW_MS, null, ['p-2']);
+    const acceptBusy = findByLabel(
+      mail.view,
+      'mail-friend-accept-friend_req_p2_p1',
+    ) as ButtonContainer | null;
+    const rejectBusy = findByLabel(
+      mail.view,
+      'mail-friend-reject-friend_req_p2_p1',
+    ) as ButtonContainer | null;
+    expect(acceptBusy?.enabled).toBe(false);
+    expect(rejectBusy?.enabled).toBe(false);
+    expect(findByLabel(mail.view, 'mail-friend-offline-friend_req_p2_p1')).toBeNull();
     mail.destroy();
   });
 
-  it('B1 主城点底栏“地区”按钮通过 SocialMapController 挂载 I1 地区地图整屏', async () => {
+  it('B1 主城点底栏“地区”按钮透传服务端对齐时钟；H1 审批好友申请在途展示 S4 且不再重复触发 mail.list', async () => {
+    const respondDeferred: {
+      resolve?: (res: {
+        serverTime: number;
+        friendStatus: 'accepted';
+        mailVersion: number;
+      }) => void;
+    } = {};
     const mockClient: SocialMapClient = {
       getRegionMap: vi.fn().mockResolvedValue(makeRegionMap()),
       getCountryMap: vi.fn(),
       createInvite: vi.fn(),
       requestFriend: vi.fn(),
-      respondFriend: vi.fn(),
-      listFriends: vi.fn(),
+      respondFriend: vi.fn(
+        () =>
+          new Promise<{ serverTime: number; friendStatus: 'accepted'; mailVersion: number }>(
+            (resolve) => {
+              respondDeferred.resolve = resolve;
+            },
+          ),
+      ),
+      listFriends: vi.fn().mockResolvedValue({ serverTime: NOW_MS, friends: [] }),
       visitCity: vi.fn(),
       downloadTerrain: vi.fn(),
       evictTerrainCache: vi.fn(),
     };
+    const observeMailVersion = vi.fn<(ver: number) => Promise<void>>(() => Promise.resolve());
+    const refreshMails = vi.fn(() => Promise.resolve());
+    const friendMailVm: MailViewModel = {
+      pendingItems: [
+        {
+          id: 'friend_req_p2_p1',
+          source: 'server',
+          kind: 'friend_request',
+          payload: {
+            requesterPlayerId: 'p-2',
+            avatarId: 5,
+            nickname: '鹿鸣',
+            cityName: '鹿鸣镇',
+            title: '鹿鸣 请求加你为好友',
+          },
+          createdAt: NOW_MS - 3_600_000,
+          readAt: null,
+          resolvedAt: null,
+          expiresAt: null,
+          isResolved: false,
+          isClaimed: false,
+          isClaiming: false,
+        },
+      ],
+      noticeItems: [],
+      pendingCount: 1,
+      unreadNoticeCount: 0,
+      isLoading: false,
+      claimingMailIds: [],
+      isOffline: false,
+      mailVersion: 1,
+      errorMessage: null,
+    };
+    const mailStore = createStore(friendMailVm);
+    const mockMailCtrl = {
+      store: mailStore,
+      getMailViewModel: () => mailStore.get(),
+      openMailbox: vi.fn(() => Promise.resolve()),
+      refreshMails,
+      observeMailVersion,
+      claimLevelReward: vi.fn(),
+      markNoticeRead: vi.fn(),
+      applyExternalMailUpdate: vi.fn(),
+      notifyOnline: vi.fn(),
+      syncLocalState: vi.fn(),
+      dispose: vi.fn(),
+    } as unknown as MailController;
+
     const socialCtrl = createSocialMapController({
       client: mockClient,
       getIsOnline: () => true,
       now: () => NOW_MS,
+      onMailVersionUpdated: (ver) => {
+        void observeMailVersion(ver);
+      },
     });
-    const city = createCityScreen(METRICS, makeCityState(), {
-      ...makeNoopFlowActions(),
-      socialMapController: socialCtrl,
-      frozenSim: true,
-      now: () => NOW_MS,
-    });
+    // 设备本地时钟落后服务端 5 天（serverTimeOffsetMs = +5 天），验证社交地图仍按服务端时间判定保护期嫩芽已过
+    const deviceSkewMs = 5 * DAY_MS;
+    const city = createCityScreen(
+      METRICS,
+      makeCityState({ clockNowMs: undefined, serverTimeOffsetMs: deviceSkewMs }),
+      {
+        ...makeNoopFlowActions(),
+        socialMapController: socialCtrl,
+        mailController: mockMailCtrl,
+        frozenSim: true,
+        now: () => NOW_MS,
+      },
+    );
 
     pressButton(findByLabel(city.view, 'city-dock-region') as ButtonContainer | null);
     await Promise.resolve();
@@ -1052,6 +1290,31 @@ describe('G4b 邻居气泡、H1 好友申请与主城地区按钮全链路接线
 
     expect(mockClient.getRegionMap).toHaveBeenCalledTimes(1);
     expect(findByLabel(city.view, 'region-map-screen')).not.toBeNull();
+    // 云港市 protectedUntil = NOW_MS + 2 天，按对齐后的服务端时间 NOW_MS + 5 天已过保护期，不应显示嫩芽
+    expect(findByLabel(city.view, 'region-city-sprout-s_2_0')).toBeNull();
+    socialCtrl.closeMap();
+
+    // 打开 H1 站内信并点击同意好友申请：在途立即禁用按钮（S4），完成后仅由 onMailVersionUpdated 驱动单次 observeMailVersion，不额外调用 refreshMails
+    city.openMailScreen('pending');
+    const acceptBtn = findByLabel(
+      city.view,
+      'mail-friend-accept-friend_req_p2_p1',
+    ) as ButtonContainer | null;
+    expect(acceptBtn?.enabled).toBe(true);
+    pressButton(acceptBtn);
+    const acceptWhileInFlight = findByLabel(
+      city.view,
+      'mail-friend-accept-friend_req_p2_p1',
+    ) as ButtonContainer | null;
+    expect(acceptWhileInFlight?.enabled).toBe(false);
+
+    respondDeferred.resolve?.({ serverTime: NOW_MS, friendStatus: 'accepted', mailVersion: 9 });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(observeMailVersion).toHaveBeenCalledTimes(1);
+    expect(observeMailVersion).toHaveBeenCalledWith(9);
+    expect(refreshMails).not.toHaveBeenCalled();
+
     city.destroy();
     socialCtrl.dispose();
   });

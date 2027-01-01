@@ -50,6 +50,11 @@ export interface MailScreenCallbacks {
   readonly onRetry: () => void;
 }
 
+export interface MailScreenExtraState {
+  readonly doubleRewardTouchpoint?: AdTouchpointSnapshot | null;
+  readonly friendActionInFlightIds?: readonly string[];
+}
+
 export interface MailScreenHandle {
   readonly view: Container;
   setActiveTab(tab: MailTabId): void;
@@ -58,6 +63,7 @@ export interface MailScreenHandle {
     vm: MailViewModel,
     nowMs?: number,
     doubleRewardTouchpoint?: AdTouchpointSnapshot | null,
+    friendActionInFlightIds?: readonly string[],
   ): void;
   destroy(): void;
 }
@@ -379,15 +385,26 @@ function resolveFriendRequestDisplay(
   return { title, subtitle: metaParts.join(' · '), avatarId };
 }
 
+function readFriendRequesterId(payload: Record<string, unknown>): string | undefined {
+  return readPayloadText(payload, 'requesterPlayerId') ?? readPayloadText(payload, 'fromPlayerId');
+}
+
 function appendFriendRequestButtons(
   card: Container,
   item: PendingMailViewItem,
   width: number,
-  options: { readonly isOffline: boolean; readonly callbacks: MailScreenCallbacks },
+  options: {
+    readonly isOffline: boolean;
+    readonly friendActionInFlightIds: ReadonlySet<string>;
+    readonly callbacks: MailScreenCallbacks;
+  },
 ): void {
-  const { isOffline, callbacks } = options;
+  const { isOffline, friendActionInFlightIds, callbacks } = options;
   const btnW = 54;
-  const disabled = isOffline || item.isClaiming;
+  const requesterId = readFriendRequesterId(item.payload);
+  const inFlight =
+    item.isClaiming || (requesterId !== undefined && friendActionInFlightIds.has(requesterId));
+  const disabled = isOffline || inFlight;
   const btnY = Math.round((PENDING_CARD_HEIGHT - size.minTouch) / 2);
 
   const acceptBtn = createActionButton({
@@ -396,7 +413,7 @@ function appendFriendRequestButtons(
     width: btnW,
     height: size.minTouch,
     disabled,
-    loading: item.isClaiming,
+    loading: inFlight,
     fontSize: fontSize.caption,
     onPress: () => {
       callbacks.onRespondFriendRequest(item, true);
@@ -436,10 +453,11 @@ function createFriendRequestCard(
   options: {
     readonly isOffline: boolean;
     readonly nowMs: number;
+    readonly friendActionInFlightIds: ReadonlySet<string>;
     readonly callbacks: MailScreenCallbacks;
   },
 ): Container {
-  const { isOffline, nowMs, callbacks } = options;
+  const { isOffline, nowMs, friendActionInFlightIds, callbacks } = options;
   const card = new Container();
   card.label = `mail-pending-card-${item.id}`;
   card.addChild(drawCardFrame(width, PENDING_CARD_HEIGHT, item.isResolved));
@@ -466,7 +484,11 @@ function createFriendRequestCard(
   card.addChild(title, sub);
 
   if (!item.isResolved) {
-    appendFriendRequestButtons(card, item, width, { isOffline, callbacks });
+    appendFriendRequestButtons(card, item, width, {
+      isOffline,
+      friendActionInFlightIds,
+      callbacks,
+    });
   }
   return card;
 }
@@ -694,6 +716,7 @@ interface MailRenderState {
   vm: MailViewModel;
   nowMs: number;
   doubleRewardTouchpoint: AdTouchpointSnapshot | null;
+  friendActionInFlightIds: ReadonlySet<string>;
   readonly expandedAnnouncements: Set<string>;
   readonly scroll: { y: number; maxScroll: number; dragging: boolean; lastY: number };
 }
@@ -763,7 +786,7 @@ function populatePendingTrack(
   innerW: number,
   callbacks: MailScreenCallbacks,
 ): number {
-  const { vm, nowMs, doubleRewardTouchpoint } = st;
+  const { vm, nowMs, doubleRewardTouchpoint, friendActionInFlightIds } = st;
   if (vm.pendingItems.length === 0) {
     const stateNode = createErrorOrLoadingView(vm, innerW, callbacks.onRetry);
     listTrack.addChild(
@@ -782,7 +805,12 @@ function populatePendingTrack(
           })
         : item.kind === 'border_stub'
           ? createBorderStubCard(item, innerW, nowMs, callbacks)
-          : createFriendRequestCard(item, innerW, { isOffline: vm.isOffline, nowMs, callbacks });
+          : createFriendRequestCard(item, innerW, {
+              isOffline: vm.isOffline,
+              nowMs,
+              friendActionInFlightIds,
+              callbacks,
+            });
     card.position.set(0, y);
     listTrack.addChild(card);
     y += PENDING_CARD_HEIGHT + CARD_GAP;
@@ -889,7 +917,7 @@ export function createMailScreenContent(
   initialVm: MailViewModel,
   callbacks: MailScreenCallbacks,
   initialNowMs?: number,
-  initialDoubleRewardTouchpoint?: AdTouchpointSnapshot | null,
+  initialExtra?: MailScreenExtraState,
 ): MailScreenHandle {
   const { view, pad, innerW, tabW, listH, tabRow, listViewport, listTrack } =
     createMailListSkeleton(metrics);
@@ -897,7 +925,8 @@ export function createMailScreenContent(
     activeTab: 'pending',
     vm: initialVm,
     nowMs: initialNowMs ?? Date.now(),
-    doubleRewardTouchpoint: initialDoubleRewardTouchpoint ?? null,
+    doubleRewardTouchpoint: initialExtra?.doubleRewardTouchpoint ?? null,
+    friendActionInFlightIds: new Set(initialExtra?.friendActionInFlightIds ?? []),
     expandedAnnouncements: new Set<string>(),
     scroll: { y: 0, maxScroll: 0, dragging: false, lastY: 0 },
   };
@@ -927,11 +956,14 @@ export function createMailScreenContent(
     view,
     setActiveTab: switchTab,
     getActiveTab: () => st.activeTab,
-    update(vm, nowMs, doubleRewardTouchpoint) {
+    update(vm, nowMs, doubleRewardTouchpoint, friendActionInFlightIds) {
       st.vm = vm;
       if (nowMs !== undefined) st.nowMs = nowMs;
       if (doubleRewardTouchpoint !== undefined) {
         st.doubleRewardTouchpoint = doubleRewardTouchpoint;
+      }
+      if (friendActionInFlightIds !== undefined) {
+        st.friendActionInFlightIds = new Set(friendActionInFlightIds);
       }
       render();
     },

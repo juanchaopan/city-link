@@ -132,6 +132,10 @@ export class GameClientError extends Error {
   }
 }
 
+export interface EnterOptions {
+  readonly hotInviteOnly?: boolean;
+}
+
 export interface ResumeSessionParams {
   cityId: string;
   sessionId?: string;
@@ -160,7 +164,7 @@ export type VisitCityInput = Omit<CityVisitRequest, 'action' | 'protocolVersion'
 
 export interface GameClient {
   ping(): Promise<PingResult>;
-  enter(configVersion?: number, inviteCode?: string): Promise<EnterResult>;
+  enter(configVersion?: number, inviteCode?: string, options?: EnterOptions): Promise<EnterResult>;
   agreePrivacy(version: number): Promise<PrivacyAgreeResult>;
   previewSlot(): Promise<SlotPreviewResult>;
   selectSlot(slotId: string): Promise<SlotSelectResult>;
@@ -325,12 +329,17 @@ async function sendRequest<T>(
   return parsed.data;
 }
 
-function buildEnterRequest(configVersion?: number, inviteCode?: string): GameRequest {
+function buildEnterRequest(
+  configVersion?: number,
+  inviteCode?: string,
+  options?: EnterOptions,
+): GameRequest {
   return {
     action: 'enter',
     protocolVersion: PROTOCOL_VERSION,
     ...(configVersion !== undefined ? { configVersion } : {}),
     ...(inviteCode !== undefined ? { inviteCode } : {}),
+    ...(options?.hotInviteOnly === true ? { hotInviteOnly: true } : {}),
   };
 }
 
@@ -586,8 +595,8 @@ function createCoreCityMethods(
 > {
   return {
     ping: () => call({ action: 'ping', protocolVersion: PROTOCOL_VERSION }, pingResultSchema),
-    enter: (configVersion, inviteCode) =>
-      call(buildEnterRequest(configVersion, inviteCode), enterResultSchema),
+    enter: (configVersion, inviteCode, options) =>
+      call(buildEnterRequest(configVersion, inviteCode, options), enterResultSchema),
     agreePrivacy: (version) =>
       call(
         { action: 'privacy.agree', protocolVersion: PROTOCOL_VERSION, version },

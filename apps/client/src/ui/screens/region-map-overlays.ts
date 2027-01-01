@@ -36,6 +36,7 @@ const FRIEND_ITEM_W = 60;
 const THUMB_CARD_W = 132;
 const THUMB_IMG_H = 82;
 const THUMB_CARD_H = 128;
+const HORIZONTAL_DRAG_THRESHOLD_PX = 6;
 
 export interface RegionCityBubbleOptions {
   readonly city: RegionMapSlotCity;
@@ -245,6 +246,7 @@ interface FriendCityCardInput {
 function buildSingleFriendCityCard(
   input: FriendCityCardInput,
   ownedThumbs: VisitThumbnailHandle[],
+  wasDragged: () => boolean,
 ): ButtonContainer {
   const visual = new Container();
   const imgW = THUMB_CARD_W - 12;
@@ -287,10 +289,10 @@ function buildSingleFriendCityCard(
   btn.label = `friend-city-card-${input.cityId}`;
   btn.enabled = !input.isOffline;
   btn.hitArea = new Rectangle(0, 0, THUMB_CARD_W, THUMB_CARD_H);
-  btn.on('pointerdown', (e) => {
-    e.stopPropagation();
+  btn.onPress.connect(() => {
+    if (wasDragged()) return;
+    input.onPress();
   });
-  btn.onPress.connect(input.onPress);
   return btn;
 }
 
@@ -336,20 +338,39 @@ function collectFriendCityCards(
   return cards;
 }
 
-function bindHorizontalDrag(viewport: Container, track: Container, maxScroll: number): void {
-  if (maxScroll <= 0) return;
+function bindHorizontalDrag(
+  viewport: Container,
+  track: Container,
+  maxScroll: number,
+): { readonly wasDragged: () => boolean } {
+  if (maxScroll <= 0) {
+    return { wasDragged: () => false };
+  }
   let dragging = false;
+  let startX = 0;
   let lastX = 0;
+  let totalTravel = 0;
   let scrollX = 0;
+  let dragged = false;
   viewport.on('pointerdown', (e: FederatedPointerEvent) => {
     e.stopPropagation();
     dragging = true;
+    dragged = false;
+    startX = e.global.x;
     lastX = e.global.x;
+    totalTravel = 0;
   });
   viewport.on('globalpointermove', (e: FederatedPointerEvent) => {
     if (!dragging) return;
     const dx = e.global.x - lastX;
     lastX = e.global.x;
+    totalTravel += Math.abs(dx);
+    if (
+      Math.abs(e.global.x - startX) > HORIZONTAL_DRAG_THRESHOLD_PX ||
+      totalTravel > HORIZONTAL_DRAG_THRESHOLD_PX
+    ) {
+      dragged = true;
+    }
     scrollX = Math.max(-maxScroll, Math.min(0, scrollX + dx));
     track.x = Math.round(scrollX);
   });
@@ -359,6 +380,7 @@ function bindHorizontalDrag(viewport: Container, track: Container, maxScroll: nu
   viewport.on('pointerup', end);
   viewport.on('pointerupoutside', end);
   viewport.on('pointercancel', end);
+  return { wasDragged: () => dragged };
 }
 
 function populateFriendCardTrack(params: {
@@ -384,19 +406,21 @@ function populateFriendCardTrack(params: {
   }
   const innerW = boxW - pad * 2;
   const listViewport = new Container();
+  listViewport.label = 'friend-cards-viewport';
   listViewport.position.set(pad, pad);
   listViewport.eventMode = 'static';
   listViewport.hitArea = new Rectangle(0, 0, innerW, THUMB_CARD_H);
   const track = new Container();
+  track.label = 'friend-cards-track';
+  const drag = bindHorizontalDrag(listViewport, track, Math.max(0, contentW - innerW));
   cards.forEach((c, idx) => {
-    const cardBtn = buildSingleFriendCityCard(c, ownedThumbs);
+    const cardBtn = buildSingleFriendCityCard(c, ownedThumbs, drag.wasDragged);
     cardBtn.position.set(idx * (THUMB_CARD_W + space.s), 0);
     track.addChild(cardBtn);
   });
   const mask = new Graphics().rect(0, 0, innerW, THUMB_CARD_H).fill(0xffffff);
   listViewport.addChild(track, mask);
   track.mask = mask;
-  bindHorizontalDrag(listViewport, track, Math.max(0, contentW - innerW));
   view.addChild(listViewport);
 }
 
@@ -521,11 +545,18 @@ function populateFriendsScrollStrip(
 ): void {
   const { friends, selectedFriendId, startX, availW, onSelectFriend } = params;
   const stripViewport = new Container();
+  stripViewport.label = 'region-friends-strip-viewport';
   stripViewport.position.set(startX, 6);
   stripViewport.eventMode = 'static';
   stripViewport.hitArea = new Rectangle(0, 0, availW, REGION_BOTTOM_BAR_HEIGHT - 12);
 
   const track = new Container();
+  track.label = 'region-friends-strip-track';
+  const drag = bindHorizontalDrag(
+    stripViewport,
+    track,
+    Math.max(0, friends.length * FRIEND_ITEM_W - availW),
+  );
   friends.forEach((friend, idx) => {
     const item = new Container();
     const avatar = createSystemAvatarBadge(
@@ -547,10 +578,8 @@ function populateFriendsScrollStrip(
     btn.label = `region-friend-avatar-${friend.playerId}`;
     btn.position.set(idx * FRIEND_ITEM_W, 0);
     btn.hitArea = new Rectangle(0, 0, FRIEND_ITEM_W, REGION_BOTTOM_BAR_HEIGHT - 12);
-    btn.on('pointerdown', (e) => {
-      e.stopPropagation();
-    });
     btn.onPress.connect(() => {
+      if (drag.wasDragged()) return;
       onSelectFriend(friend.playerId);
     });
     track.addChild(btn);
@@ -559,7 +588,6 @@ function populateFriendsScrollStrip(
   const mask = new Graphics().rect(0, 0, availW, REGION_BOTTOM_BAR_HEIGHT - 12).fill(0xffffff);
   stripViewport.addChild(track, mask);
   track.mask = mask;
-  bindHorizontalDrag(stripViewport, track, Math.max(0, friends.length * FRIEND_ITEM_W - availW));
   bar.addChild(stripViewport);
 }
 

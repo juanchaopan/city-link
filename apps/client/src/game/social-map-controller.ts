@@ -72,6 +72,8 @@ interface SocialMapRuntime {
   regionRequestGen: number;
   countryRequestGen: number;
   visitRequestGen: number;
+  friendsRequestGen: number;
+  resetGen: number;
   disposed: boolean;
 }
 
@@ -209,10 +211,22 @@ function findKnownCooldownDays(rt: SocialMapRuntime, targetPlayerId: string): nu
   return DEFAULT_COOLDOWN_DAYS;
 }
 
-function pruneDeletedFriendCity(rt: SocialMapRuntime, cityId: string): void {
+function evictCityMediaCache(rt: SocialMapRuntime, cityId: string): void {
+  const prefix = `${cityId}:`;
+  for (const key of Array.from(rt.mediaCache.keys())) {
+    if (key.startsWith(prefix)) {
+      rt.mediaCache.delete(key);
+    }
+  }
+}
+
+function pruneFriendListByCityId(
+  friends: readonly FriendSummary[],
+  cityId: string,
+): { readonly friends: FriendSummary[]; readonly pruned: boolean } {
   let pruned = false;
   const nextFriends: FriendSummary[] = [];
-  for (const friend of rt.friends) {
+  for (const friend of friends) {
     const nextHistory = friend.historyCities.filter((hc) => hc.cityId !== cityId);
     const currentRemoved = friend.currentCity?.cityId === cityId;
     if (nextHistory.length === friend.historyCities.length && !currentRemoved) {
@@ -226,10 +240,18 @@ function pruneDeletedFriendCity(rt: SocialMapRuntime, cityId: string): void {
     }
     nextFriends.push(nextFriend);
   }
+  return { friends: nextFriends, pruned };
+}
+
+function pruneDeletedFriendCity(rt: SocialMapRuntime, cityId: string): void {
+  const { friends: nextFriends } = pruneFriendListByCityId(rt.friends, cityId);
   rt.friends = nextFriends;
-  if (pruned) {
-    rt.friendPreviews.delete(cityId);
+  if (rt.regionMap) {
+    const regionPruned = pruneFriendListByCityId(rt.regionMap.friends, cityId);
+    rt.regionMap = { ...rt.regionMap, friends: regionPruned.friends };
   }
+  rt.friendPreviews.delete(cityId);
+  evictCityMediaCache(rt, cityId);
 }
 
 async function downloadAndDecodeVisitTerrain(
@@ -267,6 +289,7 @@ async function downloadAndDecodeVisitSnapshot(
 async function loadVisitMediaFromMeta(
   rt: SocialMapRuntime,
   meta: CityVisitResult,
+  expectedResetGen: number,
 ): Promise<{ readonly terrain: TerrainData | null; readonly snapshot: VisitSnapshotData | null }> {
   if (meta.mode === 'grey') {
     const terrain = await downloadAndDecodeVisitTerrain(rt, meta);
@@ -280,12 +303,14 @@ async function loadVisitMediaFromMeta(
     downloadAndDecodeVisitTerrain(rt, meta),
     downloadAndDecodeVisitSnapshot(rt, meta.visitSnapshotUrl),
   ]);
-  putLruMedia(rt.mediaCache, {
-    cityId: meta.cityId,
-    syncSeq: meta.syncSeq,
-    terrain,
-    snapshot,
-  });
+  if (!isStaleGen(rt, rt.resetGen, expectedResetGen)) {
+    putLruMedia(rt.mediaCache, {
+      cityId: meta.cityId,
+      syncSeq: meta.syncSeq,
+      terrain,
+      snapshot,
+    });
+  }
   return { terrain, snapshot };
 }
 
@@ -331,6 +356,36 @@ function beginRegionMapLoad(rt: SocialMapRuntime, activateView: boolean): number
   return reqGen;
 }
 
+function findHoldInRegionMap(
+  nextMap: WorldRegionMapResult,
+  slotId: string,
+  isCrossRegion: boolean,
+) {
+  const list = isCrossRegion ? nextMap.crossRegionInviteSlots : nextMap.slots;
+  return list.find((item) => item.slotId === slotId)?.inviteHold;
+}
+
+function reconcileSelectionWithRegionMap(
+  rt: SocialMapRuntime,
+  nextMap: WorldRegionMapResult,
+): void {
+  const sel = rt.selection;
+  if (sel.kind === 'none') return;
+  if (sel.kind === 'city') {
+    const city = nextMap.slots.find((item) => item.slotId === sel.slotId)?.city;
+    rt.selection = city ? { kind: 'city', slotId: sel.slotId, city } : { kind: 'none' };
+    return;
+  }
+  if (sel.kind === 'hold') {
+    const hold = findHoldInRegionMap(nextMap, sel.slotId, sel.isCrossRegion);
+    rt.selection = hold ? { ...sel, hold } : { kind: 'none' };
+    return;
+  }
+  if (!nextMap.friends.some((item) => item.playerId === sel.playerId)) {
+    rt.selection = { kind: 'none' };
+  }
+}
+
 async function runLoadRegionMap(
   rt: SocialMapRuntime,
   regionId: string | undefined,
@@ -338,6 +393,7 @@ async function runLoadRegionMap(
 ): Promise<boolean> {
   if (isDisposed(rt)) return false;
   if (!rt.options.getIsOnline()) {
+    rt.regionRequestGen += 1;
     rt.regionMapOffline = true;
     rt.regionMapLoading = false;
     rt.regionMapError = '需要联网才能查看地区地图';
@@ -352,6 +408,7 @@ async function runLoadRegionMap(
     if (isStaleGen(rt, rt.regionRequestGen, reqGen)) return false;
     rt.regionMap = res;
     rt.friends = res.friends.slice();
+    reconcileSelectionWithRegionMap(rt, res);
     rt.regionMapLoading = false;
     rt.regionMapError = null;
     rt.regionMapOffline = false;
@@ -372,6 +429,7 @@ async function runLoadRegionMap(
 async function runOpenCountryMap(rt: SocialMapRuntime): Promise<boolean> {
   if (isDisposed(rt)) return false;
   if (!rt.options.getIsOnline()) {
+    rt.countryRequestGen += 1;
     rt.countryMapLoading = false;
     rt.countryMapError = '需要联网才能查看全国地图';
     rt.notice = '需要联网才能查看全国地图';
@@ -480,15 +538,19 @@ async function runInviteSlot(
   const blocked = checkPreInviteGuards(rt, targetSlotId);
   if (blocked) return blocked;
 
+  const resetGen = rt.resetGen;
   rt.invitingSlotId = targetSlotId ?? '__auto__';
   rt.holdLimitHintVisible = false;
   publish(rt);
   try {
     const invite = await rt.options.client.createInvite(targetSlotId);
-    if (rt.disposed) {
-      return { ok: false, reason: 'error', message: '控制器已销毁' };
+    if (isStaleGen(rt, rt.resetGen, resetGen)) {
+      return { ok: false, reason: 'error', message: '控制器已重置' };
     }
     const share = await invokeShareInvite(rt, invite);
+    if (isStaleGen(rt, rt.resetGen, resetGen)) {
+      return { ok: false, reason: 'error', message: '控制器已重置' };
+    }
     applyInviteResultToRegionMap(rt, invite);
     rt.lastShareFeedback = {
       code: invite.code,
@@ -499,18 +561,25 @@ async function runInviteSlot(
     };
     return { ok: true, invite, share };
   } catch (rawError) {
+    if (isStaleGen(rt, rt.resetGen, resetGen)) {
+      return { ok: false, reason: 'error', message: '控制器已重置' };
+    }
     return mapInviteCreateError(rt, rawError);
   } finally {
-    rt.invitingSlotId = null;
-    publish(rt);
+    if (!isStaleGen(rt, rt.resetGen, resetGen)) {
+      rt.invitingSlotId = null;
+      publish(rt);
+    }
   }
 }
 
 async function runRefreshFriends(rt: SocialMapRuntime): Promise<boolean> {
   if (isDisposed(rt) || !rt.options.getIsOnline()) return false;
+  const resetGen = rt.resetGen;
+  const reqGen = ++rt.friendsRequestGen;
   try {
     const res = await rt.options.client.listFriends();
-    if (isDisposed(rt)) return false;
+    if (isStaleGen(rt, rt.resetGen, resetGen) || rt.friendsRequestGen !== reqGen) return false;
     rt.friends = res.friends.slice();
     if (rt.regionMap) {
       rt.regionMap = { ...rt.regionMap, friends: res.friends.slice() };
@@ -518,30 +587,73 @@ async function runRefreshFriends(rt: SocialMapRuntime): Promise<boolean> {
     publish(rt);
     return true;
   } catch (rawError) {
+    if (isStaleGen(rt, rt.resetGen, resetGen) || rt.friendsRequestGen !== reqGen) return false;
     const err = toGameClientError(rawError, '刷新好友列表失败');
     rt.options.onServerError?.(err);
     return false;
   }
 }
 
+function checkFriendActionPreconditions(
+  rt: SocialMapRuntime,
+  playerId: string,
+  offlineMessage: string,
+  inFlightMessage: string,
+): {
+  readonly ok: false;
+  readonly reason: 'offline' | 'in_flight';
+  readonly message: string;
+} | null {
+  if (!rt.options.getIsOnline()) {
+    rt.notice = offlineMessage;
+    publish(rt);
+    return { ok: false, reason: 'offline', message: offlineMessage };
+  }
+  if (rt.friendActionInFlight.has(playerId)) {
+    return { ok: false, reason: 'in_flight', message: inFlightMessage };
+  }
+  return null;
+}
+
+function handleSendFriendRequestError(
+  rt: SocialMapRuntime,
+  targetPlayerId: string,
+  rawError: unknown,
+): SendFriendRequestOutcome {
+  const err = toGameClientError(rawError, '发送好友申请失败，请稍后重试');
+  rt.options.onServerError?.(err);
+  if (err.code === 'FRIEND_REQUEST_COOLDOWN') {
+    const days = findKnownCooldownDays(rt, targetPlayerId);
+    applyFriendStatusToLocalState(rt, targetPlayerId, 'cooldown', days);
+    const message = formatUserFacingError(err, '对方刚拒绝了你的申请，请稍后再试');
+    rt.notice = message;
+    return { ok: false, reason: 'cooldown', cooldownDaysLeft: days, message, error: err };
+  }
+  const message = formatUserFacingError(err, '发送好友申请失败，请稍后重试');
+  rt.notice = message;
+  return { ok: false, reason: 'error', message, error: err };
+}
+
 async function runSendFriendRequest(
   rt: SocialMapRuntime,
   targetPlayerId: string,
 ): Promise<SendFriendRequestOutcome> {
-  if (!rt.options.getIsOnline()) {
-    rt.notice = '需要联网才能加好友';
-    publish(rt);
-    return { ok: false, reason: 'offline', message: '需要联网才能加好友' };
-  }
-  if (rt.friendActionInFlight.has(targetPlayerId)) {
-    return { ok: false, reason: 'in_flight', message: '正在提交中，请稍候' };
-  }
+  const blocked = checkFriendActionPreconditions(
+    rt,
+    targetPlayerId,
+    '需要联网才能加好友',
+    '正在提交中，请稍候',
+  );
+  if (blocked) return blocked;
 
+  const resetGen = rt.resetGen;
   rt.friendActionInFlight.add(targetPlayerId);
   publish(rt);
   try {
     const res = await rt.options.client.requestFriend(targetPlayerId);
-    if (rt.disposed) return { ok: false, reason: 'error', message: '控制器已销毁' };
+    if (isStaleGen(rt, rt.resetGen, resetGen)) {
+      return { ok: false, reason: 'error', message: '控制器已重置' };
+    }
     applyFriendStatusToLocalState(rt, targetPlayerId, res.friendStatus, res.cooldownDaysLeft);
     if (res.friendStatus === 'accepted') {
       void runRefreshFriends(rt);
@@ -552,22 +664,27 @@ async function runSendFriendRequest(
       ...(res.cooldownDaysLeft !== undefined ? { cooldownDaysLeft: res.cooldownDaysLeft } : {}),
     };
   } catch (rawError) {
-    const err = toGameClientError(rawError, '发送好友申请失败，请稍后重试');
-    rt.options.onServerError?.(err);
-    if (err.code === 'FRIEND_REQUEST_COOLDOWN') {
-      const days = findKnownCooldownDays(rt, targetPlayerId);
-      applyFriendStatusToLocalState(rt, targetPlayerId, 'cooldown', days);
-      const message = formatUserFacingError(err, '对方刚拒绝了你的申请，请稍后再试');
-      rt.notice = message;
-      return { ok: false, reason: 'cooldown', cooldownDaysLeft: days, message, error: err };
+    if (isStaleGen(rt, rt.resetGen, resetGen)) {
+      return { ok: false, reason: 'error', message: '控制器已重置' };
     }
-    const message = formatUserFacingError(err, '发送好友申请失败，请稍后重试');
-    rt.notice = message;
-    return { ok: false, reason: 'error', message, error: err };
+    return handleSendFriendRequestError(rt, targetPlayerId, rawError);
   } finally {
-    rt.friendActionInFlight.delete(targetPlayerId);
-    publish(rt);
+    if (!isStaleGen(rt, rt.resetGen, resetGen)) {
+      rt.friendActionInFlight.delete(targetPlayerId);
+      publish(rt);
+    }
   }
+}
+
+function handleRespondFriendRequestError(
+  rt: SocialMapRuntime,
+  rawError: unknown,
+): RespondFriendRequestOutcome {
+  const err = toGameClientError(rawError, '处理好友申请失败，请稍后重试');
+  rt.options.onServerError?.(err);
+  const message = formatUserFacingError(err, '处理好友申请失败，请稍后重试');
+  rt.notice = message;
+  return { ok: false, reason: 'error', message, error: err };
 }
 
 async function runRespondFriendRequest(
@@ -576,15 +693,15 @@ async function runRespondFriendRequest(
   accept: boolean,
   mailId?: string,
 ): Promise<RespondFriendRequestOutcome> {
-  if (!rt.options.getIsOnline()) {
-    rt.notice = '需要联网才能处理好友申请';
-    publish(rt);
-    return { ok: false, reason: 'offline', message: '需要联网才能处理好友申请' };
-  }
-  if (rt.friendActionInFlight.has(requesterPlayerId)) {
-    return { ok: false, reason: 'in_flight', message: '正在处理中，请稍候' };
-  }
+  const blocked = checkFriendActionPreconditions(
+    rt,
+    requesterPlayerId,
+    '需要联网才能处理好友申请',
+    '正在处理中，请稍候',
+  );
+  if (blocked) return blocked;
 
+  const resetGen = rt.resetGen;
   rt.friendActionInFlight.add(requesterPlayerId);
   publish(rt);
   try {
@@ -593,7 +710,9 @@ async function runRespondFriendRequest(
       accept,
       ...(mailId !== undefined ? { mailId } : {}),
     });
-    if (rt.disposed) return { ok: false, reason: 'error', message: '控制器已销毁' };
+    if (isStaleGen(rt, rt.resetGen, resetGen)) {
+      return { ok: false, reason: 'error', message: '控制器已重置' };
+    }
     applyFriendStatusToLocalState(rt, requesterPlayerId, res.friendStatus);
     rt.options.onMailVersionUpdated?.(res.mailVersion);
     if (accept || res.friendStatus === 'accepted') {
@@ -601,14 +720,15 @@ async function runRespondFriendRequest(
     }
     return { ok: true, friendStatus: res.friendStatus, mailVersion: res.mailVersion };
   } catch (rawError) {
-    const err = toGameClientError(rawError, '处理好友申请失败，请稍后重试');
-    rt.options.onServerError?.(err);
-    const message = formatUserFacingError(err, '处理好友申请失败，请稍后重试');
-    rt.notice = message;
-    return { ok: false, reason: 'error', message, error: err };
+    if (isStaleGen(rt, rt.resetGen, resetGen)) {
+      return { ok: false, reason: 'error', message: '控制器已重置' };
+    }
+    return handleRespondFriendRequestError(rt, rawError);
   } finally {
-    rt.friendActionInFlight.delete(requesterPlayerId);
-    publish(rt);
+    if (!isStaleGen(rt, rt.resetGen, resetGen)) {
+      rt.friendActionInFlight.delete(requesterPlayerId);
+      publish(rt);
+    }
   }
 }
 
@@ -621,15 +741,36 @@ function findFriendCitySyncSeq(rt: SocialMapRuntime, cityId: string): number | u
   return undefined;
 }
 
+function makePreviewErrorState(
+  cityId: string,
+  syncSeq: number,
+  mode: 'full' | 'history',
+  error: string,
+): FriendCityPreviewState {
+  return { cityId, syncSeq, mode, status: 'error', snapshot: null, terrain: null, error };
+}
+
+interface FetchPreviewParams {
+  readonly cityId: string;
+  readonly mode: 'full' | 'history';
+  readonly syncSeqHint: number;
+  readonly resetGen: number;
+}
+
 async function fetchFriendCityPreview(
   rt: SocialMapRuntime,
-  cityId: string,
-  mode: 'full' | 'history',
-  syncSeqHint: number,
+  params: FetchPreviewParams,
 ): Promise<FriendCityPreviewState> {
+  const { cityId, mode, syncSeqHint, resetGen } = params;
   try {
     const meta = await rt.options.client.visitCity({ cityId, mode });
-    const media = await loadVisitMediaFromMeta(rt, meta);
+    if (isStaleGen(rt, rt.resetGen, resetGen)) {
+      return makePreviewErrorState(cityId, syncSeqHint, mode, '预览请求已取消');
+    }
+    const media = await loadVisitMediaFromMeta(rt, meta, resetGen);
+    if (isStaleGen(rt, rt.resetGen, resetGen)) {
+      return makePreviewErrorState(cityId, syncSeqHint, mode, '预览请求已取消');
+    }
     const ready: FriendCityPreviewState = {
       cityId,
       syncSeq: meta.syncSeq,
@@ -643,26 +784,49 @@ async function fetchFriendCityPreview(
     publish(rt);
     return ready;
   } catch (rawError) {
+    if (isStaleGen(rt, rt.resetGen, resetGen)) {
+      return makePreviewErrorState(cityId, syncSeqHint, mode, '预览请求已取消');
+    }
     const err = toGameClientError(rawError, '城市缩略图加载失败');
     if (err.code === 'NOT_FOUND') {
       pruneDeletedFriendCity(rt, cityId);
-      rt.notice = '该历史城市已被删除';
+      rt.notice = mode === 'history' ? '该历史城市已被删除' : '该城市已结束或暂不可访问';
     }
-    const failed: FriendCityPreviewState = {
+    const failed = makePreviewErrorState(
       cityId,
-      syncSeq: syncSeqHint,
+      syncSeqHint,
       mode,
-      status: 'error',
-      snapshot: null,
-      terrain: null,
-      error: formatUserFacingError(err, '城市缩略图加载失败'),
-    };
+      formatUserFacingError(err, '城市缩略图加载失败'),
+    );
     if (err.code !== 'NOT_FOUND') {
       rt.friendPreviews.set(cityId, failed);
     }
     publish(rt);
     return failed;
   }
+}
+
+function tryReadCachedFriendPreview(
+  rt: SocialMapRuntime,
+  cityId: string,
+  mode: 'full' | 'history',
+  syncSeqHint: number | undefined,
+): FriendCityPreviewState | null {
+  if (syncSeqHint === undefined) return null;
+  const cached = getLruMedia(rt.mediaCache, cityId, syncSeqHint);
+  if (!cached) return null;
+  const ready: FriendCityPreviewState = {
+    cityId,
+    syncSeq: cached.syncSeq,
+    mode,
+    status: 'ready',
+    snapshot: cached.snapshot,
+    terrain: cached.terrain,
+    error: null,
+  };
+  rt.friendPreviews.set(cityId, ready);
+  publish(rt);
+  return ready;
 }
 
 async function runLoadFriendCityPreview(
@@ -672,43 +836,26 @@ async function runLoadFriendCityPreview(
   knownSyncSeq?: number,
 ): Promise<FriendCityPreviewState> {
   const syncSeqHint = knownSyncSeq ?? findFriendCitySyncSeq(rt, cityId);
-  if (syncSeqHint !== undefined) {
-    const cached = getLruMedia(rt.mediaCache, cityId, syncSeqHint);
-    if (cached) {
-      const ready: FriendCityPreviewState = {
-        cityId,
-        syncSeq: cached.syncSeq,
-        mode,
-        status: 'ready',
-        snapshot: cached.snapshot,
-        terrain: cached.terrain,
-        error: null,
-      };
-      rt.friendPreviews.set(cityId, ready);
-      publish(rt);
-      return ready;
-    }
-  }
+  const cached = tryReadCachedFriendPreview(rt, cityId, mode, syncSeqHint);
+  if (cached) return cached;
 
-  const inFlight = rt.inFlightPreviews.get(cityId);
+  const inFlightKey = `${cityId}:${mode}`;
+  const inFlight = rt.inFlightPreviews.get(inFlightKey);
   if (inFlight) return inFlight;
 
   if (!rt.options.getIsOnline()) {
-    const offlineState: FriendCityPreviewState = {
+    const offlineState = makePreviewErrorState(
       cityId,
-      syncSeq: syncSeqHint ?? 0,
+      syncSeqHint ?? 0,
       mode,
-      status: 'error',
-      snapshot: null,
-      terrain: null,
-      error: '需要联网才能查看城市缩略图',
-    };
+      '需要联网才能查看城市缩略图',
+    );
     rt.friendPreviews.set(cityId, offlineState);
     publish(rt);
     return offlineState;
   }
 
-  const loadingState: FriendCityPreviewState = {
+  rt.friendPreviews.set(cityId, {
     cityId,
     syncSeq: syncSeqHint ?? 0,
     mode,
@@ -716,20 +863,26 @@ async function runLoadFriendCityPreview(
     snapshot: null,
     terrain: null,
     error: null,
-  };
-  rt.friendPreviews.set(cityId, loadingState);
+  });
   publish(rt);
 
-  const task = fetchFriendCityPreview(rt, cityId, mode, syncSeqHint ?? 0).finally(() => {
-    rt.inFlightPreviews.delete(cityId);
+  const resetGen = rt.resetGen;
+  const task = fetchFriendCityPreview(rt, {
+    cityId,
+    mode,
+    syncSeqHint: syncSeqHint ?? 0,
+    resetGen,
+  }).finally(() => {
+    if (rt.inFlightPreviews.get(inFlightKey) === task) {
+      rt.inFlightPreviews.delete(inFlightKey);
+    }
   });
-  rt.inFlightPreviews.set(cityId, task);
+  rt.inFlightPreviews.set(inFlightKey, task);
   return task;
 }
 
 function mapVisitErrorOutcome(
   rt: SocialMapRuntime,
-  cityId: string,
   mode: VisitMode,
   rawError: unknown,
 ): Extract<OpenVisitOutcome, { readonly ok: false }> {
@@ -741,8 +894,7 @@ function mapVisitErrorOutcome(
     return { ok: false, reason: 'forbidden', message, error: err };
   }
   if (err.code === 'NOT_FOUND') {
-    if (mode === 'history') pruneDeletedFriendCity(rt, cityId);
-    const message = mode === 'history' ? '该历史城市已被删除' : '目标城市不存在';
+    const message = mode === 'history' ? '该历史城市已被删除' : '该城市已结束或暂不可访问';
     rt.notice = message;
     return { ok: false, reason: 'not_found', message, error: err };
   }
@@ -776,6 +928,42 @@ function beginVisitLoad(
   return reqGen;
 }
 
+function handleOpenVisitError(
+  rt: SocialMapRuntime,
+  params: {
+    readonly cityId: string;
+    readonly mode: VisitMode;
+    readonly returnTarget: VisitReturnTarget;
+  },
+  rawError: unknown,
+): Extract<OpenVisitOutcome, { readonly ok: false }> {
+  const { cityId, mode, returnTarget } = params;
+  const outcome = mapVisitErrorOutcome(rt, mode, rawError);
+  if (outcome.reason === 'forbidden' || outcome.reason === 'not_found') {
+    rt.visit = null;
+    rt.activeView = returnTarget === 'region' && rt.regionMap !== null ? 'region' : 'none';
+    if (outcome.reason === 'not_found') {
+      pruneDeletedFriendCity(rt, cityId);
+      void runRefreshFriends(rt);
+    }
+    publish(rt);
+    return outcome;
+  }
+  rt.visit = {
+    cityId,
+    mode,
+    returnTarget,
+    loading: false,
+    error: outcome.message,
+    meta: null,
+    terrain: null,
+    visitSnapshot: null,
+    profilePopoverOpen: false,
+  };
+  publish(rt);
+  return outcome;
+}
+
 async function runOpenVisit(
   rt: SocialMapRuntime,
   cityId: string,
@@ -788,13 +976,14 @@ async function runOpenVisit(
     return { ok: false, reason: 'offline', message: '需要联网才能参观城市' };
   }
 
+  const resetGen = rt.resetGen;
   const reqGen = beginVisitLoad(rt, cityId, mode, returnTarget);
   try {
     const meta = await rt.options.client.visitCity({ cityId, mode });
     if (isStaleGen(rt, rt.visitRequestGen, reqGen)) {
       return { ok: false, reason: 'stale', message: '参观请求已取消' };
     }
-    const media = await loadVisitMediaFromMeta(rt, meta);
+    const media = await loadVisitMediaFromMeta(rt, meta, resetGen);
     if (isStaleGen(rt, rt.visitRequestGen, reqGen)) {
       return { ok: false, reason: 'stale', message: '参观请求已取消' };
     }
@@ -815,20 +1004,7 @@ async function runOpenVisit(
     if (isStaleGen(rt, rt.visitRequestGen, reqGen)) {
       return { ok: false, reason: 'stale', message: '参观请求已取消' };
     }
-    const outcome = mapVisitErrorOutcome(rt, cityId, mode, rawError);
-    rt.visit = {
-      cityId,
-      mode,
-      returnTarget,
-      loading: false,
-      error: outcome.message,
-      meta: null,
-      terrain: null,
-      visitSnapshot: null,
-      profilePopoverOpen: false,
-    };
-    publish(rt);
-    return outcome;
+    return handleOpenVisitError(rt, { cityId, mode, returnTarget }, rawError);
   }
 }
 
@@ -879,6 +1055,43 @@ function createSelectionActions(rt: SocialMapRuntime) {
   };
 }
 
+function bumpAllSocialRequestGens(rt: SocialMapRuntime): void {
+  rt.resetGen += 1;
+  rt.friendsRequestGen += 1;
+  rt.regionRequestGen += 1;
+  rt.countryRequestGen += 1;
+  rt.visitRequestGen += 1;
+}
+
+function clearSocialMapCaches(rt: SocialMapRuntime): void {
+  rt.friendPreviews.clear();
+  rt.mediaCache.clear();
+  rt.inFlightPreviews.clear();
+  rt.friendActionInFlight.clear();
+}
+
+function resetSocialMapRuntime(rt: SocialMapRuntime): void {
+  bumpAllSocialRequestGens(rt);
+  rt.activeView = 'none';
+  rt.regionMap = null;
+  rt.regionMapLoading = false;
+  rt.regionMapError = null;
+  rt.regionMapOffline = false;
+  rt.selection = { kind: 'none' };
+  rt.holdLimitHintVisible = false;
+  rt.invitingSlotId = null;
+  rt.lastShareFeedback = null;
+  rt.countryMap = null;
+  rt.countryMapLoading = false;
+  rt.countryMapError = null;
+  rt.selectedCountryRegionId = null;
+  rt.friends = [];
+  clearSocialMapCaches(rt);
+  rt.visit = null;
+  rt.notice = null;
+  publish(rt);
+}
+
 function createVisitAndResetActions(rt: SocialMapRuntime) {
   return {
     openVisit: (cityId: string, mode: VisitMode, returnTarget: VisitReturnTarget = 'region') =>
@@ -909,38 +1122,13 @@ function createVisitAndResetActions(rt: SocialMapRuntime) {
     },
 
     reset() {
-      rt.regionRequestGen += 1;
-      rt.countryRequestGen += 1;
-      rt.visitRequestGen += 1;
-      rt.activeView = 'none';
-      rt.regionMap = null;
-      rt.regionMapLoading = false;
-      rt.regionMapError = null;
-      rt.regionMapOffline = false;
-      rt.selection = { kind: 'none' };
-      rt.holdLimitHintVisible = false;
-      rt.invitingSlotId = null;
-      rt.lastShareFeedback = null;
-      rt.countryMap = null;
-      rt.countryMapLoading = false;
-      rt.countryMapError = null;
-      rt.selectedCountryRegionId = null;
-      rt.friends = [];
-      rt.friendPreviews.clear();
-      rt.mediaCache.clear();
-      rt.inFlightPreviews.clear();
-      rt.friendActionInFlight.clear();
-      rt.visit = null;
-      rt.notice = null;
-      publish(rt);
+      resetSocialMapRuntime(rt);
     },
 
     dispose() {
       rt.disposed = true;
-      rt.friendPreviews.clear();
-      rt.mediaCache.clear();
-      rt.inFlightPreviews.clear();
-      rt.friendActionInFlight.clear();
+      bumpAllSocialRequestGens(rt);
+      clearSocialMapCaches(rt);
     },
   };
 }
@@ -972,6 +1160,8 @@ function createInitialSocialMapRuntime(options: SocialMapControllerOptions): Soc
     regionRequestGen: 0,
     countryRequestGen: 0,
     visitRequestGen: 0,
+    friendsRequestGen: 0,
+    resetGen: 0,
     disposed: false,
   };
   (rt as { store: Store<SocialMapViewModel> }).store = createStore(buildViewModel(rt));
@@ -991,6 +1181,8 @@ export function createSocialMapController(
     refreshRegionMap: (regionId) =>
       runLoadRegionMap(rt, regionId ?? rt.regionMap?.region.id, false),
     closeMap() {
+      rt.regionRequestGen += 1;
+      rt.countryRequestGen += 1;
       rt.visitRequestGen += 1;
       rt.activeView = 'none';
       rt.selection = { kind: 'none' };

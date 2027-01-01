@@ -431,11 +431,11 @@ const SHOWCASE_COUNTRY_MAP: WorldCountryMapResult = {
     },
   ],
   riverPaths: [
-    { fromX: 0, fromY: 0, toX: 0, toY: 1 },
-    { fromX: 0, fromY: 1, toX: 0, toY: 2 },
-    { fromX: 1, fromY: 0, toX: 1, toY: 1 },
-    { fromX: 1, fromY: 1, toX: 1, toY: 2 },
-    { fromX: 0, fromY: 1, toX: 1, toY: 1 },
+    { fromX: 0.5, fromY: 0.5, toX: 0.5, toY: 1.5 },
+    { fromX: 0.5, fromY: 1.5, toX: 0.5, toY: 2.5 },
+    { fromX: 1.5, fromY: 0.5, toX: 1.5, toY: 1.5 },
+    { fromX: 1.5, fromY: 1.5, toX: 1.5, toY: 2.5 },
+    { fromX: 0.5, fromY: 1.5, toX: 1.5, toY: 1.5 },
   ],
   hasCoast: true,
 };

@@ -212,7 +212,6 @@ function createAppController(platform: Platform): StartFlowController {
     getLaunchInviteCode: () => platform.getLaunchInviteCode(),
     onReceiveInviteCode: (listener) => platform.onReceiveInviteCode(listener),
     shareInviteCard: (options) => platform.shareInviteCard(options),
-    downloadTempFile: (urlOrFileId) => platform.downloadTempFile(urlOrFileId),
     applyAppUpdate: () => {
       platform.applyAppUpdate();
     },

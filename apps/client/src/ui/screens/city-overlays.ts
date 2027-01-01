@@ -343,7 +343,10 @@ function buildMailFullScreenContent(
       },
     },
     options?.getNowMs?.(),
-    options?.getDoubleRewardTouchpoint?.(),
+    {
+      doubleRewardTouchpoint: options?.getDoubleRewardTouchpoint?.(),
+      friendActionInFlightIds: options?.getFriendActionInFlightIds?.(),
+    },
   );
 }
 
@@ -788,7 +791,12 @@ export function createCityOverlayHost(
       }
     },
     refreshActiveMail(vm, nowMs) {
-      st.activeMailHandle?.update(vm, nowMs, options?.getDoubleRewardTouchpoint?.());
+      st.activeMailHandle?.update(
+        vm,
+        nowMs,
+        options?.getDoubleRewardTouchpoint?.(),
+        options?.getFriendActionInFlightIds?.(),
+      );
     },
     setActiveMailTab(tab) {
       st.activeMailHandle?.setActiveTab(tab);

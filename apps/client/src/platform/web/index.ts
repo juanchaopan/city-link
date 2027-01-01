@@ -62,14 +62,12 @@ export interface WebInviteBridge {
 export function createWebInviteBridge(initialCode?: string | null): WebInviteBridge {
   const listeners = new Set<(code: string) => void>();
   let lastShare: WebRecordedInviteShare | null = null;
-  let lastHandledCode = parseInviteCode(initialCode);
 
   return {
     getLaunchInviteCode: () => parseInviteCode(initialCode),
     emitReceiveInviteCode(rawCode) {
       const code = parseInviteCode(rawCode);
-      if (!code || code === lastHandledCode) return;
-      lastHandledCode = code;
+      if (!code) return;
       for (const listener of listeners) listener(code);
     },
     subscribeReceiveInviteCode(listener) {
@@ -263,8 +261,12 @@ function createWebBinaryStorage(): BinaryStorage {
   };
 }
 
-function isHttpUrl(urlOrFileId: string): boolean {
-  return /^https?:\/\//i.test(urlOrFileId);
+function isHttpsUrl(urlOrFileId: string): boolean {
+  return /^https:\/\//i.test(urlOrFileId);
+}
+
+function isInsecureHttpUrl(urlOrFileId: string): boolean {
+  return /^http:\/\//i.test(urlOrFileId);
 }
 
 async function fetchWebTempBytes(url: string, options?: WebPlatformOptions): Promise<Uint8Array> {
@@ -306,10 +308,13 @@ function createWebCloudFiles(options?: WebPlatformOptions): {
       return fileId;
     },
     downloadCloudFile,
-    downloadTempFile: (urlOrFileId) =>
-      isHttpUrl(urlOrFileId)
-        ? fetchWebTempBytes(urlOrFileId, options)
-        : downloadCloudFile(urlOrFileId),
+    downloadTempFile: (urlOrFileId) => {
+      if (isHttpsUrl(urlOrFileId)) return fetchWebTempBytes(urlOrFileId, options);
+      if (isInsecureHttpUrl(urlOrFileId)) {
+        return Promise.reject(new Error('临时文件仅支持 HTTPS 协议'));
+      }
+      return downloadCloudFile(urlOrFileId);
+    },
   };
 }
 
@@ -342,11 +347,9 @@ function createWebInviteMethods(
   return {
     getLaunchInviteCode,
     onReceiveInviteCode(listener) {
-      let lastHandledCode = getLaunchInviteCode();
       const dispatch = (raw: unknown) => {
         const code = parseInviteCode(raw);
-        if (!code || code === lastHandledCode) return;
-        lastHandledCode = code;
+        if (!code) return;
         listener(code);
       };
 

@@ -500,8 +500,6 @@ function handleRespondFriendRequestMail(
       return;
     }
     showNotice(rt, accept ? '已同意好友申请' : '已拒绝好友申请');
-    void rt.mailController?.observeMailVersion(res.mailVersion).catch(() => undefined);
-    void rt.mailController?.refreshMails(resolveNowMs(deps)).catch(() => undefined);
   });
 }
 
@@ -678,9 +676,24 @@ function bindFeatureStoreSubscriptions(
   const unsubAd = rt.adController?.subscribe(() => {
     if (!guard.isDisposed()) syncUiForAdControllerChange(deps);
   });
+  let prevFriendInFlightKey = (
+    rt.socialMapController?.getViewModel().friendActionInFlightIds ?? []
+  ).join(',');
+  const unsubSocial = rt.socialMapController?.store.subscribe((socialVm) => {
+    if (guard.isDisposed()) return;
+    const nextKey = socialVm.friendActionInFlightIds.join(',');
+    if (nextKey === prevFriendInFlightKey) return;
+    prevFriendInFlightKey = nextKey;
+    const topFs = deps.overlayStack.getState().fullScreens.at(-1);
+    if (topFs?.id === 'mail' && rt.mailController) {
+      const nowMs = resolveNowMs(deps);
+      deps.getOverlayHost().refreshActiveMail(rt.mailController.getMailViewModel(nowMs), nowMs);
+    }
+  });
   return () => {
     unsubMail?.();
     unsubAd?.();
+    unsubSocial?.();
   };
 }
 
