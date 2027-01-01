@@ -943,4 +943,28 @@ describe('build-controller 建造、清森林、拆除、撤销与检查状态�
     });
     expect(ctrl.inspectTile(tileIndexOf(14, 11, SIM_MAP_SIZE), 2_000)?.kind).toBe('construction');
   });
+
+  it('2 级解锁且仪式不展示的内河码头（river_port）带“新”角标并点亮建造按钮，点击选择后消退', () => {
+    const terrain = makeTestTerrain({ climate: 'temperate' });
+    const session = createCitySimSession({ terrain, money: 500_000, level: 2 });
+    const ctrl = createBuildController({ session, nowMs: () => 1_000 });
+
+    const snapBefore = ctrl.getSnapshot(1_000);
+    const riverPortCard = snapBefore.catalogByCategory.hubs.find((i) => i.id === 'river_port');
+    const fourLaneCard = snapBefore.catalogByCategory.roads.find((i) => i.id === 'four_lane');
+    expect(riverPortCard?.unlocked).toBe(true);
+    expect(riverPortCard?.isNew).toBe(true);
+    expect(fourLaneCard?.unlocked).toBe(true);
+    expect(fourLaneCard?.isNew).toBe(false);
+    expect(ctrl.categoryHasNewTag('hubs')).toBe(true);
+    expect(ctrl.hasAnyNewTag()).toBe(true);
+
+    // 点击选择内河码头后写入 seenNewTags 消退角标
+    expect(ctrl.selectTool('river_port')).toEqual({ ok: true, tool: 'river_port' });
+    expect(session.getState().seenNewTags.has('river_port')).toBe(true);
+    const snapAfter = ctrl.getSnapshot(1_000);
+    expect(snapAfter.catalogByCategory.hubs.find((i) => i.id === 'river_port')?.isNew).toBe(false);
+    expect(ctrl.categoryHasNewTag('hubs')).toBe(false);
+    expect(ctrl.hasAnyNewTag()).toBe(false);
+  });
 });

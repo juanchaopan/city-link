@@ -62,6 +62,7 @@ export interface CityOfflineCoordinatorOptions {
   readonly onCatchUpStateChange?: (state: OfflineCatchUpUiState) => void;
   readonly onCatchUpCompletedOffline?: () => void;
   readonly onXpMetaSynced?: (xp: number, xpTotal: number) => void;
+  readonly onOfflineClaimCollected?: (claim: OfflineClaimSummary) => void;
   readonly onRefreshClaimState?: () => void;
   readonly onServerError?: (error: GameClientError) => void;
   readonly onError?: (entry: {
@@ -368,6 +369,7 @@ function buildCoordinatorRuntime(options: CityOfflineCoordinatorOptions): Coordi
     onFlashBuildings: (ids) => {
       options.session.triggerStarUpgradeFlashes(ids, options.getServerNowMs());
     },
+    onCollected: options.onOfflineClaimCollected,
     onRefreshClaimState: options.onRefreshClaimState,
     onServerError: options.onServerError,
   });

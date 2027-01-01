@@ -1,4 +1,6 @@
 import {
+  type AccountCompleteConnectGuideResult,
+  accountCompleteConnectGuideResultSchema,
   type AccountDeleteResult,
   accountDeleteResultSchema,
   type AccountUpdateProfileRequest,
@@ -191,6 +193,7 @@ export interface GameClient {
   registerVisitSnapshot(input: RegisterVisitSnapshotInput): Promise<CityRegisterVisitResult>;
   updateProfile(input: UpdateProfileInput): Promise<AccountUpdateProfileResult>;
   deleteAccount(): Promise<AccountDeleteResult>;
+  completeConnectGuide(): Promise<AccountCompleteConnectGuideResult>;
   getRegionMap(regionId?: string): Promise<WorldRegionMapResult>;
   getCountryMap(): Promise<WorldCountryMapResult>;
   createInvite(targetSlotId?: string): Promise<InviteCreateResult>;
@@ -455,6 +458,33 @@ function createAdMethods(
   };
 }
 
+function createAccountMethods(
+  call: <T>(request: GameRequest, schema: ParseSchema<T>) => Promise<T>,
+): Pick<GameClient, 'updateProfile' | 'deleteAccount' | 'completeConnectGuide'> {
+  return {
+    updateProfile: (input) =>
+      call(
+        {
+          action: 'account.updateProfile',
+          protocolVersion: PROTOCOL_VERSION,
+          ...(input.nickname !== undefined ? { nickname: input.nickname } : {}),
+          ...(input.avatarId !== undefined ? { avatarId: input.avatarId } : {}),
+        },
+        accountUpdateProfileResultSchema,
+      ),
+    deleteAccount: () =>
+      call(
+        { action: 'account.delete', protocolVersion: PROTOCOL_VERSION, confirm: true },
+        accountDeleteResultSchema,
+      ),
+    completeConnectGuide: () =>
+      call(
+        { action: 'account.completeConnectGuide', protocolVersion: PROTOCOL_VERSION },
+        accountCompleteConnectGuideResultSchema,
+      ),
+  };
+}
+
 function createMyCityAndAccountMethods(
   call: <T>(request: GameRequest, schema: ParseSchema<T>) => Promise<T>,
 ): Pick<
@@ -465,6 +495,7 @@ function createMyCityAndAccountMethods(
   | 'registerVisitSnapshot'
   | 'updateProfile'
   | 'deleteAccount'
+  | 'completeConnectGuide'
 > {
   return {
     listCities: () =>
@@ -495,21 +526,7 @@ function createMyCityAndAccountMethods(
         },
         cityRegisterVisitResultSchema,
       ),
-    updateProfile: (input) =>
-      call(
-        {
-          action: 'account.updateProfile',
-          protocolVersion: PROTOCOL_VERSION,
-          ...(input.nickname !== undefined ? { nickname: input.nickname } : {}),
-          ...(input.avatarId !== undefined ? { avatarId: input.avatarId } : {}),
-        },
-        accountUpdateProfileResultSchema,
-      ),
-    deleteAccount: () =>
-      call(
-        { action: 'account.delete', protocolVersion: PROTOCOL_VERSION, confirm: true },
-        accountDeleteResultSchema,
-      ),
+    ...createAccountMethods(call),
   };
 }
 

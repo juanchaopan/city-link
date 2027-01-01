@@ -212,6 +212,10 @@ function createAppController(platform: Platform): StartFlowController {
     getLaunchInviteCode: () => platform.getLaunchInviteCode(),
     onReceiveInviteCode: (listener) => platform.onReceiveInviteCode(listener),
     shareInviteCard: (options) => platform.shareInviteCard(options),
+    getAppEnvVersion: () => platform.getAppEnvVersion(),
+    reportAnalyticsEvent: (eventName, data) => {
+      platform.reportAnalyticsEvent(eventName, data);
+    },
     applyAppUpdate: () => {
       platform.applyAppUpdate();
     },

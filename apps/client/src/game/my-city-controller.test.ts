@@ -399,6 +399,9 @@ function createMockClient(overrides: Partial<GameClient> = {}): GameClient {
     deleteAccount: vi.fn<GameClient['deleteAccount']>(() =>
       Promise.resolve({ serverTime: BASE_TIME, deleted: true as const }),
     ),
+    completeConnectGuide: vi.fn<GameClient['completeConnectGuide']>(() =>
+      Promise.resolve({ serverTime: BASE_TIME, guideConnectDone: true as const }),
+    ),
     getRegionMap: vi.fn<GameClient['getRegionMap']>(() => Promise.reject(new Error('unused'))),
     getCountryMap: vi.fn<GameClient['getCountryMap']>(() => Promise.reject(new Error('unused'))),
     createInvite: vi.fn<GameClient['createInvite']>(() => Promise.reject(new Error('unused'))),

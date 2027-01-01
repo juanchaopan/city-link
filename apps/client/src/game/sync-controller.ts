@@ -153,6 +153,10 @@ export interface SyncControllerOptions {
   /** 为 true 时重建基线加载完云档后暂缓入队与发送，由外层在补算完成后调用 `commitPendingBaselineRebuild`。 */
   readonly deferBaselineFlush?: boolean;
   readonly onBaselineLoaded?: (save: CitySaveData) => void;
+  readonly onLocalTaxAccrual?: (delta: {
+    readonly moneyDelta: number;
+    readonly taxByClass: TaxByClass;
+  }) => void;
 }
 
 export interface SyncController {
@@ -1039,6 +1043,7 @@ function recordLocalTaxAccrualInRuntime(
   }
   rt.saveManager.markDirty();
   publishSnapshot(rt);
+  rt.options.onLocalTaxAccrual?.(delta);
 }
 
 function flushPendingTaxIntoQueue(

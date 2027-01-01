@@ -6,6 +6,7 @@ import {
   findConstructionByObjectId,
   getFacilitySpec,
   getRoadUnlockLevel,
+  getUnlockRequirement,
   listTransitLines,
   RAIL_UNLOCK_LEVEL,
   REWARD_BUILDINGS_V1,
@@ -19,8 +20,37 @@ import {
 } from '@city-link/sim';
 import type { Climate } from '@city-link/terrain/codec';
 
-/** 托盘“新”标签从 3 级解锁条目起启用（1–2 级由新手引导承载）。 */
+/** 托盘“新”标签默认从 3 级解锁条目起启用（2 级中不进仪式的条目如内河码头单独纳入）。 */
 export const CATALOG_NEW_TAG_MIN_UNLOCK_LEVEL = 3;
+
+/**
+ * 判断建造托盘条目在解锁后是否需要显示“新”角标：
+ * - 3 级及以上解锁项一律启用；
+ * - 2 级解锁且不在升级仪式展示的条目（如内河码头 `river_port`）也启用，靠托盘“新”角标提示。
+ */
+export function isEligibleForCatalogNewTag(id: string, unlockLevel: number): boolean {
+  if (unlockLevel >= CATALOG_NEW_TAG_MIN_UNLOCK_LEVEL) return true;
+  if (unlockLevel !== 2) return false;
+  const unlockDef = getUnlockRequirement(id);
+  return unlockDef?.unlockLevel === 2 && !unlockDef.showInRitual;
+}
+
+/**
+ * 判断条目当前是否处于未消退的“新”角标状态（同时兼容规范 ID 与托盘别名写入 `seenNewTags`）。
+ */
+export function isCatalogNewTagUnseen(
+  id: string,
+  unlockLevel: number,
+  unlocked: boolean,
+  seenNewTags: ReadonlySet<string>,
+  extraSeenKey?: string,
+): boolean {
+  if (!unlocked || !isEligibleForCatalogNewTag(id, unlockLevel)) return false;
+  if (seenNewTags.has(id)) return false;
+  if (extraSeenKey !== undefined && seenNewTags.has(extraSeenKey)) return false;
+  const unlockDef = getUnlockRequirement(id);
+  return unlockDef === undefined || !seenNewTags.has(unlockDef.id);
+}
 
 /** 地图数据视图模式（F0 到 F7，以及 F8 地铁）。 */
 export type DataViewMode =
@@ -630,10 +660,7 @@ function buildStaticItem(
     ...(def.activeTool ? { activeTool: def.activeTool } : {}),
     implemented: def.activeTool !== undefined,
     unlocked,
-    isNew:
-      unlocked &&
-      def.unlockLevel >= CATALOG_NEW_TAG_MIN_UNLOCK_LEVEL &&
-      !state.seenNewTags.has(def.id),
+    isNew: isCatalogNewTagUnseen(def.id, def.unlockLevel, unlocked, state.seenNewTags),
     newTag: def.id,
     ...(meta.footprint ? { footprint: meta.footprint } : {}),
     ...(meta.coverageRadius !== undefined ? { coverageRadius: meta.coverageRadius } : {}),
@@ -664,10 +691,7 @@ function buildRewardItem(
     activeTool: `reward:${reward.id}`,
     implemented: true,
     unlocked,
-    isNew:
-      unlocked &&
-      reward.unlockLevel >= CATALOG_NEW_TAG_MIN_UNLOCK_LEVEL &&
-      !state.seenNewTags.has(reward.id),
+    isNew: isCatalogNewTagUnseen(reward.id, reward.unlockLevel, unlocked, state.seenNewTags),
     newTag: reward.id,
     rewardStatus: statusInfo.status,
     ...(statusInfo.progress !== undefined ? { constructionProgress: statusInfo.progress } : {}),

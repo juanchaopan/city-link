@@ -26,7 +26,8 @@ import {
   type BuildCatalogItem,
   type BuildCategoryId,
   buildCatalogSnapshot,
-  CATALOG_NEW_TAG_MIN_UNLOCK_LEVEL,
+  isCatalogNewTagUnseen,
+  isEligibleForCatalogNewTag,
 } from './build-catalog';
 import type { CitySimSession } from './city-sim-types';
 
@@ -157,8 +158,6 @@ function buildItemUnlockState(params: {
   } = params;
   const availableInCity = unlockDef ? isUnlockAvailableInCity(unlockDef, climate, coastal) : true;
   const unlocked = availableInCity && level >= requiredLevel;
-  const seen =
-    seenNewTags.has(canonicalId) || (extraSeenKey !== undefined && seenNewTags.has(extraSeenKey));
   return {
     targetId: rawTargetId,
     canonicalId,
@@ -166,7 +165,7 @@ function buildItemUnlockState(params: {
     requiredLevel,
     unlocked,
     availableInCity,
-    isNew: unlocked && requiredLevel >= CATALOG_NEW_TAG_MIN_UNLOCK_LEVEL && !seen,
+    isNew: isCatalogNewTagUnseen(canonicalId, requiredLevel, unlocked, seenNewTags, extraSeenKey),
   };
 }
 
@@ -237,11 +236,35 @@ function isCatalogItemUnseen(params: {
 }): boolean {
   const { item, climate, coastal, seenNewTags, exactLevel } = params;
   if (exactLevel !== undefined && item.unlockLevel !== exactLevel) return false;
-  if (!item.unlocked || item.unlockLevel < CATALOG_NEW_TAG_MIN_UNLOCK_LEVEL) return false;
-  if (seenNewTags.has(item.newTag)) return false;
   const unlockDef = getUnlockRequirement(item.id);
-  if (!unlockDef) return true;
-  return isUnlockAvailableInCity(unlockDef, climate, coastal) && !seenNewTags.has(unlockDef.id);
+  if (unlockDef && !isUnlockAvailableInCity(unlockDef, climate, coastal)) return false;
+  return isCatalogNewTagUnseen(
+    item.newTag,
+    item.unlockLevel,
+    item.unlocked,
+    seenNewTags,
+    unlockDef?.id,
+  );
+}
+
+function appendUnseenCatalogTagsForLevel(
+  items: readonly BuildCatalogItem[],
+  params: {
+    readonly climate: string;
+    readonly coastal: boolean;
+    readonly seenNewTags: ReadonlySet<string>;
+    readonly level: number;
+  },
+  tags: string[],
+  added: Set<string>,
+): void {
+  for (const item of items) {
+    if (!isCatalogItemUnseen({ item, ...params, exactLevel: params.level })) continue;
+    tags.push(item.newTag);
+    added.add(item.newTag);
+    const unlockDef = getUnlockRequirement(item.id);
+    if (unlockDef) added.add(unlockDef.id);
+  }
 }
 
 function collectNewUnseenTagsAtLevel(
@@ -249,7 +272,7 @@ function collectNewUnseenTagsAtLevel(
   level: number,
   coastal: boolean,
 ): readonly string[] {
-  if (level < CATALOG_NEW_TAG_MIN_UNLOCK_LEVEL) return [];
+  if (level < 2) return [];
   const { session } = options;
   const state = session.getState();
   const climate = session.getClimate();
@@ -263,24 +286,14 @@ function collectNewUnseenTagsAtLevel(
   const tags: string[] = [];
   const added = new Set<string>();
 
-  for (const item of catalog.items) {
-    if (
-      !isCatalogItemUnseen({
-        item,
-        climate,
-        coastal,
-        seenNewTags: state.seenNewTags,
-        exactLevel: level,
-      })
-    ) {
-      continue;
-    }
-    tags.push(item.newTag);
-    added.add(item.newTag);
-    const unlockDef = getUnlockRequirement(item.id);
-    if (unlockDef) added.add(unlockDef.id);
-  }
+  appendUnseenCatalogTagsForLevel(
+    catalog.items,
+    { climate, coastal, seenNewTags: state.seenNewTags, level },
+    tags,
+    added,
+  );
   for (const unlock of listUnlocksAtLevel(level, { climate, coastal })) {
+    if (!isEligibleForCatalogNewTag(unlock.id, unlock.unlockLevel)) continue;
     if (added.has(unlock.id) || state.seenNewTags.has(unlock.id)) continue;
     tags.push(unlock.id);
     added.add(unlock.id);

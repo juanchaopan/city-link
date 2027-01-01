@@ -136,6 +136,19 @@ export type RewardedVideoAdOutcome =
   | { status: 'dismissed' }
   | { status: 'unavailable'; reason: RewardedVideoAdUnavailableReason };
 
+/** 小游戏或网页运行版本类型（供 REQ-028 首笔税时长上报使用）。 */
+export type AppEnvVersion = 'develop' | 'trial' | 'release' | 'web';
+
+/** 自定义分析事件载荷（仅限匿名基础标量，严禁携带 openid、playerId、城名或昵称）。 */
+export type AnalyticsEventData = Readonly<Record<string, string | number | boolean>>;
+
+/** 网页端内存队列记录的分析事件条目（供单测与本地调试读取）。 */
+export interface AnalyticsEventRecord {
+  readonly eventName: string;
+  readonly data: AnalyticsEventData;
+  readonly timestamp: number;
+}
+
 /** 微信和网页各实现一份，上层只依赖这个接口。 */
 export interface Platform extends BinaryStorage {
   readonly canvas: ICanvas;
@@ -161,6 +174,8 @@ export interface Platform extends BinaryStorage {
   requestSubscribeMessage(templates: readonly NotifyTemplate[]): Promise<NotifyTemplate[]>;
   showRewardedVideoAd(options: RewardedVideoAdOptions): Promise<RewardedVideoAdOutcome>;
   isRewardedVideoAdConfigured(): boolean;
+  getAppEnvVersion(): AppEnvVersion;
+  reportAnalyticsEvent(eventName: string, data: AnalyticsEventData): void;
   now(): number;
   monotonicNow(): number;
   connectInput(renderer: Renderer): void;

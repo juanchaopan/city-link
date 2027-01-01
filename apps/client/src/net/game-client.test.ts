@@ -1682,4 +1682,23 @@ describe('游戏接口客户端', () => {
       ),
     ).toBe('对方刚拒绝了你的申请，请稍后再试');
   });
+
+  it('completeConnectGuide 发送 protocolVersion=16 的 account.completeConnectGuide 并校验响应', async () => {
+    const callGame = vi.fn(() =>
+      Promise.resolve({
+        ok: true,
+        requestId: 'req-guide-1',
+        data: { serverTime: 1_700_000_000_000, guideConnectDone: true },
+      }),
+    );
+    const client = createGameClient({ callGame });
+    await expect(client.completeConnectGuide()).resolves.toEqual({
+      serverTime: 1_700_000_000_000,
+      guideConnectDone: true,
+    });
+    expect(callGame).toHaveBeenCalledWith({
+      protocolVersion: PROTOCOL_VERSION,
+      action: 'account.completeConnectGuide',
+    });
+  });
 });

@@ -2,6 +2,8 @@ import type { NotifyTemplate } from '@city-link/protocol';
 import type { Adapter, ICanvas, ICanvasRenderingContext2D } from 'pixi.js';
 import wechatConfig from '../../../config/wechat.json';
 import type {
+  AnalyticsEventData,
+  AppEnvVersion,
   BinaryStorage,
   CloudFileDownloader,
   CloudFileUploader,
@@ -477,6 +479,37 @@ export function createWxSubscribeMessage(
     );
     return extractAcceptedTemplates(pairs, res);
   };
+}
+
+interface MaybeWxAnalyticsApi {
+  getAccountInfoSync?: () => { readonly miniProgram?: { readonly envVersion?: unknown } } | null;
+  reportEvent?: (eventName: string, data: Record<string, string | number | boolean>) => void;
+}
+
+/** 安全读取微信小游戏运行版本类型，仅接受 develop / trial / release，其余情况回退 release。 */
+export function readWxAppEnvVersion(): AppEnvVersion {
+  try {
+    const wxApi = wx as unknown as MaybeWxAnalyticsApi;
+    if (typeof wxApi.getAccountInfoSync !== 'function') return 'release';
+    const envVersion = wxApi.getAccountInfoSync()?.miniProgram?.envVersion;
+    if (envVersion === 'develop' || envVersion === 'trial' || envVersion === 'release') {
+      return envVersion;
+    }
+    return 'release';
+  } catch {
+    return 'release';
+  }
+}
+
+/** 安全上报微信自定义分析事件；接口缺失或抛错时静默降级、不打日志、不中断主循环。 */
+export function reportWxAnalyticsEvent(eventName: string, data: AnalyticsEventData): void {
+  try {
+    const wxApi = wx as unknown as MaybeWxAnalyticsApi;
+    if (typeof wxApi.reportEvent !== 'function') return;
+    wxApi.reportEvent(eventName, { ...data });
+  } catch {
+    // 静默降级，不打日志也不中断主循环。
+  }
 }
 
 export {

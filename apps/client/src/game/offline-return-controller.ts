@@ -84,6 +84,7 @@ export interface OfflineReturnControllerOptions {
   readonly freezeDisplayMoney: (money: number) => void;
   readonly unfreezeDisplayMoney: () => void;
   readonly onFlashBuildings?: (buildingIds: readonly number[]) => void;
+  readonly onCollected?: (claim: OfflineClaimSummary) => void;
   readonly onRefreshClaimState?: () => void;
   readonly onServerError?: (error: GameClientError) => void;
 }
@@ -504,6 +505,7 @@ async function collectCurrentClaim(rt: ReturnRuntime): Promise<boolean> {
   if (flashBuildingIds.length > 0) {
     rt.options.onFlashBuildings?.(flashBuildingIds);
   }
+  rt.options.onCollected?.(claim);
   publishSnapshot(rt);
   await reportCollectToServer(rt, claim.id);
   return true;

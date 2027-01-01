@@ -9,6 +9,7 @@ import { CONFIG_VERSION, createInitialCitySave, encodeCitySave } from '@city-lin
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { EDGE_GUARD_PX, isInEdgeGuardZone } from '../types';
 import {
+  createWebAnalyticsBridge,
   createWebInviteBridge,
   createWebPlatform,
   createWebRewardedAdMock,
@@ -863,5 +864,46 @@ describe('网页平台适配', () => {
       new Uint8Array([1, 2, 3]),
     );
     expect(downloadCloudFile).toHaveBeenCalledWith('visit/c1/2.bin.gz');
+  });
+
+  it('getAppEnvVersion 支持默认值 web 与覆写，reportAnalyticsEvent 写入内存队列与回调', () => {
+    const root = globalThis as unknown as Record<string, unknown>;
+    root.window = {
+      innerWidth: 375,
+      innerHeight: 667,
+      devicePixelRatio: 2,
+      localStorage: {
+        getItem: () => null,
+        setItem: () => undefined,
+        removeItem: () => undefined,
+      },
+    };
+    const canvas = { style: {} } as unknown as HTMLCanvasElement;
+
+    const defaultPlatform = createWebPlatform(canvas, vi.fn());
+    expect(defaultPlatform.getAppEnvVersion()).toBe('web');
+
+    const analyticsBridge = createWebAnalyticsBridge();
+    const onAnalyticsEvent = vi.fn();
+    const customPlatform = createWebPlatform(canvas, vi.fn(), undefined, {
+      envVersion: 'trial',
+      analyticsBridge,
+      onAnalyticsEvent,
+    });
+    expect(customPlatform.getAppEnvVersion()).toBe('trial');
+
+    customPlatform.reportAnalyticsEvent('first_tax_received', {
+      duration_sec: 180,
+      env_version: 'trial',
+    });
+    expect(analyticsBridge.getEvents()).toHaveLength(1);
+    expect(analyticsBridge.getEvents()[0]).toMatchObject({
+      eventName: 'first_tax_received',
+      data: { duration_sec: 180, env_version: 'trial' },
+    });
+    expect(onAnalyticsEvent).toHaveBeenCalledTimes(1);
+
+    analyticsBridge.clear();
+    expect(analyticsBridge.getEvents()).toEqual([]);
   });
 });

@@ -573,4 +573,58 @@ describe('微信平台适配', () => {
     const cloudBytes = await platform.downloadTempFile('cloud://env/visit/c1/1.bin.gz');
     expect(Array.from(cloudBytes)).toEqual([5, 6, 7]);
   });
+
+  it('getAppEnvVersion 安全读取 develop/trial/release 并异常回退 release，reportAnalyticsEvent 异常静默降级', () => {
+    installMockWx();
+    const wxObj = (globalThis as unknown as { wx: Record<string, unknown> }).wx;
+    const platform = createWxPlatform();
+
+    // 接口缺失时回退 release
+    expect(platform.getAppEnvVersion()).toBe('release');
+
+    wxObj.getAccountInfoSync = () => ({ miniProgram: { envVersion: 'develop' } });
+    expect(platform.getAppEnvVersion()).toBe('develop');
+
+    wxObj.getAccountInfoSync = () => ({ miniProgram: { envVersion: 'trial' } });
+    expect(platform.getAppEnvVersion()).toBe('trial');
+
+    wxObj.getAccountInfoSync = () => ({ miniProgram: { envVersion: 'unknown_env' } });
+    expect(platform.getAppEnvVersion()).toBe('release');
+
+    wxObj.getAccountInfoSync = () => {
+      throw new Error('account info failed');
+    };
+    expect(platform.getAppEnvVersion()).toBe('release');
+
+    // reportEvent 缺失时不抛错
+    expect(() => {
+      platform.reportAnalyticsEvent('first_tax_received', {
+        duration_sec: 120,
+        env_version: 'trial',
+      });
+    }).not.toThrow();
+
+    // reportEvent 正常调用
+    const reportEvent = vi.fn();
+    wxObj.reportEvent = reportEvent;
+    platform.reportAnalyticsEvent('first_tax_received', {
+      duration_sec: 120,
+      env_version: 'trial',
+    });
+    expect(reportEvent).toHaveBeenCalledWith('first_tax_received', {
+      duration_sec: 120,
+      env_version: 'trial',
+    });
+
+    // reportEvent 抛错静默降级
+    wxObj.reportEvent = () => {
+      throw new Error('reportEvent crashed');
+    };
+    expect(() => {
+      platform.reportAnalyticsEvent('first_tax_received', {
+        duration_sec: 120,
+        env_version: 'release',
+      });
+    }).not.toThrow();
+  });
 });
