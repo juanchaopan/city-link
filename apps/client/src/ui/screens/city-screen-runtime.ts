@@ -14,6 +14,7 @@ import { computeGameClock, type GameClockSnapshot } from '../../game/game-clock'
 import type { LevelController } from '../../game/level-controller';
 import type { MailController } from '../../game/mail-controller';
 import type { RewardedAdController } from '../../game/rewarded-ad-controller';
+import type { SocialMapController } from '../../game/social-map-controller';
 import type { CityScreenState } from '../../game/start-flow';
 import type { CityMapView } from '../../render/city-map-view';
 import type { PopulationViewMode } from '../../render/population-overlay';
@@ -35,6 +36,7 @@ import type {
   DataViewEntrySource,
   ServiceViewHandle,
 } from './service-views';
+import type { SocialMapFlowHost } from './social-map-flow-host';
 import type { TrafficFlowController } from './traffic-flow-view';
 import type { UiLayoutMetrics } from './types';
 
@@ -53,6 +55,7 @@ export interface CityScreenLayers {
   readonly ritualLayer: Container;
   readonly offlineCardLayer: Container;
   readonly myCityFlowLayer: Container;
+  readonly socialMapLayer: Container;
   readonly s2Layer: Container;
 }
 
@@ -81,6 +84,7 @@ export interface CityScreenRuntime {
   mailController: MailController | null;
   borderController: BorderController | null;
   adController: RewardedAdController | null;
+  socialMapController: SocialMapController | null;
   adPendingFx: AdPendingFxHandle | null;
   adPendingStaticPreview: boolean;
   populationViewMode: PopulationViewMode;
@@ -97,6 +101,7 @@ export interface CityScreenRuntime {
   economyViewUi: EconomyViewHandle | null;
   levelUpRitual: LevelUpRitualHandle | null;
   myCityFlow: MyCityFlowHost | null;
+  socialMapFlow: SocialMapFlowHost | null;
   s2Modal: { readonly target: 'city' | 'nickname'; readonly handle: NameInputModalHandle } | null;
   /** 车流去向（E5），盖在主界面和数据视图上面。 */
   trafficFlow: TrafficFlowController;
@@ -180,6 +185,7 @@ export function createCityScreenRuntime(
     mailController: null,
     borderController: null,
     adController: null,
+    socialMapController: null,
     adPendingFx: null,
     adPendingStaticPreview: false,
     populationViewMode: 'off',
@@ -196,6 +202,7 @@ export function createCityScreenRuntime(
     economyViewUi: null,
     levelUpRitual: null,
     myCityFlow: null,
+    socialMapFlow: null,
     s2Modal: null,
     trafficFlow: null as unknown as TrafficFlowController,
     trayFocusActive: false,
@@ -230,6 +237,7 @@ export function createCityScreenLayers(metrics: UiLayoutMetrics): CityScreenLaye
     ritualLayer: createLayer('city-level-up-ritual-layer'),
     offlineCardLayer: createLayer('city-offline-card-layer'),
     myCityFlowLayer: createLayer('city-my-city-flow-layer'),
+    socialMapLayer: createLayer('city-social-map-layer'),
     s2Layer: createLayer('city-s2-forced-rename-layer'),
   };
 }

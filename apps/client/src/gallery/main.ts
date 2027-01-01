@@ -63,6 +63,11 @@ import {
 } from './service-showcase';
 import { buildS1EmptyStatesShowcase, buildS4AsyncStatesShowcase } from './showcase-views';
 import {
+  buildSocialMapGalleryShowcase,
+  SOCIAL_MAP_GALLERY_SCREENS,
+  type SocialMapGalleryScreenId,
+} from './social-map-showcase';
+import {
   buildTradeGalleryShowcase,
   TRADE_GALLERY_SCREENS,
   type TradeGalleryScreenId,
@@ -97,6 +102,7 @@ type AnyGalleryScreenId =
   | EconomyGalleryScreenId
   | AdGalleryScreenId
   | MyCityGalleryScreenId
+  | SocialMapGalleryScreenId
   | OfflineGalleryScreenId
   | BorderGalleryScreenId
   | TradeGalleryScreenId;
@@ -110,6 +116,7 @@ const ROAD_SCREEN_SET = new Set<string>(ROAD_GALLERY_SCREENS);
 const ECONOMY_SCREEN_SET = new Set<string>(ECONOMY_GALLERY_SCREENS);
 const AD_SCREEN_SET = new Set<string>(AD_GALLERY_SCREENS);
 const MY_CITY_SCREEN_SET = new Set<string>(MY_CITY_GALLERY_SCREENS);
+const SOCIAL_MAP_SCREEN_SET = new Set<string>(SOCIAL_MAP_GALLERY_SCREENS);
 const OFFLINE_SCREEN_SET = new Set<string>(OFFLINE_GALLERY_SCREENS);
 const BORDER_SCREEN_SET = new Set<string>(BORDER_GALLERY_SCREENS);
 const TRADE_SCREEN_SET = new Set<string>(TRADE_GALLERY_SCREENS);
@@ -141,6 +148,7 @@ const VALID_SCREENS = new Set<AnyGalleryScreenId>([
   ...ECONOMY_GALLERY_SCREENS,
   ...AD_GALLERY_SCREENS,
   ...MY_CITY_GALLERY_SCREENS,
+  ...SOCIAL_MAP_GALLERY_SCREENS,
   ...OFFLINE_GALLERY_SCREENS,
   ...BORDER_GALLERY_SCREENS,
   ...TRADE_GALLERY_SCREENS,
@@ -322,6 +330,26 @@ function buildSelfContainedShowcase(
   return null;
 }
 
+function buildLoadedTerrainShowcase(
+  screenId: AnyGalleryScreenId,
+  metrics: UiLayoutMetrics,
+  terrain: TerrainData,
+): Container | null {
+  if (BUILD_SCREEN_SET.has(screenId)) {
+    return buildRoadGalleryShowcase(screenId as BuildGalleryScreenId, metrics, terrain);
+  }
+  if (AD_SCREEN_SET.has(screenId)) {
+    return buildAdGalleryShowcase(screenId as AdGalleryScreenId, metrics, terrain);
+  }
+  if (MY_CITY_SCREEN_SET.has(screenId)) {
+    return buildMyCityGalleryShowcase(screenId as MyCityGalleryScreenId, metrics, terrain);
+  }
+  if (SOCIAL_MAP_SCREEN_SET.has(screenId)) {
+    return buildSocialMapGalleryShowcase(screenId as SocialMapGalleryScreenId, metrics, terrain);
+  }
+  return null;
+}
+
 async function buildTerrainShowcase(
   screenId: AnyGalleryScreenId | null,
   metrics: UiLayoutMetrics,
@@ -334,15 +362,8 @@ async function buildTerrainShowcase(
   }
   const terrain = await loadShowcaseTerrain();
   if (!screenId) return buildOverviewPage(metrics, terrain);
-  if (BUILD_SCREEN_SET.has(screenId)) {
-    return buildRoadGalleryShowcase(screenId as BuildGalleryScreenId, metrics, terrain);
-  }
-  if (AD_SCREEN_SET.has(screenId)) {
-    return buildAdGalleryShowcase(screenId as AdGalleryScreenId, metrics, terrain);
-  }
-  if (MY_CITY_SCREEN_SET.has(screenId)) {
-    return buildMyCityGalleryShowcase(screenId as MyCityGalleryScreenId, metrics, terrain);
-  }
+  const custom = buildLoadedTerrainShowcase(screenId, metrics, terrain);
+  if (custom) return custom;
   const neighborTerrain =
     screenId === 'G4'
       ? await loadShowcaseTerrain('memory://terrain/c1/v1/c_1_1_2.bin.gz')

@@ -28,6 +28,7 @@ import {
   formatRelativeMailTime,
 } from './economy-icons';
 import { drawMoneyBagIcon, drawTreeIcon } from './service-icons';
+import { createSystemAvatarBadge } from './my-city-icons';
 import type { UiLayoutMetrics } from './types';
 
 const { color, fontSize, radius, size, space } = tokens;
@@ -356,62 +357,116 @@ function createBorderStubCard(
   return card;
 }
 
+function resolveFriendRequestDisplay(
+  item: PendingMailViewItem,
+  nowMs: number,
+): { readonly title: string; readonly subtitle: string; readonly avatarId: number } {
+  const payload = item.payload;
+  const avatarId =
+    readPayloadNumber(payload, 'avatarId') ?? readPayloadNumber(payload, 'requesterAvatarId') ?? 1;
+  const nickname =
+    readPayloadText(payload, 'nickname') ??
+    readPayloadText(payload, 'requesterNickname') ??
+    readPayloadText(payload, 'fromNickname');
+  const cityName =
+    readPayloadText(payload, 'cityName') ?? readPayloadText(payload, 'requesterCityName');
+  const directTitle = readPayloadText(payload, 'title');
+  const title = directTitle ?? (nickname ? `${nickname} 请求加你为好友` : '好友申请');
+  const rel = formatRelativeMailTime(item.createdAt, nowMs);
+  const metaParts: string[] = [];
+  if (cityName && !title.includes(cityName)) metaParts.push(cityName);
+  metaParts.push(rel);
+  return { title, subtitle: metaParts.join(' · '), avatarId };
+}
+
+function appendFriendRequestButtons(
+  card: Container,
+  item: PendingMailViewItem,
+  width: number,
+  options: { readonly isOffline: boolean; readonly callbacks: MailScreenCallbacks },
+): void {
+  const { isOffline, callbacks } = options;
+  const btnW = 54;
+  const disabled = isOffline || item.isClaiming;
+  const btnY = Math.round((PENDING_CARD_HEIGHT - size.minTouch) / 2);
+
+  const acceptBtn = createActionButton({
+    label: '同意',
+    variant: 'green',
+    width: btnW,
+    height: size.minTouch,
+    disabled,
+    loading: item.isClaiming,
+    fontSize: fontSize.caption,
+    onPress: () => {
+      callbacks.onRespondFriendRequest(item, true);
+    },
+  });
+  acceptBtn.label = `mail-friend-accept-${item.id}`;
+  acceptBtn.position.set(width - btnW - space.s, btnY);
+  stopPointerDown(acceptBtn);
+
+  const rejectBtn = createActionButton({
+    label: '拒绝',
+    variant: 'gray',
+    width: btnW,
+    height: size.minTouch,
+    disabled,
+    fontSize: fontSize.caption,
+    onPress: () => {
+      callbacks.onRespondFriendRequest(item, false);
+    },
+  });
+  rejectBtn.label = `mail-friend-reject-${item.id}`;
+  rejectBtn.position.set(acceptBtn.x - btnW - space.xs, btnY);
+  stopPointerDown(rejectBtn);
+  card.addChild(rejectBtn, acceptBtn);
+
+  if (isOffline) {
+    const off = createOfflineBadge(16);
+    off.label = `mail-friend-offline-${item.id}`;
+    off.position.set(acceptBtn.x + btnW - 12, btnY - 4);
+    card.addChild(off);
+  }
+}
+
 function createFriendRequestCard(
   item: PendingMailViewItem,
   width: number,
-  callbacks: MailScreenCallbacks,
+  options: {
+    readonly isOffline: boolean;
+    readonly nowMs: number;
+    readonly callbacks: MailScreenCallbacks;
+  },
 ): Container {
+  const { isOffline, nowMs, callbacks } = options;
   const card = new Container();
   card.label = `mail-pending-card-${item.id}`;
   card.addChild(drawCardFrame(width, PENDING_CARD_HEIGHT, item.isResolved));
 
-  const icon = createIconBox((g, cx, cy) => {
-    g.circle(cx, cy - 4, 6).fill(color.navySurface);
-    g.roundRect(cx - 9, cy + 4, 18, 9, 4).fill(color.navySurface);
-  }, item.isResolved);
-  icon.position.set(space.m, Math.round((PENDING_CARD_HEIGHT - ICON_BOX_SIZE) / 2));
-  card.addChild(icon);
+  const info = resolveFriendRequestDisplay(item, nowMs);
+  const avatar = createSystemAvatarBadge(info.avatarId, ICON_BOX_SIZE / 2);
+  avatar.label = `mail-friend-avatar-${item.id}`;
+  avatar.position.set(space.m, Math.round((PENDING_CARD_HEIGHT - ICON_BOX_SIZE) / 2));
+  card.addChild(avatar);
 
   const textX = space.m + ICON_BOX_SIZE + space.m;
-  const titleStr = readPayloadText(item.payload, 'title') ?? '好友申请';
   const title = createText(
-    titleStr,
-    { fill: color.ink, fontSize: fontSize.body, fontWeight: 'bold' },
+    info.title,
+    {
+      fill: item.isResolved ? color.grayText : color.ink,
+      fontSize: fontSize.body,
+      fontWeight: 'bold',
+    },
     false,
   );
-  title.position.set(textX, Math.round((PENDING_CARD_HEIGHT - title.height) / 2));
-  card.addChild(title);
+  title.position.set(textX, 16);
+  const sub = createText(info.subtitle, { fill: color.brownMuted, fontSize: fontSize.xs }, false);
+  sub.position.set(textX, 44);
+  card.addChild(title, sub);
 
   if (!item.isResolved) {
-    const acceptBtn = createActionButton({
-      label: '✓',
-      variant: 'green',
-      width: 44,
-      height: size.minTouch,
-      onPress: () => {
-        callbacks.onRespondFriendRequest(item, true);
-      },
-    });
-    acceptBtn.label = `mail-friend-accept-${item.id}`;
-    acceptBtn.position.set(
-      width - 44 - space.s,
-      Math.round((PENDING_CARD_HEIGHT - size.minTouch) / 2),
-    );
-    stopPointerDown(acceptBtn);
-
-    const rejectBtn = createActionButton({
-      label: '✕',
-      variant: 'gray',
-      width: 44,
-      height: size.minTouch,
-      onPress: () => {
-        callbacks.onRespondFriendRequest(item, false);
-      },
-    });
-    rejectBtn.label = `mail-friend-reject-${item.id}`;
-    rejectBtn.position.set(acceptBtn.x - 44 - space.xs, acceptBtn.y);
-    stopPointerDown(rejectBtn);
-    card.addChild(rejectBtn, acceptBtn);
+    appendFriendRequestButtons(card, item, width, { isOffline, callbacks });
   }
   return card;
 }
@@ -727,7 +782,7 @@ function populatePendingTrack(
           })
         : item.kind === 'border_stub'
           ? createBorderStubCard(item, innerW, nowMs, callbacks)
-          : createFriendRequestCard(item, innerW, callbacks);
+          : createFriendRequestCard(item, innerW, { isOffline: vm.isOffline, nowMs, callbacks });
     card.position.set(0, y);
     listTrack.addChild(card);
     y += PENDING_CARD_HEIGHT + CARD_GAP;

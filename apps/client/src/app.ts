@@ -51,7 +51,14 @@ function createControllerGetters(
     getRewardedAdController: () => controller.getRewardedAdController(),
     getOfflineReturnController: () => controller.getOfflineReturnController() ?? undefined,
     getMyCityController: () => controller.getMyCityController(),
+    getSocialMapController: () => controller.getSocialMapController(),
     getClientSettingsStore: () => settingsStore,
+    onDismissInviteNotice: () => {
+      controller.dismissInviteNotice();
+    },
+    onDismissReplacedTakenNotice: () => {
+      controller.dismissReplacedTakenNotice();
+    },
     onOfflineCardGateChange: (patch: {
       readonly hasBlockingUiOverlay?: boolean;
       readonly isDrawingOnMap?: boolean;

@@ -165,6 +165,15 @@ const GALLERY_SCREENS = [
   'J3-delete',
   'J4',
   'S2',
+  'S3',
+  'I1',
+  'I1-friend',
+  'I1b',
+  'I2',
+  'I3',
+  'I3a',
+  'I3c',
+  'G4b',
 ] as const;
 
 async function open(page: Page, path: string) {
