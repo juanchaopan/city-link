@@ -215,17 +215,28 @@ function clearMapSelectionHighlights(mapView: CityMapView | null): void {
   mapView.setHubFlowHighlight(null);
 }
 
-/** 关掉气泡，地图上跟着它的高亮也一起去掉。 */
-export function clearActiveBubble(rt: BuildHostRuntime): void {
+function teardownActiveBubble(
+  rt: BuildHostRuntime,
+  options: { readonly notifyUi: boolean; readonly notifyBorderCleared: boolean },
+): void {
   clearMapSelectionHighlights(rt.mapView);
   if (!rt.activeBubble) return;
   const wasBorderPort = rt.activeBubble.kind === 'border_port';
   rt.activeBubble.overlay.destroy();
   rt.activeBubble = null;
   rt.bubbleLayer.removeChildren();
-  if (wasBorderPort) rt.borderBridge?.onActiveBubbleCleared();
-  rt.callbacks.onOfflineGateChanged?.();
-  rt.callbacks.onOnboardingUiChanged?.();
+  if (wasBorderPort && options.notifyBorderCleared) {
+    rt.borderBridge?.onActiveBubbleCleared();
+  }
+  if (options.notifyUi) {
+    rt.callbacks.onOfflineGateChanged?.();
+    rt.callbacks.onOnboardingUiChanged?.();
+  }
+}
+
+/** 关掉气泡，地图上跟着它的高亮也一起去掉。 */
+export function clearActiveBubble(rt: BuildHostRuntime): void {
+  teardownActiveBubble(rt, { notifyUi: true, notifyBorderCleared: true });
 }
 
 function getSafeTopPx(metrics: UiLayoutMetrics): number {
@@ -250,7 +261,8 @@ interface AnchoredBubbleParams {
 
 /** 关掉原来的气泡，在一格上打开新的；地图高亮要在这之后设置。 */
 export function mountAnchoredBubble(rt: BuildHostRuntime, params: AnchoredBubbleParams): void {
-  clearActiveBubble(rt);
+  const isBorderPort = params.kind === 'border_port';
+  teardownActiveBubble(rt, { notifyUi: false, notifyBorderCleared: !isBorderPort });
   const {
     kind,
     tile,
@@ -293,5 +305,7 @@ export function mountAnchoredBubble(rt: BuildHostRuntime, params: AnchoredBubble
     ...(hold ? { hold } : {}),
   };
   rt.callbacks.onOfflineGateChanged?.();
-  rt.callbacks.onOnboardingUiChanged?.();
+  if (!isBorderPort) {
+    rt.callbacks.onOnboardingUiChanged?.();
+  }
 }

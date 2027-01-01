@@ -88,7 +88,7 @@ interface MapGuideRuntime {
   outroBlocked: boolean;
   outroFinishedNotified: boolean;
   outroTrack: OutroCameraTrack | null;
-  onCameraRedrewOutroBoat: (() => void) | null;
+  suppressCameraBoatRedraw: boolean;
 }
 
 function drawIsoTileDiamond(
@@ -240,11 +240,6 @@ function renderPointerFrame(rt: MapGuideRuntime): void {
       motion.startX + (motion.endX - motion.startX) * t,
       motion.startY + (motion.endY - motion.startY) * t,
     );
-    drawPointerFinger(rt.pointerGraphics, {
-      scale: 1,
-      rippleRadius: 12,
-      rippleAlpha: motion.rippleAlpha,
-    });
   } else {
     rt.pointerGraphics.position.set(motion.x, motion.y);
     drawPointerFinger(rt.pointerGraphics, computePointerPulseMetrics(phase01));
@@ -277,18 +272,32 @@ function renderStaticGuideOverlay(rt: MapGuideRuntime): void {
   const drawer = STATIC_MAP_GUIDE_DRAWERS[vm.spotlightTarget];
   if (drawer) {
     rt.activePointerMotion = drawer(rt, mapView);
+    if (rt.activePointerMotion?.kind === 'drag') {
+      drawPointerFinger(rt.pointerGraphics, {
+        scale: 1,
+        rippleRadius: 12,
+        rippleAlpha: rt.activePointerMotion.rippleAlpha,
+      });
+    }
     renderPointerFrame(rt);
   }
 }
 
-function sampleBoatPath(
+export interface BoatPathSample {
+  readonly current: GridPoint;
+  readonly from: GridPoint;
+  readonly to: GridPoint;
+}
+
+/** 按进度采样河船所在位置与当前河段起终点，供末帧切线朝向计算。 */
+export function sampleBoatPath(
   path: readonly GridPoint[],
   progress01: number,
-): { readonly current: GridPoint; readonly ahead: GridPoint } | null {
+): BoatPathSample | null {
   if (path.length === 0) return null;
   if (path.length === 1) {
     const only = path[0];
-    return only ? { current: only, ahead: { x: only.x + 1, y: only.y } } : null;
+    return only ? { current: only, from: only, to: { x: only.x + 1, y: only.y } } : null;
   }
   const clamped = Math.max(0, Math.min(1, progress01));
   const scaled = clamped * (path.length - 1);
@@ -299,7 +308,8 @@ function sampleBoatPath(
   if (!a || !b) return null;
   return {
     current: { x: a.x + (b.x - a.x) * frac, y: a.y + (b.y - a.y) * frac },
-    ahead: b,
+    from: a,
+    to: b,
   };
 }
 
@@ -336,8 +346,9 @@ function drawOutroBoat(rt: MapGuideRuntime): void {
   const sample = sampleBoatPath(vm.outroBoatPath, t);
   if (!sample) return;
   const curScreen = mapView.tileToScreen(sample.current.x, sample.current.y, false);
-  const aheadScreen = mapView.tileToScreen(sample.ahead.x, sample.ahead.y, false);
-  const angleRad = Math.atan2(aheadScreen.y - curScreen.y, aheadScreen.x - curScreen.x);
+  const fromScreen = mapView.tileToScreen(sample.from.x, sample.from.y, false);
+  const toScreen = mapView.tileToScreen(sample.to.x, sample.to.y, false);
+  const angleRad = Math.atan2(toScreen.y - fromScreen.y, toScreen.x - fromScreen.x);
   const boatScale = Math.max(0.85, Math.min(1.25, mapView.camera.getState().zoom * 1.6));
   drawCargoBoat(rt.boatGraphics, {
     cx: curScreen.x,
@@ -356,13 +367,10 @@ function applyOutroFrame(rt: MapGuideRuntime): void {
     return;
   }
   const t = Math.max(0, Math.min(1, rt.outroProgress));
-  const cameraRedrawState = { drawn: false };
   if (rt.outroTrack) {
     const eased = 1 - (1 - t) ** 3;
     const { startX, startY, startZoom, targetX, targetY, targetZoom } = rt.outroTrack;
-    rt.onCameraRedrewOutroBoat = () => {
-      cameraRedrawState.drawn = true;
-    };
+    rt.suppressCameraBoatRedraw = true;
     try {
       mapView.setCameraInstant(
         startX + (targetX - startX) * eased,
@@ -370,12 +378,10 @@ function applyOutroFrame(rt: MapGuideRuntime): void {
         startZoom + (targetZoom - startZoom) * eased,
       );
     } finally {
-      rt.onCameraRedrewOutroBoat = null;
+      rt.suppressCameraBoatRedraw = false;
     }
   }
-  if (!cameraRedrawState.drawn) {
-    drawOutroBoat(rt);
-  }
+  drawOutroBoat(rt);
 }
 
 function syncOutroState(rt: MapGuideRuntime, vm: OnboardingViewModel): void {
@@ -448,7 +454,7 @@ function createMapGuideRuntime(deps: {
     outroBlocked: false,
     outroFinishedNotified: false,
     outroTrack: null,
-    onCameraRedrewOutroBoat: null,
+    suppressCameraBoatRedraw: false,
   };
 }
 
@@ -476,9 +482,8 @@ export function createOnboardingMapGuide(deps: {
     },
     redrawForCamera() {
       renderStaticGuideOverlay(rt);
-      if (rt.outroActive) {
+      if (rt.outroActive && !rt.suppressCameraBoatRedraw) {
         drawOutroBoat(rt);
-        rt.onCameraRedrewOutroBoat?.();
       }
     },
     step: (deltaMs) => {

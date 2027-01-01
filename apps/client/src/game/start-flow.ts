@@ -3332,6 +3332,13 @@ function handleAdSlotPreviewUpdated(rt: FlowRuntime, slotPreview: SlotPreviewRes
 
 function handleAdMailUpdated(rt: FlowRuntime, mail: MailItem, mailVersion?: number): void {
   rt.activeCitySession?.mail.applyExternalMailUpdate(mail, mailVersion);
+  const isResolvedLevel2Reward =
+    mail.kind === 'level_reward' &&
+    mail.payload.level === 2 &&
+    (mail.rewardClaimed === true || mail.resolvedAt !== null);
+  if (isResolvedLevel2Reward) {
+    rt.onboarding.observeLevelRewardClaimed(2);
+  }
 }
 
 function handleAdServerFatalOrMaintenance(rt: FlowRuntime, error: GameClientError): void {

@@ -20,11 +20,18 @@ import {
 import { createCitySimSession } from '../../game/city-sim-bridge';
 import { createMailController } from '../../game/mail-controller';
 import { createOnboardingController, TUTORIAL_STEP } from '../../game/onboarding-controller';
+import type { RewardedAdController } from '../../game/rewarded-ad-controller';
 import type { CityScreenState } from '../../game/start-flow';
+import type { CityMapView } from '../../render/city-map-view';
 import { collectTexts, findByLabel, installMockCanvasAdapter, pressButton } from '../test-helpers';
 import { createCityHud } from './city-hud';
 import { createCityScreen } from './city-screen';
-import { ONBOARDING_OUTRO_DURATION_MS } from './onboarding-map-guide';
+import * as onboardingDraw from './onboarding-draw';
+import {
+  createOnboardingMapGuide,
+  ONBOARDING_OUTRO_DURATION_MS,
+  sampleBoatPath,
+} from './onboarding-map-guide';
 import { createDocumentModal } from './privacy-screen';
 import { createTutorialDemoScreen } from './tutorial-demo-screen';
 import type { UiLayoutMetrics } from './types';
@@ -797,5 +804,243 @@ describe('工作单元 4 UI：跳过按钮排布、A3/A3b/A3c 引导层、结束
 
     screen.destroy();
     borderController.dispose();
+  });
+
+  it('已打开可接线头 A 时直接切换点开另一可接线头 B，B 的首次“去接上” G2 横幅与手指正常显示', async () => {
+    const terrain = makeRiverTerrain();
+    const storage = makeMemoryTestStorage();
+    const session = createCitySimSession({ terrain, level: 4, money: 5_000_000 });
+    const pairN = makeIncomingPair('N');
+    const pairS = makeIncomingPair('S');
+    const borderController = createBorderController({
+      cityId: 'city-onb-1',
+      session,
+      client: {
+        listBorderPorts: vi.fn(() =>
+          Promise.resolve({
+            serverTime: NOW_MS,
+            portsVersion: 1,
+            runningPort: { pairId: 'pair_N', kind: 'rail' as const, side: 'a' as const },
+            pairs: [pairN, pairS],
+          }),
+        ),
+        checkBorderEdge: vi.fn(),
+      },
+      storage,
+      getPlayerId: () => 'player_onb_ab',
+      getIsOnline: () => true,
+      now: () => NOW_MS,
+    });
+    await borderController.refreshBorderPorts();
+
+    const screen = createCityScreen(
+      METRICS,
+      makeCityState(terrain, { city: { ...makeCityState(terrain).city, level: 4 } }),
+      {
+        onRetryTerrain: () => undefined,
+        simSession: session,
+        borderController,
+        frozenSim: true,
+        now: () => NOW_MS,
+      },
+    );
+
+    // 打开线头 A（pair_N）显示 G2 引导
+    expect(screen.openBorderPortById('pair_N', 'rail')).toBe(true);
+    expect(borderController.getFirstConnectGuideState()).toEqual({
+      stage: 'g2_button',
+      pairId: 'pair_N',
+      kind: 'rail',
+    });
+    expect(findByLabel(screen.view, 'onboarding-first-connect-g2_button')).not.toBeNull();
+
+    // 不关 A 直接切换点开另一可接线头 B（pair_S）→ B 的 G2 引导与手指正常显示，不被清回 idle
+    expect(screen.openBorderPortById('pair_S', 'rail')).toBe(true);
+    expect(borderController.getFirstConnectGuideState()).toEqual({
+      stage: 'g2_button',
+      pairId: 'pair_S',
+      kind: 'rail',
+    });
+    expect(findByLabel(screen.view, 'onboarding-first-connect-g2_button')).not.toBeNull();
+    expect(findByLabel(screen.view, 'onboarding-first-connect-pointer')?.visible).toBe(true);
+
+    screen.destroy();
+    borderController.dispose();
+  });
+
+  it('SSV 同步命中翻倍领 2 级奖（outcome.mail === undefined）仍完成引导、关闭 H1 并播完 outro', async () => {
+    const terrain = makeRiverTerrain(true);
+    const session = createCitySimSession({ terrain, level: 2, money: 3_500_000 });
+    session.getState().tutorialStep = TUTORIAL_STEP.CLAIM_LEVEL2_REWARD;
+    const onGuideEnd = vi.fn();
+
+    const lv2Mail = {
+      id: 'mail-lv2-ssv',
+      category: 'pending' as const,
+      kind: 'level_reward' as const,
+      payload: { level: 2, money: 500_000 },
+      createdAt: NOW_MS - 1_000,
+      readAt: null,
+      resolvedAt: null,
+      expiresAt: null,
+      rewardClaimed: false,
+    };
+    const mailController = createMailController({
+      session,
+      cityId: 'city-onb-1',
+      getIsOnline: () => true,
+      now: () => NOW_MS,
+      client: {
+        listMails: vi.fn(() =>
+          Promise.resolve({
+            serverTime: NOW_MS,
+            mailVersion: 1,
+            pendingCount: 1,
+            unreadNoticeCount: 0,
+            items: [lv2Mail],
+          }),
+        ),
+        markMailsRead: vi.fn(),
+        claimMailReward: vi.fn(),
+      },
+    });
+    await mailController.refreshMails(NOW_MS);
+
+    const mockAdController = {
+      isVideoAdAvailable: vi.fn(() => true),
+      getTouchpointState: vi.fn(() => ({
+        purpose: 'double_level_reward' as const,
+        available: true,
+        mode: 'video' as const,
+        freeRemaining: 0,
+        disabledReason: null,
+        busy: false,
+      })),
+      getPendingMoney: vi.fn(() => null),
+      subscribe: vi.fn(() => () => undefined),
+      trigger: vi.fn(() =>
+        Promise.resolve({
+          status: 'completed' as const,
+          mode: 'video' as const,
+          purpose: 'double_level_reward' as const,
+          targetId: 'mail-lv2-ssv',
+        }),
+      ),
+    } as unknown as RewardedAdController;
+
+    const onboardingController = createOnboardingController({
+      terrain,
+      getState: () => session.getState(),
+      hasUnclaimedLevel2Reward: () => true,
+      onGuideEnd,
+    });
+    const screen = createCityScreen(
+      METRICS,
+      makeCityState(terrain, { city: { ...makeCityState(terrain).city, level: 2 } }),
+      {
+        onRetryTerrain: () => undefined,
+        simSession: session,
+        mailController,
+        adController: mockAdController,
+        onboardingController,
+        frozenSim: true,
+        now: () => NOW_MS,
+      },
+    );
+
+    screen.openMailScreen('pending');
+    const doubleBtn = findByLabel(
+      screen.view,
+      'mail-reward-double-mail-lv2-ssv',
+    ) as ButtonContainer | null;
+    expect(doubleBtn).not.toBeNull();
+    if (!doubleBtn) return;
+
+    pressButton(doubleBtn);
+    await vi.waitFor(() => {
+      expect(onboardingController.getViewModel().tutorialStep).toBe(TUTORIAL_STEP.COMPLETED);
+      expect(findByLabel(screen.view, 'mail-fullscreen-content')).toBeNull();
+    });
+    expect(onboardingController.getViewModel().outroActive).toBe(true);
+    screen.tickFrame(ONBOARDING_OUTRO_DURATION_MS + 100);
+    expect(onGuideEnd).toHaveBeenCalledTimes(1);
+
+    screen.destroy();
+    mailController.dispose();
+    onboardingController.dispose();
+  });
+
+  it('结束河船 progress01 === 1.0 末帧保持河段切线朝向（不突变回 0 rad），且拖动手指每帧不重复重绘', () => {
+    const path = [
+      { x: 10, y: 20 },
+      { x: 14, y: 26 },
+      { x: 16, y: 34 },
+    ];
+    const endSample = sampleBoatPath(path, 1);
+    expect(endSample).toEqual({
+      current: { x: 16, y: 34 },
+      from: { x: 14, y: 26 },
+      to: { x: 16, y: 34 },
+    });
+
+    const tileToScreen = (tx: number, ty: number) => ({
+      x: (tx - ty) * 16 + 200,
+      y: (tx + ty) * 8 + 100,
+    });
+    const expectedFrom = tileToScreen(14, 26);
+    const expectedTo = tileToScreen(16, 34);
+    const expectedAngle = Math.atan2(expectedTo.y - expectedFrom.y, expectedTo.x - expectedFrom.x);
+    expect(Math.abs(expectedAngle)).toBeGreaterThan(0.1);
+
+    const drawBoatSpy = vi.spyOn(onboardingDraw, 'drawCargoBoat');
+    const drawFingerSpy = vi.spyOn(onboardingDraw, 'drawPointerFinger');
+    let mapGuide: ReturnType<typeof createOnboardingMapGuide> | null = null;
+    const mockMapView = {
+      tileToScreen,
+      camera: { getState: () => ({ worldX: 0, worldY: 0, zoom: 1 }) },
+      setCameraInstant: vi.fn(() => {
+        mapGuide?.redrawForCamera();
+      }),
+    } as unknown as CityMapView;
+
+    const terrain = makeRiverTerrain(true);
+    const session = createCitySimSession({ terrain, level: 1, money: 3_500_000 });
+    const onboardingController = createOnboardingController({
+      terrain,
+      getState: () => session.getState(),
+    });
+    mapGuide = createOnboardingMapGuide({
+      getMapView: () => mockMapView,
+      getController: () => onboardingController,
+    });
+
+    // 验证 drag 模式下进入时只画一次手指，后续 step 仅更新位置不再调 drawPointerFinger
+    onboardingController.setUiContext({ trayOpen: false, activeTool: 'two_lane' });
+    drawFingerSpy.mockClear();
+    mapGuide.sync(onboardingController.getViewModel());
+    expect(drawFingerSpy).toHaveBeenCalledTimes(1);
+    mapGuide.step(200);
+    mapGuide.step(200);
+    expect(drawFingerSpy).toHaveBeenCalledTimes(1);
+
+    // 验证末帧 progress01 === 1.0 船头角度与河段切线一致，且同帧只画一次船
+    drawBoatSpy.mockClear();
+    mapGuide.sync({
+      ...onboardingController.getViewModel(),
+      active: false,
+      outroActive: true,
+      outroReason: 'completed',
+      outroBoatPath: path,
+    });
+    drawBoatSpy.mockClear();
+    mapGuide.setOutroProgress(1);
+    expect(drawBoatSpy).toHaveBeenCalledTimes(1);
+    const callArg = drawBoatSpy.mock.calls[0]?.[1];
+    expect(callArg?.angleRad).toBeCloseTo(expectedAngle, 6);
+
+    drawBoatSpy.mockRestore();
+    drawFingerSpy.mockRestore();
+    mapGuide.destroy();
+    onboardingController.dispose();
   });
 });

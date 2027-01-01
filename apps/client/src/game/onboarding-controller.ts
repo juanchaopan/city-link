@@ -260,9 +260,9 @@ function reconcileAtLevel2OrAbove(
   isMailListLoaded: boolean,
 ): TutorialStep {
   if (current === TUTORIAL_STEP.ROAD) return TUTORIAL_STEP.COMPLETED;
-  if (current <= TUTORIAL_STEP.LEVEL_UP_2) {
+  if (current <= TUTORIAL_STEP.CLAIM_LEVEL2_REWARD) {
     if (hasUnclaimedLevel2Reward) return TUTORIAL_STEP.CLAIM_LEVEL2_REWARD;
-    // 站内信首次刷新完成前暂不终结为 COMPLETED，防止异步竞态跳过首城 2 级领奖引导
+    // 站内信首次刷新完成前暂不终结为 COMPLETED，防止异步竞态跳过首城 2 级领奖引导或丢失断网提示
     return isMailListLoaded ? TUTORIAL_STEP.COMPLETED : current;
   }
   return current;
@@ -575,9 +575,52 @@ function buildViewModel(rt: OnboardingRuntime): OnboardingViewModel {
   };
 }
 
+function isGoalChipsEqual(a: OnboardingGoalChips, b: OnboardingGoalChips): boolean {
+  return (
+    a.visible === b.visible &&
+    a.buildingGrown === b.buildingGrown &&
+    a.firstTaxReceived === b.firstTaxReceived &&
+    a.level2Reached === b.level2Reached
+  );
+}
+
+function isViewModelCoreEqual(a: OnboardingViewModel, b: OnboardingViewModel): boolean {
+  return (
+    a.active === b.active &&
+    a.tutorialEnabled === b.tutorialEnabled &&
+    a.tutorialStep === b.tutorialStep &&
+    a.majorStep === b.majorStep &&
+    a.maskMode === b.maskMode &&
+    a.showSkipButton === b.showSkipButton &&
+    a.skipConfirmVisible === b.skipConfirmVisible
+  );
+}
+
+function isViewModelStatusEqual(a: OnboardingViewModel, b: OnboardingViewModel): boolean {
+  return (
+    a.spotlightTarget === b.spotlightTarget &&
+    a.bannerText === b.bannerText &&
+    a.isOnline === b.isOnline &&
+    a.canLevelUpNow === b.canLevelUpNow &&
+    a.outroActive === b.outroActive &&
+    a.outroReason === b.outroReason &&
+    a.outroBoatPath === b.outroBoatPath
+  );
+}
+
+function isViewModelEqual(a: OnboardingViewModel, b: OnboardingViewModel): boolean {
+  return (
+    isViewModelCoreEqual(a, b) &&
+    isViewModelStatusEqual(a, b) &&
+    isGoalChipsEqual(a.goalChips, b.goalChips)
+  );
+}
+
 function publish(rt: OnboardingRuntime): OnboardingViewModel {
   const vm = buildViewModel(rt);
-  if (!rt.disposed) rt.store.set(vm);
+  if (!rt.disposed && !isViewModelEqual(rt.store.get(), vm)) {
+    rt.store.set(vm);
+  }
   return vm;
 }
 
@@ -683,7 +726,7 @@ function handleZonePainted(rt: OnboardingRuntime, zoneType: BrushZoneType | Zone
 
 function handleLevelUpRitualClosed(rt: OnboardingRuntime, rewardGranted: boolean): boolean {
   if (!rt.tutorialEnabled) return false;
-  if (normalizeTutorialStep(rt.options.getState().tutorialStep) !== TUTORIAL_STEP.LEVEL_UP_2) {
+  if (normalizeTutorialStep(rt.options.getState().tutorialStep) > TUTORIAL_STEP.LEVEL_UP_2) {
     return false;
   }
   if (rewardGranted) {
@@ -706,18 +749,27 @@ function handleLevel2RewardClaimed(rt: OnboardingRuntime): boolean {
   return true;
 }
 
+function isOnboardingFinishedOrDisabled(rt: OnboardingRuntime): boolean {
+  return (
+    !rt.tutorialEnabled ||
+    normalizeTutorialStep(rt.options.getState().tutorialStep) >= TUTORIAL_STEP.COMPLETED
+  );
+}
+
 function createStepProgressionActions(rt: OnboardingRuntime) {
   return {
     onRoadBuilt: (grade?: RoadGrade) => handleRoadBuilt(rt, grade),
     onUtilityBuilt: (kind: string) => handleUtilityBuilt(rt, kind),
     onZonePainted: (zoneType: BrushZoneType | ZoneType) => handleZonePainted(rt, zoneType),
     onPositiveTaxReceived(): boolean {
+      if (isOnboardingFinishedOrDisabled(rt)) return false;
       rt.hasPositiveTaxInCity = true;
       const advanced = tryAdvanceWaitBuildingAndTax(rt);
       publish(rt);
       return advanced;
     },
     onSimulationTick(): void {
+      if (isOnboardingFinishedOrDisabled(rt)) return;
       if (hasLedgerPositiveTax(rt.options.getState())) rt.hasPositiveTaxInCity = true;
       tryAdvanceWaitBuildingAndTax(rt);
       publish(rt);

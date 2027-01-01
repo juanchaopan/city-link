@@ -263,7 +263,6 @@ function createOnboardingSceneContext(
 ): {
   readonly screen: CityScreenView;
   readonly onboardingController: OnboardingController;
-  readonly session: ReturnType<typeof createCitySimSession>;
 } {
   const terrain = createOnboardingShowcaseTerrain();
   const level = seed.level ?? 1;
@@ -305,7 +304,7 @@ function createOnboardingSceneContext(
     },
   );
   screen.setOnboardingPointerPhase(0.5);
-  return { screen, onboardingController, session };
+  return { screen, onboardingController };
 }
 
 function buildA3Step1Scene(metrics: UiLayoutMetrics, openSkipConfirm: boolean): Container {

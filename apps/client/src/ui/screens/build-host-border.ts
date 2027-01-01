@@ -591,8 +591,6 @@ function enterConnectModeAction(ctx: BridgeContext, port: BorderPortDisplayItem)
 
 function openPortBubbleAction(ctx: BridgeContext, port: BorderPortDisplayItem): void {
   const nowMs = resolveSimNowMs(ctx.rt);
-  ctx.controller.openPortBubbleForGuide(port.pairId, port.kind, nowMs);
-
   const tradeInfo =
     port.displayStatus === 'connected'
       ? getBorderPortTradeInfo(ctx.rt.simSession.getState(), port.pairId, port.kind)
@@ -622,6 +620,7 @@ function openPortBubbleAction(ctx: BridgeContext, port: BorderPortDisplayItem): 
       ? ctx.controller.getMainRoadHighlightTiles().mainComponentTiles
       : [],
   );
+  ctx.controller.openPortBubbleForGuide(port.pairId, port.kind, nowMs);
 }
 
 function flyToPortAction(ctx: BridgeContext, target: BorderPortFlyTarget): void {

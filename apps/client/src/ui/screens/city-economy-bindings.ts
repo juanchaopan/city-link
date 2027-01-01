@@ -457,18 +457,53 @@ function handleWatchVideoMoney(deps: CityFeatureBindingDeps, guard: DisposalGuar
     });
 }
 
+function isPendingLevel2RewardMail(rt: CityScreenRuntime, mailId: string, nowMs: number): boolean {
+  const item = rt.mailController
+    ?.getMailViewModel(nowMs)
+    .pendingItems.find((entry) => entry.id === mailId);
+  return item?.kind === 'level_reward' && item.rewardLevel === 2;
+}
+
+function applyCompletedDoubleMailReward(
+  deps: CityFeatureBindingDeps,
+  outcome: Extract<
+    Awaited<ReturnType<NonNullable<CityScreenRuntime['adController']>['trigger']>>,
+    { readonly status: 'completed' }
+  >,
+  isTargetLevel2Reward: boolean,
+  wasWaitingLevel2Reward: boolean,
+): void {
+  const { rt, actions } = deps;
+  if (outcome.mail) {
+    rt.mailController?.applyExternalMailUpdate(outcome.mail, outcome.mailVersion);
+  }
+  const isLevel2Reward =
+    isTargetLevel2Reward ||
+    (outcome.mail?.kind === 'level_reward' && outcome.mail.payload.level === 2);
+  if (isLevel2Reward) {
+    completeLevel2RewardOnboardingAndCloseMail(deps, wasWaitingLevel2Reward);
+  }
+  deps.onRefreshHudFromControllers();
+  const sub = pickController(
+    actions.notifySubscribeController,
+    actions.getNotifySubscribeController,
+  );
+  void sub?.triggerSubscribe('claim_level_reward');
+}
+
 function handleDoubleMailReward(
   deps: CityFeatureBindingDeps,
   guard: DisposalGuard,
   mailId: string,
 ): void {
-  const { rt, actions } = deps;
+  const { rt } = deps;
   if (!rt.adController) {
     showNotice(rt, '激励视频服务未就绪');
     return;
   }
   const wasWaitingLevel2Reward =
     rt.onboardingController?.getViewModel().tutorialStep === TUTORIAL_STEP.CLAIM_LEVEL2_REWARD;
+  const isTargetLevel2Reward = isPendingLevel2RewardMail(rt, mailId, resolveNowMs(deps));
   const isOnline = resolveConnectionStatus(rt.state) === 'online';
   void rt.adController
     .trigger({
@@ -481,18 +516,7 @@ function handleDoubleMailReward(
     .then((outcome) => {
       if (guard.isDisposed()) return;
       if (outcome.status === 'completed') {
-        if (outcome.mail) {
-          rt.mailController?.applyExternalMailUpdate(outcome.mail, outcome.mailVersion);
-          if (outcome.mail.payload.level === 2) {
-            completeLevel2RewardOnboardingAndCloseMail(deps, wasWaitingLevel2Reward);
-          }
-        }
-        deps.onRefreshHudFromControllers();
-        const sub = pickController(
-          actions.notifySubscribeController,
-          actions.getNotifySubscribeController,
-        );
-        void sub?.triggerSubscribe('claim_level_reward');
+        applyCompletedDoubleMailReward(deps, outcome, isTargetLevel2Reward, wasWaitingLevel2Reward);
         return;
       }
       if (outcome.status === 'failed') {

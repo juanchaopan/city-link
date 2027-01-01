@@ -511,7 +511,7 @@ describe('新手引导状态机与推荐几何计算（onboarding-controller）'
     assertZoneGuideAdjacentAndFlat(terrain, roadTileSet, indGuide.tiles);
   });
 
-  it('站内信未首次刷新前不误终结 Lv2 首城引导，且 setUiContext 值相等早退不重复通知', () => {
+  it('站内信未首次刷新前不误终结 Lv2 首城引导，且云档为 Lv2 + step=7 已领完自动收敛为 COMPLETED', () => {
     const terrain = makeRiverTerrain(32);
     const state = createCitySimState({ level: 2, money: 3_500_000 });
     state.tutorialStep = TUTORIAL_STEP.LEVEL_UP_2;
@@ -535,12 +535,110 @@ describe('新手引导状态机与推荐几何计算（onboarding-controller）'
     expect(ctrl.getViewModel().active).toBe(true);
     expect(ctrl.getViewModel().spotlightTarget).toBe('mail_button');
 
-    // setUiContext 值相等早退，不触发 store 通知
+    // 跨设备重启云档为 level=2, tutorialStep=7：站内信未加载（或离线）保持 7 且保留断网提示
+    const step7Offline = createCitySimState({ level: 2, money: 3_500_000 });
+    step7Offline.tutorialStep = TUTORIAL_STEP.CLAIM_LEVEL2_REWARD;
+    let step7MailLoaded = false;
+    const step7Ctrl = createOnboardingController({
+      terrain,
+      getState: () => step7Offline,
+      initialIsOnline: false,
+      isMailListLoaded: () => step7MailLoaded,
+      hasUnclaimedLevel2Reward: () => false,
+    });
+    expect(step7Offline.tutorialStep).toBe(TUTORIAL_STEP.CLAIM_LEVEL2_REWARD);
+    expect(step7Ctrl.getViewModel().active).toBe(true);
+    expect(step7Ctrl.getViewModel().bannerText).toContain('联网后打开信封领取 2 级升级奖励');
+
+    // 站内信加载完成后发现 2 级奖励已领完 → 自动收敛为 COMPLETED (8)
+    step7MailLoaded = true;
+    expect(step7Ctrl.reconcile()).toBe(TUTORIAL_STEP.COMPLETED);
+    expect(step7Offline.tutorialStep).toBe(TUTORIAL_STEP.COMPLETED);
+    expect(step7Ctrl.getViewModel().active).toBe(false);
+  });
+
+  it('第 4 步（无遮罩自由建造）未收税提前升到 2 级关闭仪式不卡死：首城推 7，次城直接推 8 + outro', () => {
+    const terrain = makeRiverTerrain(32);
+
+    // 首城：尚在 WAIT_BUILDING_AND_TAX (5)，未收税即升 2 级并关闭 B3 仪式
+    const firstCity = createCitySimState({ level: 1, money: 3_500_000 });
+    firstCity.tutorialStep = TUTORIAL_STEP.WAIT_BUILDING_AND_TAX;
+    const firstCtrl = createOnboardingController({ terrain, getState: () => firstCity });
+    firstCity.level = 2;
+    expect(firstCtrl.onLevelUpRitualClosed(true)).toBe(true);
+    expect(firstCity.tutorialStep).toBe(TUTORIAL_STEP.CLAIM_LEVEL2_REWARD);
+    expect(firstCtrl.getViewModel().spotlightTarget).toBe('mail_button');
+
+    // 次城：尚在 WAIT_BUILDING_AND_TAX (5)，升 2 级关闭 B3b 仪式（rewardGranted=false）直接完成并启动 outro
+    const secondCity = createCitySimState({ level: 1, money: 3_500_000 });
+    secondCity.tutorialStep = TUTORIAL_STEP.WAIT_BUILDING_AND_TAX;
+    const onGuideEnd = vi.fn();
+    const secondCtrl = createOnboardingController({
+      terrain,
+      getState: () => secondCity,
+      onGuideEnd,
+    });
+    secondCity.level = 2;
+    expect(secondCtrl.onLevelUpRitualClosed(false)).toBe(true);
+    expect(secondCity.tutorialStep).toBe(TUTORIAL_STEP.COMPLETED);
+    expect(secondCtrl.getViewModel().outroActive).toBe(true);
+    expect(secondCtrl.getViewModel().outroReason).toBe('completed');
+    secondCtrl.finishOutro();
+    expect(onGuideEnd).toHaveBeenCalledTimes(1);
+  });
+
+  it('整点模拟早退与 publish 浅层相等去重：已完成/跳过/状态未变不触发冗余 store 通知', () => {
+    const terrain = makeRiverTerrain(32);
+    const state = createCitySimState({ level: 1, money: 3_500_000 });
+    const ctrl = createOnboardingController({ terrain, getState: () => state });
+
     const listener = vi.fn();
     ctrl.store.subscribe(listener);
+
+    // 第 1 步修改 UI 上下文仅在视图变化时通知 1 次，相同值早退不重复通知
     expect(ctrl.setUiContext({ trayOpen: true, activeCategory: 'roads' })).toBe(true);
     expect(listener).toHaveBeenCalledTimes(1);
     expect(ctrl.setUiContext({ trayOpen: true, activeCategory: 'roads' })).toBe(false);
     expect(listener).toHaveBeenCalledTimes(1);
+
+    // 第 4 步状态未变时，连续 onSimulationTick 不触发冗余 store 通知
+    state.tutorialStep = TUTORIAL_STEP.WAIT_BUILDING_AND_TAX;
+    ctrl.onSimulationTick();
+    const countAfterStep4 = listener.mock.calls.length;
+    ctrl.onSimulationTick();
+    ctrl.onSimulationTick();
+    expect(listener).toHaveBeenCalledTimes(countAfterStep4);
+
+    // 已完成（COMPLETED）后连续调用 onPositiveTaxReceived / onSimulationTick 均早退不通知
+    state.tutorialStep = TUTORIAL_STEP.COMPLETED;
+    ctrl.reconcile();
+    const countAfterComplete = listener.mock.calls.length;
+    expect(ctrl.onPositiveTaxReceived()).toBe(false);
+    ctrl.onSimulationTick();
+    ctrl.onSimulationTick();
+    expect(listener).toHaveBeenCalledTimes(countAfterComplete);
+
+    // 已跳过（SKIPPED）后同样早退不通知
+    const skippedState = createCitySimState({ level: 1, money: 3_500_000 });
+    skippedState.tutorialStep = TUTORIAL_STEP.SKIPPED;
+    const skippedCtrl = createOnboardingController({ terrain, getState: () => skippedState });
+    const skippedListener = vi.fn();
+    skippedCtrl.store.subscribe(skippedListener);
+    expect(skippedCtrl.onPositiveTaxReceived()).toBe(false);
+    skippedCtrl.onSimulationTick();
+    expect(skippedListener).not.toHaveBeenCalled();
+
+    // 运营关闭（tutorialEnabled=false）后同样早退不通知
+    const disabledState = createCitySimState({ level: 1, money: 3_500_000 });
+    const disabledCtrl = createOnboardingController({
+      terrain,
+      getState: () => disabledState,
+      initialTutorialEnabled: false,
+    });
+    const disabledListener = vi.fn();
+    disabledCtrl.store.subscribe(disabledListener);
+    expect(disabledCtrl.onPositiveTaxReceived()).toBe(false);
+    disabledCtrl.onSimulationTick();
+    expect(disabledListener).not.toHaveBeenCalled();
   });
 });

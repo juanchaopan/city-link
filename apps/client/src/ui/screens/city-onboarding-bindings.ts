@@ -9,11 +9,10 @@ import {
   isAnyStandaloneViewOpen,
 } from './city-screen-runtime';
 import type { OnboardingTargetRect } from './onboarding-draw';
-import { createOnboardingOverlay, type OnboardingOverlayHandle } from './onboarding-overlay';
+import { createOnboardingOverlay } from './onboarding-overlay';
 import type { StartFlowUiActions, UiLayoutMetrics } from './types';
 
 export interface CityOnboardingBindings {
-  readonly overlay: OnboardingOverlayHandle;
   sync(): void;
   onCameraChange(): void;
   step(deltaMs: number): void;
@@ -112,7 +111,6 @@ export function attachCityOnboardingBindings(params: {
   syncAll();
 
   return {
-    overlay,
     sync: syncAll,
     onCameraChange: () => {
       overlay.onCameraChange();
