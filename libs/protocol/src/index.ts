@@ -645,6 +645,7 @@ export const cityCreateResultSchema = z.object({
   usedDefaultName: z.boolean(),
   city: activeCityBootstrapSchema,
   replacedTaken: z.boolean().optional(),
+  playerCityCount: nonNegIntSchema.optional(),
 });
 export type CityCreateResult = z.infer<typeof cityCreateResultSchema>;
 

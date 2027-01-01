@@ -515,6 +515,17 @@ function formatUnlockHint(requiredLevel: number): string {
   return `Lv${String(requiredLevel)} 解锁`;
 }
 
+function computeCategorySlotLayout(
+  categoryCount: number,
+  innerW: number,
+): { readonly btnW: number; readonly catGap: number; readonly demolishExtraGap: number } {
+  const totalSlots = categoryCount + 1;
+  const catGap = 4;
+  const demolishExtraGap = 4;
+  const btnW = Math.floor((innerW - (totalSlots - 1) * catGap - demolishExtraGap) / totalSlots);
+  return { btnW, catGap, demolishExtraGap };
+}
+
 function renderTrayCategories(
   catRow: Container,
   snapshot: ReadonlyBuildStateSnapshot,
@@ -522,10 +533,10 @@ function renderTrayCategories(
   callbacks: BuildTrayCallbacks,
 ): void {
   for (const child of catRow.removeChildren()) child.destroy({ children: true });
-  const totalSlots = snapshot.categories.length + 1;
-  const catGap = 4;
-  const demolishExtraGap = 4;
-  const btnW = Math.floor((innerW - (totalSlots - 1) * catGap - demolishExtraGap) / totalSlots);
+  const { btnW, catGap, demolishExtraGap } = computeCategorySlotLayout(
+    snapshot.categories.length,
+    innerW,
+  );
   snapshot.categories.forEach((cat, idx) => {
     const btn = createCategoryButton({
       meta: cat,
@@ -588,10 +599,7 @@ function computeTrayCategoryRect(
 ): OnboardingTargetRect | null {
   const idx = snapshot.categories.findIndex((c) => c.id === category);
   if (idx < 0) return null;
-  const totalSlots = snapshot.categories.length + 1;
-  const catGap = 4;
-  const demolishExtraGap = 4;
-  const btnW = Math.floor((innerW - (totalSlots - 1) * catGap - demolishExtraGap) / totalSlots);
+  const { btnW, catGap } = computeCategorySlotLayout(snapshot.categories.length, innerW);
   return {
     x: bounds.x + TRAY_PAD_X + idx * (btnW + catGap),
     y: bounds.y + TRAY_PAD_Y + CARD_HEIGHT + DIVIDER_GAP,

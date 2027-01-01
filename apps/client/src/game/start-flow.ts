@@ -466,6 +466,7 @@ function attachCityMailController(
     session,
     client: rt.client,
     cityId: city.cityId,
+    initialMailVersion: city.mailVersion,
     saveManager: syncController?.saveManager,
     now: () => serverNow(rt),
     getIsOnline: () => isCityOnline(rt, city.cityId),
@@ -869,6 +870,7 @@ function handleBaselineSaveLoaded(rt: FlowRuntime, cityId: string, save: CitySav
     ...(snap ? { money: snap.money, creditsApplied: snap.creditsApplied } : {}),
   });
   active.mail.syncLocalState();
+  rt.onboarding.getOnboardingController()?.reconcile();
   void active.offline.handleCityEntry({
     reason: 'baseline_loaded',
     bootstrapClaim: consumePendingBootstrapClaim(rt, cityId),
@@ -2086,7 +2088,7 @@ async function runSubmitName(rt: FlowRuntime): Promise<void> {
   rt.store.set({ ...cur, submitting: true, canSubmit: false, errorText: null });
   try {
     const result = await rt.client.createCity(cur.slotId, cur.validation.normalized, inviteCode);
-    rt.onboarding.onCityCreated(result.alreadyCreated);
+    rt.onboarding.onCityCreated(result.alreadyCreated, result.playerCityCount);
     rt.pendingInviteCode = null;
     rt.lastConsumedInviteCode = null;
     rt.serverTimeOffsetMs = result.serverTime - rt.now();

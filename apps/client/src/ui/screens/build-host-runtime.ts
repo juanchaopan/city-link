@@ -1,5 +1,6 @@
 /** 建造宿主各部分共用的状态，以及气泡和轻提示的挂载。 */
 
+import type { BorderPortKind } from '@city-link/protocol';
 import type { TerrainData } from '@city-link/terrain/codec';
 import { Container, Graphics } from 'pixi.js';
 import type { BorderController } from '../../game/border-controller';
@@ -11,7 +12,7 @@ import type {
 import type { CitySimSession, ReadonlyRoadRenderSnapshot } from '../../game/city-sim-bridge';
 import type { HelpPageId } from '../../game/help-catalog';
 import type { LevelController } from '../../game/level-controller';
-import type { OnboardingController, OnboardingUiContext } from '../../game/onboarding-controller';
+import type { OnboardingController } from '../../game/onboarding-controller';
 import type { RewardedAdController } from '../../game/rewarded-ad-controller';
 import type { CityScreenState, SatisfactionTier } from '../../game/start-flow';
 import type { TrafficFlowRequest } from '../../game/traffic-flow-request';
@@ -101,6 +102,11 @@ interface ActiveMapBubble {
     readonly id: number;
     readonly content: ConstructionBubbleContentHandle;
   };
+  readonly borderPort?: {
+    readonly pairId: string;
+    readonly kind: BorderPortKind;
+    readonly connectEnabled: boolean;
+  };
   /** 气泡里要按住才生效的按钮。 */
   readonly hold?: Pick<HoldButtonHandle, 'step' | 'cancelHold'>;
 }
@@ -124,7 +130,6 @@ export interface BuildHostRuntime {
   readonly borderController?: BorderController;
   readonly onboardingController?: OnboardingController;
   readonly adController?: RewardedAdController;
-  lastOnboardingUiCtx: OnboardingUiContext | null;
   borderBridge: BuildHostBorderBridge | null;
   buildController: BuildController;
   readonly syncSink?: BuildSyncSink;
@@ -239,13 +244,23 @@ interface AnchoredBubbleParams {
     readonly height: number;
   };
   readonly construction?: ActiveMapBubble['construction'];
+  readonly borderPort?: ActiveMapBubble['borderPort'];
   readonly hold?: ActiveMapBubble['hold'];
 }
 
 /** 关掉原来的气泡，在一格上打开新的；地图高亮要在这之后设置。 */
 export function mountAnchoredBubble(rt: BuildHostRuntime, params: AnchoredBubbleParams): void {
   clearActiveBubble(rt);
-  const { kind, tile, elevated = false, reachTiles = 0, built, construction, hold } = params;
+  const {
+    kind,
+    tile,
+    elevated = false,
+    reachTiles = 0,
+    built,
+    construction,
+    borderPort,
+    hold,
+  } = params;
   const anchor = rt.mapView
     ? rt.mapView.tileToScreen(tile.x, tile.y, elevated)
     : { x: rt.metrics.width / 2, y: rt.metrics.height * 0.5 };
@@ -274,6 +289,7 @@ export function mountAnchoredBubble(rt: BuildHostRuntime, params: AnchoredBubble
     height: built.height,
     overlay,
     ...(construction ? { construction } : {}),
+    ...(borderPort ? { borderPort } : {}),
     ...(hold ? { hold } : {}),
   };
   rt.callbacks.onOfflineGateChanged?.();

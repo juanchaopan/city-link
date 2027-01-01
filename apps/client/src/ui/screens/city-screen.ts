@@ -515,7 +515,8 @@ function applyHudVisuals(
   for (const child of deps.hudLayer.removeChildren()) child.destroy({ children: true });
   rt.hud = createCityHud(deps.metrics, aligned, rt.clock, deps.hudCallbacks);
   rt.hud.setTrayFocusMode(rt.trayFocusActive);
-  rt.hud.setOnboardingSkipVisible(rt.onboardingSkipVisible);
+  const onboardingVm = rt.onboardingController?.getViewModel();
+  rt.hud.setOnboardingSkipVisible(Boolean(onboardingVm?.active && onboardingVm.showSkipButton));
   rt.hud.setPendingMoneySpinner(
     rt.adPendingStaticPreview || rt.adController?.getPendingMoney()?.phase === 'pending',
   );

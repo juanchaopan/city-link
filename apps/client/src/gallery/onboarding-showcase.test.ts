@@ -69,6 +69,8 @@ describe('新手引导与首次“去接上”效果页 8 个场景', () => {
       const outro = await buildOnboardingGalleryShowcase(id, METRICS);
       expect(findByLabel(outro, 'onboarding-outro-boat')).not.toBeNull();
       expect(findByLabel(outro, 'onboarding-guide-banner')).toBeNull();
+      expect(collectTexts(outro)).toContain('Lv2');
+      expect(findByLabel(outro, 'city-dock-new-star')).not.toBeNull();
       outro.destroy({ children: true });
     }
 

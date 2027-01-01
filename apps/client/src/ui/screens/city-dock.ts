@@ -8,11 +8,12 @@ import type { UiLayoutMetrics } from './types';
 
 const { color, fontSize, radius, size, space } = tokens;
 
-const DOCK_CIRCLE_DIAMETER = 56;
+/** 主城底栏圆形入口按钮直径与整体高度（含底部标签），供引导挖空对齐复用。 */
+export const DOCK_CIRCLE_DIAMETER = 56;
 const DOCK_LABEL_WIDTH = 52;
 const DOCK_LABEL_HEIGHT = 20;
 const DOCK_LABEL_OFFSET_Y = 44;
-const DOCK_TOTAL_HEIGHT = DOCK_LABEL_OFFSET_Y + DOCK_LABEL_HEIGHT;
+export const DOCK_TOTAL_HEIGHT = DOCK_LABEL_OFFSET_Y + DOCK_LABEL_HEIGHT;
 const DOCK_ITEM_GAP = 36;
 const DOCK_BOTTOM_MARGIN = space.m;
 const DOCK_OFFLINE_DIAMETER = 20;

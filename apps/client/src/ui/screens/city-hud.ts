@@ -26,7 +26,7 @@ import {
 } from '../format';
 import { createText } from '../text';
 import { tokens } from '../tokens';
-import { createCityBottomDock } from './city-dock';
+import { createCityBottomDock, DOCK_CIRCLE_DIAMETER, DOCK_TOTAL_HEIGHT } from './city-dock';
 import { drawHourglassIcon } from './economy-icons';
 import {
   createOnboardingSkipButton,
@@ -1375,7 +1375,13 @@ function buildHudOnboardingTargets(
   const buildBtn = dock.children.find((child) => child.label === 'city-dock-build') ?? null;
   return {
     build_button: buildBtn
-      ? { x: buildBtn.x, y: buildBtn.y, width: 56, height: 64, shape: 'circle' }
+      ? {
+          x: buildBtn.x,
+          y: buildBtn.y,
+          width: DOCK_CIRCLE_DIAMETER,
+          height: DOCK_TOTAL_HEIGHT,
+          shape: 'circle',
+        }
       : null,
     level_badge: {
       x: layout.leftX,

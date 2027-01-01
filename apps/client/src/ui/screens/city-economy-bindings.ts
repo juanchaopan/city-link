@@ -14,6 +14,7 @@ import type {
   NoticeMailViewItem,
   PendingMailViewItem,
 } from '../../game/mail-controller';
+import { TUTORIAL_STEP } from '../../game/onboarding-controller';
 import { formatCardMoney } from '../format';
 import type { OverlayStack } from '../overlay';
 import { readAdTouchpointSnapshot } from './ad-touchpoint-ui';
@@ -357,12 +358,26 @@ function handleBorderStubPressed(deps: CityFeatureBindingDeps, item: PendingMail
   else rt.mapView?.flyToOverview();
 }
 
+function completeLevel2RewardOnboardingAndCloseMail(
+  deps: CityFeatureBindingDeps,
+  wasWaitingLevel2Reward: boolean,
+): void {
+  const { rt, overlayStack } = deps;
+  const triggered = rt.onboardingController?.onLevel2RewardClaimed() === true;
+  const vm = rt.onboardingController?.getViewModel();
+  if (triggered || (wasWaitingLevel2Reward && vm?.outroActive && vm.outroReason === 'completed')) {
+    overlayStack.clearFullScreens();
+  }
+}
+
 function handleClaimMailReward(
   deps: CityFeatureBindingDeps,
   guard: DisposalGuard,
   mailId: string,
 ): void {
   const { rt, actions } = deps;
+  const wasWaitingLevel2Reward =
+    rt.onboardingController?.getViewModel().tutorialStep === TUTORIAL_STEP.CLAIM_LEVEL2_REWARD;
   const pending = rt.mailController?.claimLevelReward(mailId);
   if (!pending) return;
   void pending
@@ -374,7 +389,7 @@ function handleClaimMailReward(
       }
       deps.onRefreshHudFromControllers();
       if (res.mail.payload.level === 2) {
-        rt.onboardingController?.onLevel2RewardClaimed();
+        completeLevel2RewardOnboardingAndCloseMail(deps, wasWaitingLevel2Reward);
       }
       // start-flow 创建的 mailController 已通过 onLevelRewardClaimed 触发订阅；
       // 仅当外部单独注入 mailController + notifySubscribeController 时由此处兜底触发，避免重复。
@@ -452,6 +467,8 @@ function handleDoubleMailReward(
     showNotice(rt, '激励视频服务未就绪');
     return;
   }
+  const wasWaitingLevel2Reward =
+    rt.onboardingController?.getViewModel().tutorialStep === TUTORIAL_STEP.CLAIM_LEVEL2_REWARD;
   const isOnline = resolveConnectionStatus(rt.state) === 'online';
   void rt.adController
     .trigger({
@@ -467,7 +484,7 @@ function handleDoubleMailReward(
         if (outcome.mail) {
           rt.mailController?.applyExternalMailUpdate(outcome.mail, outcome.mailVersion);
           if (outcome.mail.payload.level === 2) {
-            rt.onboardingController?.onLevel2RewardClaimed();
+            completeLevel2RewardOnboardingAndCloseMail(deps, wasWaitingLevel2Reward);
           }
         }
         deps.onRefreshHudFromControllers();

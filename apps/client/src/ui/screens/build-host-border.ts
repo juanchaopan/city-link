@@ -604,9 +604,6 @@ function openPortBubbleAction(ctx: BridgeContext, port: BorderPortDisplayItem): 
       onPressConnect: (target) => {
         enterConnectModeAction(ctx, target);
       },
-      onDismissFirstConnectGuide: () => {
-        ctx.controller.dismissFirstConnectGuide();
-      },
     },
     { nowMs, showFirstConnectGuide: false, tradeInfo },
   );
@@ -614,6 +611,11 @@ function openPortBubbleAction(ctx: BridgeContext, port: BorderPortDisplayItem): 
     kind: 'border_port',
     tile: getBorderTileCoord(port.edge, port.cell),
     built,
+    borderPort: {
+      pairId: port.pairId,
+      kind: port.kind,
+      connectEnabled: port.connectButton.visible && port.connectButton.enabled,
+    },
   });
   ctx.rt.mapView?.setMainRoadHighlightTiles(
     isIncomingStatus(port.displayStatus)
@@ -1028,6 +1030,7 @@ function handleBackFromBuildAction(ctx: BridgeContext): boolean {
   ctx.controller.clearStrokeEdgeCheckCache();
   ctx.lastDragPreview = null;
   ctx.rt.mapView?.setBorderDragOverlay(null);
+  ctx.controller.resetFirstConnectGuideToIdle();
   if (!ctx.connectSession) {
     ctx.rt.buildController.setBorderConstraints(null);
     return false;
@@ -1051,6 +1054,7 @@ function createPreviewAndSessionMethods(ctx: BridgeContext) {
       ctx.controller.clearStrokeEdgeCheckCache();
       ctx.lastDragPreview = null;
       ctx.rt.mapView?.setBorderDragOverlay(null);
+      ctx.controller.resetFirstConnectGuideToIdle();
       if (!ctx.connectSession) {
         ctx.rt.buildController.setBorderConstraints(null);
         ctx.rt.mapView?.setMainRoadHighlightTiles([]);
@@ -1075,6 +1079,9 @@ function createPreviewAndSessionMethods(ctx: BridgeContext) {
     syncBuildPreview(snapshot: ReadonlyBuildStateSnapshot): BorderPreviewSyncResult {
       if (snapshot.mode !== 'build') {
         if (ctx.connectSession && snapshot.mode === 'idle') ctx.connectSession = null;
+        if (ctx.controller.getFirstConnectGuideState().stage === 'g3_d4b_place') {
+          ctx.controller.resetFirstConnectGuideToIdle();
+        }
         ctx.lastDragPreview = null;
         clearMapBorderPreviewOverlays(ctx.rt);
         return EMPTY_PREVIEW_SYNC;
@@ -1111,6 +1118,9 @@ function createBubbleAndNavMethods(ctx: BridgeContext) {
       flyToPortAction(ctx, target);
     },
     onActiveBubbleCleared() {
+      if (!ctx.connectSession) {
+        ctx.controller.resetFirstConnectGuideToIdle();
+      }
       if (!ctx.connectSession && !ctx.lastDragPreview) {
         ctx.rt.mapView?.setMainRoadHighlightTiles([]);
       }

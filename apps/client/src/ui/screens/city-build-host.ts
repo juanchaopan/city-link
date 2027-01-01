@@ -322,45 +322,55 @@ function syncTrayOrModeLayer(
   }
 }
 
-function syncOnboardingUiContext(rt: BuildHostRuntime, snapshot: ReadonlyBuildStateSnapshot): void {
+function syncOnboardingUiContext(
+  rt: BuildHostRuntime,
+  snapshot: ReadonlyBuildStateSnapshot,
+): boolean {
   const ctrl = rt.onboardingController;
-  if (!ctrl) return;
+  if (!ctrl) return false;
   const trayOpen = snapshot.mode === 'tray';
   const activeCategory = trayOpen ? snapshot.selectedCategory : null;
   const activeTool =
     snapshot.mode === 'build' || snapshot.mode === 'demolish' ? snapshot.activeTool : null;
-  const prev = rt.lastOnboardingUiCtx;
-  if (
-    prev?.trayOpen === trayOpen &&
-    prev.activeCategory === activeCategory &&
-    prev.activeTool === activeTool
-  ) {
-    return;
-  }
-  const next = { trayOpen, activeCategory, activeTool };
-  rt.lastOnboardingUiCtx = next;
-  ctrl.setUiContext(next);
+  return ctrl.setUiContext({ trayOpen, activeCategory, activeTool });
 }
 
 function notifyOnboardingAfterBuildConfirm(
   rt: BuildHostRuntime,
   snapshot: ReadonlyBuildStateSnapshot,
-): void {
+): boolean {
   const ctrl = rt.onboardingController;
   const tool = snapshot.activeTool;
-  if (!ctrl || !tool) return;
+  if (!ctrl || !tool) return false;
   if (isRoadBuildTool(tool)) {
-    ctrl.onRoadBuilt(tool);
-    return;
+    return ctrl.onRoadBuilt(tool);
   }
   if (isFacilityPlaceTool(tool)) {
     const spec = resolveFacilityPlaceToolSpec(tool);
-    if (spec?.kind === 'utility_plant') ctrl.onUtilityBuilt(spec.subtype);
-    return;
+    return spec?.kind === 'utility_plant' ? ctrl.onUtilityBuilt(spec.subtype) : false;
   }
   if (isZoneBuildTool(tool)) {
-    ctrl.onZonePainted(toolToBrushZoneType(tool));
+    return ctrl.onZonePainted(toolToBrushZoneType(tool));
   }
+  return false;
+}
+
+function syncTransportHubHighlightIfNeeded(
+  rt: BuildHostRuntime,
+  snapshot: ReadonlyBuildStateSnapshot,
+  nowMs: number,
+): boolean {
+  if (
+    !rt.mapView ||
+    snapshot.mode !== 'build' ||
+    snapshot.facilityValidHighlightTiles.length > 0 ||
+    !isTransportHubTool(snapshot.activeTool)
+  ) {
+    return false;
+  }
+  const prevVersion = snapshot.version;
+  rt.buildController.setFacilityHighlightViewport(rt.mapView.getVisibleTileBounds());
+  return rt.buildController.getSnapshot(nowMs).version !== prevVersion;
 }
 
 function syncBuildUiFromController(
@@ -372,29 +382,20 @@ function syncBuildUiFromController(
   const simSnap = rt.simSession.getRenderSnapshot(nowMs);
   const hudDelta = absorbHudDelta(rt, simSnap);
 
-  if (
-    rt.mapView &&
-    snapshot.mode === 'build' &&
-    snapshot.facilityValidHighlightTiles.length === 0 &&
-    isTransportHubTool(snapshot.activeTool)
-  ) {
-    const prevVersion = snapshot.version;
-    rt.buildController.setFacilityHighlightViewport(rt.mapView.getVisibleTileBounds());
-    if (rt.buildController.getSnapshot(nowMs).version !== prevVersion) return;
-  }
+  if (syncTransportHubHighlightIfNeeded(rt, snapshot, nowMs)) return;
   syncMapPreviewAndSnapshot(rt, snapshot, simSnap);
   syncTrayOrModeLayer(rt, snapshot, simSnap);
   syncDemolishBubbleFromSnapshot(rt, snapshot, simSnap);
   syncUndoButtonView(rt, nowMs, snapshot.mode);
-  syncOnboardingUiContext(rt, snapshot);
+  const uiCtxChanged = syncOnboardingUiContext(rt, snapshot);
   rt.callbacks.onModeOrStateChanged({
     mode: snapshot.mode,
     ...hudDelta,
-    hasNewBuildCards: rt.levelController
-      ? rt.levelController.hasAnyUnseenNewTag()
-      : snapshot.hasAnyNewTag,
+    hasNewBuildCards: resolveHasNewBuildCards(rt, snapshot),
   });
-  rt.callbacks.onOnboardingUiChanged?.();
+  if (!uiCtxChanged) {
+    rt.callbacks.onOnboardingUiChanged?.();
+  }
   rt.callbacks.onSimSnapshotUpdated?.(simSnap);
 }
 
@@ -455,7 +456,9 @@ function createHostModeUi(rt: BuildHostRuntime): BuildModeUiHandle {
       if (rt.borderBridge?.confirmBorderPreview(snapshot, nowMs)) return;
       const res = rt.buildController.confirmPreview(nowMs);
       if (res.ok) {
-        notifyOnboardingAfterBuildConfirm(rt, snapshot);
+        if (notifyOnboardingAfterBuildConfirm(rt, snapshot)) {
+          rt.buildController.exitBuildMode();
+        }
       } else if (res.errorCode === 'INSUFFICIENT_FUNDS') {
         showToastMessage(rt, '资金不足，可拖动把手缩短路线');
       }
@@ -617,7 +620,6 @@ function createBuildHostRuntime(options: CityBuildHostOptions): BuildHostRuntime
     borderController: options.borderController,
     onboardingController: options.onboardingController,
     adController: options.adController,
-    lastOnboardingUiCtx: null,
     borderBridge: null,
     buildController: null as unknown as BuildController,
     syncSink: options.syncSink,
@@ -803,9 +805,35 @@ function resolveOnboardingTrayTargetRect(
   return null;
 }
 
+function isBorderBubbleConnectableForGuide(
+  rt: BuildHostRuntime,
+  borderPort: {
+    readonly pairId: string;
+    readonly kind: BorderPortKind;
+    readonly connectEnabled: boolean;
+  },
+): boolean {
+  const guide = rt.borderController?.getFirstConnectGuideState();
+  if (
+    guide?.stage !== 'g2_button' ||
+    guide.pairId !== borderPort.pairId ||
+    guide.kind !== borderPort.kind
+  ) {
+    return false;
+  }
+  const latest = rt.borderController?.getPortDisplay(
+    borderPort.pairId,
+    borderPort.kind,
+    resolveSimNowMs(rt),
+  );
+  if (latest) return latest.connectButton.visible && latest.connectButton.enabled;
+  return borderPort.connectEnabled;
+}
+
 function resolveBorderConnectGuideAnchors(rt: BuildHostRuntime): FirstConnectGuideAnchors | null {
   const bubble = rt.activeBubble;
-  if (bubble?.kind !== 'border_port') return null;
+  if (bubble?.kind !== 'border_port' || !bubble.borderPort) return null;
+  if (!isBorderBubbleConnectableForGuide(rt, bubble.borderPort)) return null;
   const placement = bubble.overlay.getPlacement();
   const btnWrap = bubble.content.children.find(
     (child) => child.label === 'border-connect-action-wrap',

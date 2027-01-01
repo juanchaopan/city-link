@@ -18,6 +18,7 @@ import {
   makeTestBorderSide,
 } from '../../game/border-test-helpers';
 import { createCitySimSession } from '../../game/city-sim-bridge';
+import { createMailController } from '../../game/mail-controller';
 import { createOnboardingController, TUTORIAL_STEP } from '../../game/onboarding-controller';
 import type { CityScreenState } from '../../game/start-flow';
 import { collectTexts, findByLabel, installMockCanvasAdapter, pressButton } from '../test-helpers';
@@ -488,5 +489,313 @@ describe('工作单元 4 UI：跳过按钮排布、A3/A3b/A3c 引导层、结束
     expect(text).toContain('上手时长');
     expect(text).toContain('不含个人身份信息');
     privacyModal.destroy({ children: true });
+  });
+
+  it('端到端走完第 1–3 步（0→1→2→3→4→5）确认建造自动退出建造模式绝不软锁，且建造模式下确认跳过自动退回主城', () => {
+    const terrain = makeRiverTerrain(true);
+    const session = createCitySimSession({ terrain, level: 1, money: 3_500_000 });
+    const onboardingController = createOnboardingController({
+      terrain,
+      getState: () => session.getState(),
+    });
+    let simNowMs = NOW_MS;
+    const screen = createCityScreen(METRICS, makeCityState(terrain), {
+      onRetryTerrain: () => undefined,
+      simSession: session,
+      onboardingController,
+      frozenSim: true,
+      now: () => simNowMs,
+    });
+    const host = screen.buildHost;
+    expect(host).not.toBeNull();
+    if (!host) return;
+
+    const assertReadyForNextBuild = () => {
+      expect(host.buildController.getMode()).toBe('idle');
+      const hudLayer = findByLabel(screen.view, 'city-hud-layer');
+      expect(hudLayer?.visible).toBe(true);
+      const buildBtn = findByLabel(screen.view, 'city-dock-build');
+      expect(buildBtn).not.toBeNull();
+      const scrim = findByLabel(screen.view, 'onboarding-dimmed-scrim') as Graphics | null;
+      if (scrim?.hitArea && buildBtn) {
+        expect(scrim.hitArea.contains(buildBtn.x + 28, buildBtn.y + 28)).toBe(false);
+      }
+    };
+
+    // 0 -> 1：修路
+    pressButton(findByLabel(screen.view, 'city-dock-build') as ButtonContainer);
+    host.buildController.selectTool('two_lane');
+    const recRoad = onboardingController.getRecommendedRoad();
+    expect(recRoad).not.toBeNull();
+    if (!recRoad) return;
+    host.buildController.beginStroke(recRoad.start.x, recRoad.start.y);
+    host.buildController.updateStroke(recRoad.end.x, recRoad.end.y);
+    host.buildController.endStroke();
+    pressButton(findByLabel(screen.view, 'build-preview-confirm') as ButtonContainer);
+    expect(onboardingController.getViewModel().tutorialStep).toBe(TUTORIAL_STEP.WATER_PLANT);
+    assertReadyForNextBuild();
+    // 推进模拟时间使新修两车道完工，便于第 3 步真实划区校验通过
+    simNowMs += 120_000;
+    session.stepFrame(simNowMs);
+
+    // 1 -> 2：建水厂
+    pressButton(findByLabel(screen.view, 'city-dock-build') as ButtonContainer);
+    host.buildController.selectCategory('utilities');
+    host.buildController.selectTool('water_plant');
+    const waterAnchor = onboardingController.getWaterPlantCandidates().recommendedAnchor;
+    expect(waterAnchor).not.toBeNull();
+    if (!waterAnchor) return;
+    host.buildController.setFacilityPlacementAnchor(waterAnchor.x, waterAnchor.y);
+    pressButton(findByLabel(screen.view, 'build-preview-confirm') as ButtonContainer);
+    expect(onboardingController.getViewModel().tutorialStep).toBe(TUTORIAL_STEP.POWER_PLANT);
+    assertReadyForNextBuild();
+
+    // 2 -> 3：建火电厂
+    pressButton(findByLabel(screen.view, 'city-dock-build') as ButtonContainer);
+    host.buildController.selectCategory('utilities');
+    host.buildController.selectTool('thermal_power_plant');
+    const powerAnchor = onboardingController.getPowerPlantCandidates().recommendedAnchor;
+    expect(powerAnchor).not.toBeNull();
+    if (!powerAnchor) return;
+    host.buildController.setFacilityPlacementAnchor(powerAnchor.x, powerAnchor.y);
+    pressButton(findByLabel(screen.view, 'build-preview-confirm') as ButtonContainer);
+    expect(onboardingController.getViewModel().tutorialStep).toBe(TUTORIAL_STEP.ZONE_RESIDENTIAL);
+    assertReadyForNextBuild();
+
+    // 3 -> 4：划住宅区
+    pressButton(findByLabel(screen.view, 'city-dock-build') as ButtonContainer);
+    host.buildController.selectCategory('zones');
+    host.buildController.selectTool('zone_residential');
+    const resGuide = onboardingController.getZoneGuideCandidate('residential');
+    expect(resGuide).not.toBeNull();
+    if (!resGuide) return;
+    host.buildController.beginStroke(resGuide.start.x, resGuide.start.y);
+    host.buildController.updateStroke(resGuide.end.x, resGuide.end.y);
+    host.buildController.endStroke();
+    pressButton(findByLabel(screen.view, 'build-preview-confirm') as ButtonContainer);
+    expect(onboardingController.getViewModel().tutorialStep).toBe(TUTORIAL_STEP.ZONE_INDUSTRIAL);
+    assertReadyForNextBuild();
+
+    // 4 -> 5：划工业区
+    pressButton(findByLabel(screen.view, 'city-dock-build') as ButtonContainer);
+    host.buildController.selectCategory('zones');
+    host.buildController.selectTool('zone_industrial');
+    const indGuide = onboardingController.getZoneGuideCandidate('industrial');
+    expect(indGuide).not.toBeNull();
+    if (!indGuide) return;
+    host.buildController.beginStroke(indGuide.start.x, indGuide.start.y);
+    host.buildController.updateStroke(indGuide.end.x, indGuide.end.y);
+    host.buildController.endStroke();
+    pressButton(findByLabel(screen.view, 'build-preview-confirm') as ButtonContainer);
+    expect(onboardingController.getViewModel().tutorialStep).toBe(
+      TUTORIAL_STEP.WAIT_BUILDING_AND_TAX,
+    );
+    expect(host.buildController.getMode()).toBe('idle');
+    expect(findByLabel(screen.view, 'city-hud-layer')?.visible).toBe(true);
+    expect(findByLabel(screen.view, 'onboarding-dimmed-scrim')).toBeNull();
+
+    // 建造模式下点跳过 → 确认跳过，自动退出建造模式再播河船动效
+    host.buildController.selectTool('two_lane');
+    expect(host.buildController.getMode()).toBe('build');
+    pressButton(findByLabel(screen.view, 'onboarding-build-skip-button') as ButtonContainer);
+    pressButton(findByLabel(screen.view, 'onboarding-skip-confirm-btn') as ButtonContainer);
+    expect(host.buildController.getMode()).toBe('idle');
+    expect(onboardingController.getViewModel().outroActive).toBe(true);
+
+    screen.destroy();
+    onboardingController.dispose();
+  });
+
+  it('全屏浮层打开期间暂缓河船结束动效，H1 领取 2 级奖励自动关闭 H1 后完整播完 outro 并触发 finishOutro', async () => {
+    const terrain = makeRiverTerrain(true);
+    const session = createCitySimSession({ terrain, level: 2, money: 3_500_000 });
+    session.getState().tutorialStep = TUTORIAL_STEP.CLAIM_LEVEL2_REWARD;
+    const onGuideEnd = vi.fn();
+
+    const lv2Mail = {
+      id: 'mail-lv2',
+      category: 'pending' as const,
+      kind: 'level_reward' as const,
+      payload: { level: 2, money: 500_000 },
+      createdAt: NOW_MS - 1_000,
+      readAt: null,
+      resolvedAt: null,
+      expiresAt: null,
+      rewardClaimed: false,
+    };
+    const mailController = createMailController({
+      session,
+      cityId: 'city-onb-1',
+      getIsOnline: () => true,
+      now: () => NOW_MS,
+      client: {
+        listMails: vi.fn(() =>
+          Promise.resolve({
+            serverTime: NOW_MS,
+            mailVersion: 1,
+            pendingCount: 1,
+            unreadNoticeCount: 0,
+            items: [lv2Mail],
+          }),
+        ),
+        markMailsRead: vi.fn(),
+        claimMailReward: vi.fn(() =>
+          Promise.resolve({
+            serverTime: NOW_MS,
+            mailVersion: 2,
+            alreadyClaimed: false,
+            credit: {
+              id: 'cred-lv2',
+              seq: 1,
+              source: 'level_reward' as const,
+              sourceId: 'mail-lv2',
+              amount: 500_000,
+              gameDate: 1,
+              createdAt: NOW_MS,
+              cityId: 'city-onb-1',
+            },
+            mail: { ...lv2Mail, resolvedAt: NOW_MS, rewardClaimed: true },
+          }),
+        ),
+      },
+    });
+    await mailController.refreshMails(NOW_MS);
+
+    const onboardingController = createOnboardingController({
+      terrain,
+      getState: () => session.getState(),
+      hasUnclaimedLevel2Reward: () => true,
+      onGuideEnd,
+    });
+    const screen = createCityScreen(
+      METRICS,
+      makeCityState(terrain, { city: { ...makeCityState(terrain).city, level: 2 } }),
+      {
+        onRetryTerrain: () => undefined,
+        simSession: session,
+        mailController,
+        onboardingController,
+        frozenSim: true,
+        now: () => NOW_MS,
+      },
+    );
+
+    // 1) 打开 H1 全屏站内信
+    screen.openMailScreen('pending');
+    expect(findByLabel(screen.view, 'mail-fullscreen-content')).not.toBeNull();
+
+    // 在 H1 点击领取 2 级升级奖励 → 自动关闭 H1 回到主城并启动 outro
+    const claimBtn = findByLabel(
+      screen.view,
+      'mail-reward-claim-mail-lv2',
+    ) as ButtonContainer | null;
+    expect(claimBtn).not.toBeNull();
+    if (!claimBtn) return;
+    pressButton(claimBtn);
+    await vi.waitFor(() => {
+      expect(onboardingController.getViewModel().tutorialStep).toBe(TUTORIAL_STEP.COMPLETED);
+      expect(findByLabel(screen.view, 'mail-fullscreen-content')).toBeNull();
+    });
+    expect(onboardingController.getViewModel().outroActive).toBe(true);
+    expect(onGuideEnd).not.toHaveBeenCalled();
+
+    // 回到主城后再打开全屏浮层期间 step(5000) 不会推进 outro
+    screen.openMailScreen('pending');
+    expect(findByLabel(screen.view, 'mail-fullscreen-content')).not.toBeNull();
+    screen.tickFrame(5_000);
+    expect(onboardingController.getViewModel().outroActive).toBe(true);
+    expect(onGuideEnd).not.toHaveBeenCalled();
+
+    // 关闭全屏浮层后，推进 2,400ms 播完 outro 并回调 finishOutro / onGuideEnd
+    pressButton(findByLabel(screen.view, 'fullscreen-back-button') as ButtonContainer);
+    expect(findByLabel(screen.view, 'mail-fullscreen-content')).toBeNull();
+    screen.tickFrame(ONBOARDING_OUTRO_DURATION_MS + 100);
+    expect(onboardingController.getViewModel().outroActive).toBe(false);
+    expect(onGuideEnd).toHaveBeenCalledTimes(1);
+
+    screen.destroy();
+    mailController.dispose();
+    onboardingController.dispose();
+  });
+
+  it('首次“去接上”退出接线模式横幅立即清除不标完成，切换至禁用线头 B 不误指灰按钮', async () => {
+    const terrain = makeRiverTerrain();
+    const storage = makeMemoryTestStorage();
+    const session = createCitySimSession({ terrain, level: 4, money: 5_000_000 });
+    const pairN = makeIncomingPair('N');
+    const pairE = makeTestBorderPair({
+      pairId: 'pair_E',
+      edge: 'E',
+      neighborSlotId: 'slot_E',
+      neighborCityId: 'city_E',
+      neighborName: '东岸市',
+      neighborAvatarId: 3,
+      neighborProtectedUntil: 0,
+      ports: {
+        rail: makeTestBorderPort({
+          cell: 128,
+          // 排队等待中的禁用线头（去接上按钮灰掉不可点）
+          ourSide: makeTestBorderSide({ state: 'queued', deadline: null }),
+          neighborSide: makeTestBorderSide({ head: 'rail', matched: true, state: 'connected' }),
+        }),
+      },
+    });
+    const borderController = createBorderController({
+      cityId: 'city-onb-1',
+      session,
+      client: {
+        listBorderPorts: vi.fn(() =>
+          Promise.resolve({
+            serverTime: NOW_MS,
+            portsVersion: 1,
+            runningPort: { pairId: 'pair_N', kind: 'rail' as const, side: 'a' as const },
+            pairs: [pairN, pairE],
+          }),
+        ),
+        checkBorderEdge: vi.fn(),
+      },
+      storage,
+      getPlayerId: () => 'player_onb_2',
+      getIsOnline: () => true,
+      now: () => NOW_MS,
+    });
+    await borderController.refreshBorderPorts();
+
+    const screen = createCityScreen(
+      METRICS,
+      makeCityState(terrain, { city: { ...makeCityState(terrain).city, level: 4 } }),
+      {
+        onRetryTerrain: () => undefined,
+        simSession: session,
+        borderController,
+        frozenSim: true,
+        now: () => NOW_MS,
+      },
+    );
+
+    // 打开可接线头 N → 展示 G2 轻提示与手指
+    expect(screen.openBorderPortById('pair_N', 'rail')).toBe(true);
+    expect(findByLabel(screen.view, 'onboarding-first-connect-g2_button')).not.toBeNull();
+    expect(findByLabel(screen.view, 'onboarding-first-connect-pointer')?.visible).toBe(true);
+
+    // 进入 G3 放置模式后点顶部返回/切换工具退出接线模式 → 横幅立刻清除且未标已完成
+    pressButton(findByLabel(screen.view, 'border-connect-button') as ButtonContainer);
+    expect(findByLabel(screen.view, 'onboarding-first-connect-g3_d4b_place')).not.toBeNull();
+    screen.buildHost?.buildController.exitBuildMode();
+    expect(findByLabel(screen.view, 'onboarding-first-connect-g3_d4b_place')).toBeNull();
+    expect(borderController.getFirstConnectGuideState().stage).toBe('idle');
+    expect(borderController.shouldShowFirstConnectStubGuide()).toBe(true);
+
+    // 重新打开可接线头 N 后直接切换打开禁用线头 E → 绝不误指灰按钮
+    expect(screen.openBorderPortById('pair_N', 'rail')).toBe(true);
+    expect(findByLabel(screen.view, 'onboarding-first-connect-g2_button')).not.toBeNull();
+    expect(screen.openBorderPortById('pair_E', 'rail')).toBe(true);
+    expect(findByLabel(screen.view, 'onboarding-first-connect-g2_button')).toBeNull();
+    expect(findByLabel(screen.view, 'onboarding-first-connect-pointer')?.visible).toBe(false);
+    expect(borderController.getFirstConnectGuideState().stage).toBe('idle');
+    expect(borderController.shouldShowFirstConnectStubGuide()).toBe(true);
+
+    screen.destroy();
+    borderController.dispose();
   });
 });

@@ -7,6 +7,7 @@ import type { OnboardingGoalChips, OnboardingMajorStep } from '../../game/onboar
 import { createActionButton } from '../components';
 import { createText } from '../text';
 import { tokens } from '../tokens';
+import { stopPointerDown } from './bubble-parts';
 import {
   createArchitectAvatar,
   drawGoalCheckGlyph,
@@ -25,12 +26,6 @@ const PROGRESS_SEG_COUNT = 5;
 const PROGRESS_SEG_W = 24;
 const PROGRESS_SEG_H = 6;
 const PROGRESS_SEG_GAP = 6;
-
-function stopDown(target: Container): void {
-  target.on('pointerdown', (event) => {
-    event.stopPropagation();
-  });
-}
 
 function drawBannerSegments(
   g: Graphics,
@@ -101,7 +96,7 @@ export function createOnboardingGuideBanner(params: {
 
   view.eventMode = 'static';
   view.hitArea = new Rectangle(0, 0, params.width, height);
-  stopDown(view);
+  stopPointerDown(view);
   return { view, height };
 }
 
@@ -174,7 +169,7 @@ export function createSkipConfirmCard(params: {
 
   card.eventMode = 'static';
   card.hitArea = new Rectangle(0, 0, cardW, cardH);
-  stopDown(card);
+  stopPointerDown(card);
   const maxX = Math.max(space.s, params.metrics.width - cardW - space.s);
   const x = Math.max(
     space.s,
@@ -301,7 +296,7 @@ function createCloseHintButton(onDismiss: () => void): ButtonContainer {
   btn.label = 'onboarding-first-connect-close';
   const pad = Math.ceil((size.minTouch - dim) / 2);
   btn.hitArea = new Rectangle(-pad, -pad, size.minTouch, size.minTouch);
-  stopDown(btn);
+  stopPointerDown(btn);
   btn.onPress.connect(() => {
     onDismiss();
   });

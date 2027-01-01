@@ -37,15 +37,30 @@ export const ONBOARDING_OUTRO_TARGET_ZOOM = 0.62;
 
 export interface OnboardingMapGuideHandle {
   readonly view: Container;
-  sync(vm: OnboardingViewModel): void;
+  sync(vm: OnboardingViewModel, options?: { readonly blockOutro?: boolean }): void;
+  setOutroBlocked(blocked: boolean): void;
   redrawForCamera(): void;
   step(deltaMs: number): void;
   setPointerPhase(phase01: number | null): void;
   setOutroProgress(progress01: number): void;
   setOutroPaused(paused: boolean): void;
-  getOutroProgress(): number;
   destroy(): void;
 }
+
+type MapPointerMotion =
+  | {
+      readonly kind: 'drag';
+      readonly startX: number;
+      readonly startY: number;
+      readonly endX: number;
+      readonly endY: number;
+      readonly rippleAlpha: number;
+    }
+  | {
+      readonly kind: 'tap';
+      readonly x: number;
+      readonly y: number;
+    };
 
 interface OutroCameraTrack {
   readonly startX: number;
@@ -64,13 +79,16 @@ interface MapGuideRuntime {
   readonly getMapView: () => CityMapView | null;
   readonly getController: () => OnboardingController | null;
   currentVm: OnboardingViewModel | null;
+  activePointerMotion: MapPointerMotion | null;
   pointerElapsedMs: number;
   frozenPointerPhase: number | null;
   outroActive: boolean;
   outroProgress: number;
   outroPaused: boolean;
+  outroBlocked: boolean;
   outroFinishedNotified: boolean;
   outroTrack: OutroCameraTrack | null;
+  onCameraRedrewOutroBoat: (() => void) | null;
 }
 
 function drawIsoTileDiamond(
@@ -116,8 +134,7 @@ function drawRecommendedRoadGuide(
   rt: MapGuideRuntime,
   mapView: CityMapView,
   road: RecommendedRoadSegment,
-  phase01: number,
-): void {
+): MapPointerMotion {
   const p0 = mapView.tileToScreen(road.start.x, road.start.y, false);
   const p1 = mapView.tileToScreen(road.end.x, road.end.y, false);
   const zoom = mapView.camera.getState().zoom;
@@ -132,23 +149,16 @@ function drawRecommendedRoadGuide(
     .lineTo(p1.x, p1.y)
     .stroke({ color: color.envNeutral, width: bandW, cap: 'round', alpha: 0.62 });
   drawDashedLine(rt.guideGraphics, p0, p1);
-
-  const t = resolveDragPhaseProgress(phase01);
-  const fx = p0.x + (p1.x - p0.x) * t;
-  const fy = p0.y + (p1.y - p0.y) * t;
-  rt.pointerGraphics.position.set(fx, fy);
-  drawPointerFinger(rt.pointerGraphics, { scale: 1, rippleRadius: 12, rippleAlpha: 0.45 });
-  rt.pointerGraphics.visible = true;
+  return { kind: 'drag', startX: p0.x, startY: p0.y, endX: p1.x, endY: p1.y, rippleAlpha: 0.45 };
 }
 
 function drawUtilityGuide(
   rt: MapGuideRuntime,
   mapView: CityMapView,
   kind: 'water' | 'power',
-  phase01: number,
-): void {
+): MapPointerMotion | null {
   const ctrl = rt.getController();
-  if (!ctrl) return;
+  if (!ctrl) return null;
   const candidates =
     kind === 'water' ? ctrl.getWaterPlantCandidates() : ctrl.getPowerPlantCandidates();
   const zoom = mapView.camera.getState().zoom;
@@ -171,108 +181,104 @@ function drawUtilityGuide(
   }
 
   const anchor = candidates.recommendedAnchor;
-  if (!anchor) return;
+  if (!anchor) return null;
   const center = mapView.tileToScreen(anchor.x + 0.5, anchor.y + 0.5, false);
-  rt.pointerGraphics.position.set(center.x, center.y);
-  drawPointerFinger(rt.pointerGraphics, computePointerPulseMetrics(phase01));
-  rt.pointerGraphics.visible = true;
-}
-
-function resolveZoneGuideOrigin(
-  ctrl: OnboardingController,
-  isIndustrial: boolean,
-): GridPoint | null {
-  const road = ctrl.getRecommendedRoad();
-  if (!road) return null;
-  const offset = isIndustrial ? 2 : -3;
-  if (road.orientation === 'horizontal') {
-    return {
-      x: Math.max(1, Math.min(SIM_MAP_SIZE - 5, road.start.x + 1)),
-      y: Math.max(1, Math.min(SIM_MAP_SIZE - 4, road.start.y + offset)),
-    };
-  }
-  return {
-    x: Math.max(1, Math.min(SIM_MAP_SIZE - 4, road.start.x + offset)),
-    y: Math.max(1, Math.min(SIM_MAP_SIZE - 5, road.start.y + 1)),
-  };
+  return { kind: 'tap', x: center.x, y: center.y };
 }
 
 function drawZoneGuide(
   rt: MapGuideRuntime,
   mapView: CityMapView,
   isIndustrial: boolean,
-  phase01: number,
-): void {
+): MapPointerMotion | null {
   const ctrl = rt.getController();
-  if (!ctrl) return;
-  const origin = resolveZoneGuideOrigin(ctrl, isIndustrial);
-  if (!origin) return;
+  if (!ctrl) return null;
+  const candidate = ctrl.getZoneGuideCandidate(isIndustrial ? 'industrial' : 'residential');
+  if (!candidate || candidate.tiles.length === 0) return null;
   const zoom = mapView.camera.getState().zoom;
   const halfW = (TILE_W / 2) * zoom;
   const halfH = (TILE_H / 2) * zoom;
   const fillCol = isIndustrial ? color.zoneIndustrial : color.zoneResidential;
   const strokeCol = isIndustrial ? color.goldBright : color.greenLight;
 
-  for (let dy = 0; dy < 3; dy += 1) {
-    for (let dx = 0; dx < 4; dx += 1) {
-      const pt = mapView.tileToScreen(origin.x + dx, origin.y + dy, false);
-      drawIsoTileDiamond(rt.guideGraphics, pt.x, pt.y, halfW, halfH);
-    }
+  for (const idx of candidate.tiles) {
+    const pt = mapView.tileToScreen(tileXOf(idx, SIM_MAP_SIZE), tileYOf(idx, SIM_MAP_SIZE), false);
+    drawIsoTileDiamond(rt.guideGraphics, pt.x, pt.y, halfW, halfH);
   }
   rt.guideGraphics
     .fill({ color: fillCol, alpha: 0.34 })
     .stroke({ color: strokeCol, width: 1.6, alpha: 0.85 });
 
-  const startPt = mapView.tileToScreen(origin.x, origin.y, false);
-  const endPt = mapView.tileToScreen(origin.x + 3, origin.y + 2, false);
-  const t = resolveDragPhaseProgress(phase01);
-  rt.pointerGraphics.position.set(
-    startPt.x + (endPt.x - startPt.x) * t,
-    startPt.y + (endPt.y - startPt.y) * t,
-  );
-  drawPointerFinger(rt.pointerGraphics, { scale: 1, rippleRadius: 12, rippleAlpha: 0.4 });
-  rt.pointerGraphics.visible = true;
+  const startPt = mapView.tileToScreen(candidate.start.x, candidate.start.y, false);
+  const endPt = mapView.tileToScreen(candidate.end.x, candidate.end.y, false);
+  return {
+    kind: 'drag',
+    startX: startPt.x,
+    startY: startPt.y,
+    endX: endPt.x,
+    endY: endPt.y,
+    rippleAlpha: 0.4,
+  };
 }
 
-function resolvePointerPhase(rt: MapGuideRuntime, target: OnboardingSpotlightTarget): number {
+function resolvePointerPhase(rt: MapGuideRuntime, motion: MapPointerMotion): number {
   if (rt.frozenPointerPhase !== null) return rt.frozenPointerPhase;
-  const isDrag =
-    target === 'map_road_guide' ||
-    target === 'map_zone_residential' ||
-    target === 'map_zone_industrial';
-  const period = isDrag ? ROAD_DRAG_PERIOD_MS : MAP_TAP_PULSE_PERIOD_MS;
+  const period = motion.kind === 'drag' ? ROAD_DRAG_PERIOD_MS : MAP_TAP_PULSE_PERIOD_MS;
   return (rt.pointerElapsedMs % period) / period;
 }
 
-type MapGuideDrawer = (rt: MapGuideRuntime, mapView: CityMapView, phase01: number) => void;
+function renderPointerFrame(rt: MapGuideRuntime): void {
+  const motion = rt.activePointerMotion;
+  if (!motion) {
+    rt.pointerGraphics.visible = false;
+    return;
+  }
+  const phase01 = resolvePointerPhase(rt, motion);
+  if (motion.kind === 'drag') {
+    const t = resolveDragPhaseProgress(phase01);
+    rt.pointerGraphics.position.set(
+      motion.startX + (motion.endX - motion.startX) * t,
+      motion.startY + (motion.endY - motion.startY) * t,
+    );
+    drawPointerFinger(rt.pointerGraphics, {
+      scale: 1,
+      rippleRadius: 12,
+      rippleAlpha: motion.rippleAlpha,
+    });
+  } else {
+    rt.pointerGraphics.position.set(motion.x, motion.y);
+    drawPointerFinger(rt.pointerGraphics, computePointerPulseMetrics(phase01));
+  }
+  rt.pointerGraphics.visible = true;
+}
 
-const MAP_GUIDE_DRAWERS: Readonly<Partial<Record<OnboardingSpotlightTarget, MapGuideDrawer>>> = {
-  map_road_guide: (rt, mapView, phase01) => {
+type StaticMapGuideDrawer = (rt: MapGuideRuntime, mapView: CityMapView) => MapPointerMotion | null;
+
+const STATIC_MAP_GUIDE_DRAWERS: Readonly<
+  Partial<Record<OnboardingSpotlightTarget, StaticMapGuideDrawer>>
+> = {
+  map_road_guide: (rt, mapView) => {
     const road = rt.getController()?.getRecommendedRoad();
-    if (road) drawRecommendedRoadGuide(rt, mapView, road, phase01);
+    return road ? drawRecommendedRoadGuide(rt, mapView, road) : null;
   },
-  map_water_plant: (rt, mapView, phase01) => {
-    drawUtilityGuide(rt, mapView, 'water', phase01);
-  },
-  map_power_plant: (rt, mapView, phase01) => {
-    drawUtilityGuide(rt, mapView, 'power', phase01);
-  },
-  map_zone_residential: (rt, mapView, phase01) => {
-    drawZoneGuide(rt, mapView, false, phase01);
-  },
-  map_zone_industrial: (rt, mapView, phase01) => {
-    drawZoneGuide(rt, mapView, true, phase01);
-  },
+  map_water_plant: (rt, mapView) => drawUtilityGuide(rt, mapView, 'water'),
+  map_power_plant: (rt, mapView) => drawUtilityGuide(rt, mapView, 'power'),
+  map_zone_residential: (rt, mapView) => drawZoneGuide(rt, mapView, false),
+  map_zone_industrial: (rt, mapView) => drawZoneGuide(rt, mapView, true),
 };
 
-function renderMapGuideOverlay(rt: MapGuideRuntime): void {
+function renderStaticGuideOverlay(rt: MapGuideRuntime): void {
   rt.guideGraphics.clear();
+  rt.activePointerMotion = null;
   rt.pointerGraphics.visible = false;
   const vm = rt.currentVm;
   const mapView = rt.getMapView();
   if (!vm?.active || vm.maskMode !== 'map_guided' || !mapView) return;
-  const drawer = MAP_GUIDE_DRAWERS[vm.spotlightTarget];
-  if (drawer) drawer(rt, mapView, resolvePointerPhase(rt, vm.spotlightTarget));
+  const drawer = STATIC_MAP_GUIDE_DRAWERS[vm.spotlightTarget];
+  if (drawer) {
+    rt.activePointerMotion = drawer(rt, mapView);
+    renderPointerFrame(rt);
+  }
 }
 
 function sampleBoatPath(
@@ -350,20 +356,32 @@ function applyOutroFrame(rt: MapGuideRuntime): void {
     return;
   }
   const t = Math.max(0, Math.min(1, rt.outroProgress));
+  const cameraRedrawState = { drawn: false };
   if (rt.outroTrack) {
     const eased = 1 - (1 - t) ** 3;
     const { startX, startY, startZoom, targetX, targetY, targetZoom } = rt.outroTrack;
-    mapView.setCameraInstant(
-      startX + (targetX - startX) * eased,
-      startY + (targetY - startY) * eased,
-      startZoom + (targetZoom - startZoom) * eased,
-    );
+    rt.onCameraRedrewOutroBoat = () => {
+      cameraRedrawState.drawn = true;
+    };
+    try {
+      mapView.setCameraInstant(
+        startX + (targetX - startX) * eased,
+        startY + (targetY - startY) * eased,
+        startZoom + (targetZoom - startZoom) * eased,
+      );
+    } finally {
+      rt.onCameraRedrewOutroBoat = null;
+    }
   }
-  drawOutroBoat(rt);
+  if (!cameraRedrawState.drawn) {
+    drawOutroBoat(rt);
+  }
 }
 
 function syncOutroState(rt: MapGuideRuntime, vm: OnboardingViewModel): void {
   if (vm.outroActive && !rt.outroActive) {
+    // 全屏浮层打开期间暂缓启动，回到主城后再从 0.0 完整播放
+    if (rt.outroBlocked) return;
     rt.outroActive = true;
     rt.outroProgress = 0;
     rt.outroFinishedNotified = false;
@@ -377,14 +395,13 @@ function syncOutroState(rt: MapGuideRuntime, vm: OnboardingViewModel): void {
 }
 
 function stepMapPointer(rt: MapGuideRuntime, deltaMs: number): void {
-  if (rt.frozenPointerPhase !== null) return;
-  if (!rt.currentVm?.active || rt.currentVm.maskMode !== 'map_guided') return;
+  if (rt.frozenPointerPhase !== null || !rt.activePointerMotion) return;
   rt.pointerElapsedMs += deltaMs;
-  renderMapGuideOverlay(rt);
+  renderPointerFrame(rt);
 }
 
 function stepMapOutro(rt: MapGuideRuntime, deltaMs: number): void {
-  if (!rt.outroActive || rt.outroPaused) return;
+  if (!rt.outroActive || rt.outroPaused || rt.outroBlocked) return;
   rt.outroProgress = Math.min(1, rt.outroProgress + deltaMs / ONBOARDING_OUTRO_DURATION_MS);
   applyOutroFrame(rt);
   if (rt.outroProgress >= 1 && !rt.outroFinishedNotified) {
@@ -422,13 +439,16 @@ function createMapGuideRuntime(deps: {
     getMapView: deps.getMapView,
     getController: deps.getController,
     currentVm: null,
+    activePointerMotion: null,
     pointerElapsedMs: 0,
     frozenPointerPhase: null,
     outroActive: false,
     outroProgress: 0,
     outroPaused: false,
+    outroBlocked: false,
     outroFinishedNotified: false,
     outroTrack: null,
+    onCameraRedrewOutroBoat: null,
   };
 }
 
@@ -440,21 +460,33 @@ export function createOnboardingMapGuide(deps: {
   const rt = createMapGuideRuntime(deps);
   return {
     view: rt.view,
-    sync(vm) {
+    sync(vm, options) {
       rt.currentVm = vm;
+      if (options?.blockOutro !== undefined) {
+        rt.outroBlocked = options.blockOutro;
+      }
       syncOutroState(rt, vm);
-      renderMapGuideOverlay(rt);
+      renderStaticGuideOverlay(rt);
+    },
+    setOutroBlocked(blocked) {
+      rt.outroBlocked = blocked;
+      if (!blocked && rt.currentVm) {
+        syncOutroState(rt, rt.currentVm);
+      }
     },
     redrawForCamera() {
-      renderMapGuideOverlay(rt);
-      if (rt.outroActive) drawOutroBoat(rt);
+      renderStaticGuideOverlay(rt);
+      if (rt.outroActive) {
+        drawOutroBoat(rt);
+        rt.onCameraRedrewOutroBoat?.();
+      }
     },
     step: (deltaMs) => {
       stepMapGuideFrame(rt, deltaMs);
     },
     setPointerPhase(phase01) {
       rt.frozenPointerPhase = phase01;
-      renderMapGuideOverlay(rt);
+      renderPointerFrame(rt);
     },
     setOutroProgress(progress01) {
       rt.outroProgress = Math.max(0, Math.min(1, progress01));
@@ -463,7 +495,6 @@ export function createOnboardingMapGuide(deps: {
     setOutroPaused(paused) {
       rt.outroPaused = paused;
     },
-    getOutroProgress: () => rt.outroProgress,
     destroy() {
       rt.view.destroy({ children: true });
     },

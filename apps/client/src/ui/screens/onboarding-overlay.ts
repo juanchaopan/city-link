@@ -75,7 +75,6 @@ export interface OnboardingOverlayHandle {
   setPointerPhase(phase01: number | null): void;
   setOutroProgress(progress01: number): void;
   setOutroPaused(paused: boolean): void;
-  getOutroProgress(): number;
   destroy(): void;
 }
 
@@ -299,7 +298,7 @@ function computeFirstConnectG2BarPos(
 }
 
 function renderFirstConnectGuide(rt: OverlayRuntime): void {
-  for (const ch of rt.firstConnectLayer.removeChildren()) ch.destroy({ children: true });
+  clearLayer(rt.firstConnectLayer);
   rt.firstConnectTargetRect = null;
   rt.firstConnectPointer.visible = false;
   if (rt.deps.isBlockedByFullScreen()) return;
@@ -373,9 +372,10 @@ function syncOnboardingVisuals(rt: OverlayRuntime): void {
   rt.pointerTargetRect = null;
   rt.pointerGraphics.visible = false;
 
+  const blocked = rt.deps.isBlockedByFullScreen();
   const vm = rt.deps.getController()?.getViewModel() ?? null;
-  if (vm) rt.mapGuide.sync(vm);
-  if (vm?.active && !rt.deps.isBlockedByFullScreen()) {
+  if (vm) rt.mapGuide.sync(vm, { blockOutro: blocked });
+  if (vm?.active && !blocked) {
     renderActiveOnboardingHud(rt, vm);
   }
   renderFirstConnectGuide(rt);
@@ -392,7 +392,11 @@ function updateOverlayPointers(rt: OverlayRuntime, phase01: number): void {
 
 function stepOverlayFrame(rt: OverlayRuntime, deltaMs: number): void {
   if (rt.disposed || deltaMs <= 0) return;
-  rt.mapGuide.step(deltaMs);
+  const blocked = rt.deps.isBlockedByFullScreen();
+  rt.mapGuide.setOutroBlocked(blocked);
+  if (!blocked) {
+    rt.mapGuide.step(deltaMs);
+  }
   if (rt.frozenPointerPhase !== null) return;
   if (!rt.pointerTargetRect && !rt.firstConnectTargetRect) return;
   rt.pointerElapsedMs = (rt.pointerElapsedMs + deltaMs) % MAP_TAP_PULSE_PERIOD_MS;
@@ -472,7 +476,6 @@ export function createOnboardingOverlay(deps: OnboardingOverlayDeps): Onboarding
     setOutroPaused: (paused) => {
       rt.mapGuide.setOutroPaused(paused);
     },
-    getOutroProgress: () => rt.mapGuide.getOutroProgress(),
     destroy() {
       rt.disposed = true;
       rt.mapGuide.destroy();

@@ -29,7 +29,6 @@ import type { EconomyViewHandle } from './economy-view';
 import type { LevelUpRitualHandle } from './level-up-ritual';
 import type { MyCityFlowHost } from './my-city-flow-host';
 import type { NameInputModalHandle } from './name-input-card';
-import type { OnboardingOverlayHandle } from './onboarding-overlay';
 import { buildFallbackPopulationSummary } from './population-card';
 import type { PopulationViewEntrySource, PopulationViewHandle } from './population-view';
 import { buildFallbackSatisfactionBreakdown } from './satisfaction-card';
@@ -88,8 +87,6 @@ export interface CityScreenRuntime {
   mailController: MailController | null;
   borderController: BorderController | null;
   onboardingController: OnboardingController | null;
-  onboardingOverlay: OnboardingOverlayHandle | null;
-  onboardingSkipVisible: boolean;
   adController: RewardedAdController | null;
   socialMapController: SocialMapController | null;
   adPendingFx: AdPendingFxHandle | null;
@@ -193,8 +190,6 @@ export function createCityScreenRuntime(
     mailController: null,
     borderController: null,
     onboardingController: null,
-    onboardingOverlay: null,
-    onboardingSkipVisible: false,
     adController: null,
     socialMapController: null,
     adPendingFx: null,

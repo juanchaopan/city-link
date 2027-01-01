@@ -75,9 +75,12 @@ export function createArchitectAvatar(): Container {
   g.circle(18, 18, 9).fill(color.goldLight).stroke({ color: color.brown, width: 1.3 });
   g.circle(15, 18, 1.3).fill(color.ink);
   g.circle(21, 18, 1.3).fill(color.ink);
-  g.arc(18, 20.5, 3, 0.15, Math.PI - 0.15).stroke({ color: color.brown, width: 1.2 });
+  g.moveTo(18 + 3 * Math.cos(0.15), 20.5 + 3 * Math.sin(0.15))
+    .arc(18, 20.5, 3, 0.15, Math.PI - 0.15)
+    .stroke({ color: color.brown, width: 1.2 });
   // 黄色安全帽与帽檐
-  g.arc(18, 13, 10, Math.PI, 0)
+  g.moveTo(8, 13)
+    .arc(18, 13, 10, Math.PI, 0)
     .closePath()
     .fill(color.sunGold)
     .stroke({ color: color.goldStroke, width: 1.4 });

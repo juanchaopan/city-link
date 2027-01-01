@@ -318,6 +318,7 @@ async function enterExistingPlayerCity(
     alreadyCreated: true,
     usedDefaultName: taken.city.name_status === 'default',
     city: bootstrap,
+    playerCityCount: player.city_count,
   };
 }
 
@@ -420,9 +421,11 @@ function buildCityCreateResponse(params: {
   usedDefaultName: boolean;
   slotCtx: SlotContext;
   txInput: ReturnType<typeof buildCreateCityTxInput>;
+  playerCityCount: number;
   replacedTaken?: boolean;
 }): CityCreateResult {
-  const { nowMs, sessionId, usedDefaultName, slotCtx, txInput, replacedTaken } = params;
+  const { nowMs, sessionId, usedDefaultName, slotCtx, txInput, playerCityCount, replacedTaken } =
+    params;
   return {
     serverTime: nowMs,
     sessionId,
@@ -437,6 +440,7 @@ function buildCityCreateResponse(params: {
         portsVersion: txInput.cityInbox.ports_version,
       },
     ),
+    playerCityCount,
     ...(replacedTaken ? { replacedTaken: true } : {}),
   };
 }
@@ -469,6 +473,7 @@ async function commitNewCity(
   params: CommitNewCityParams,
 ): Promise<CityCreateResult | null> {
   const { player, slotCtx, moderated, nowMs } = params;
+  const nextPlayerCityCount = player.city_count + 1;
   const sessionId = deps.generateId();
   const txInput = buildCreateCityTxInput({
     player,
@@ -512,6 +517,7 @@ async function commitNewCity(
     usedDefaultName: moderated.usedDefaultName,
     slotCtx,
     txInput,
+    playerCityCount: nextPlayerCityCount,
     replacedTaken: params.replacedTaken,
   });
 }

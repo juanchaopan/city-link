@@ -94,14 +94,15 @@ export function attachCityOnboardingBindings(params: {
     actions.onboardingController ?? actions.getOnboardingController?.() ?? null;
 
   const overlay = createOnboardingOverlay(buildOnboardingOverlayDeps(metrics, rt, overlayStack));
-  rt.onboardingOverlay = overlay;
   layers.onboardingMapLayer.addChild(overlay.mapLayer);
   layers.onboardingHudLayer.addChild(overlay.hudLayer);
 
   const syncAll = () => {
     const vm = rt.onboardingController?.getViewModel();
-    rt.onboardingSkipVisible = Boolean(vm?.active && vm.showSkipButton);
-    rt.hud.setOnboardingSkipVisible(rt.onboardingSkipVisible);
+    if (vm?.outroActive && rt.buildHost && rt.buildHost.buildController.getMode() !== 'idle') {
+      rt.buildHost.buildController.exitBuildMode();
+    }
+    rt.hud.setOnboardingSkipVisible(Boolean(vm?.active && vm.showSkipButton));
     overlay.sync();
   };
   const unsubOnboarding = rt.onboardingController?.store.subscribe(syncAll);
@@ -132,7 +133,6 @@ export function attachCityOnboardingBindings(params: {
       unsubOnboarding?.();
       unsubBorder?.();
       overlay.destroy();
-      rt.onboardingOverlay = null;
     },
   };
 }

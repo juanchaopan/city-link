@@ -16,6 +16,7 @@ import { createBuildController } from '../game/build-controller';
 import { createCitySimSession } from '../game/city-sim-bridge';
 import {
   createOnboardingController,
+  findRecommendedRoadSegment,
   type OnboardingController,
   TUTORIAL_STEP,
 } from '../game/onboarding-controller';
@@ -62,7 +63,9 @@ export function createOnboardingShowcaseTerrain(): TerrainData {
 
 interface OnboardingShowcaseSeed {
   readonly tutorialStep: number;
+  readonly level?: number;
   readonly xp?: number;
+  readonly hasNewBuildCards?: boolean;
   readonly seedStarterCity?: boolean;
   readonly withTaxLedger?: boolean;
 }
@@ -158,8 +161,10 @@ function seedStarterNeighborhood(state: CitySimState, roadOrigin: { x: number; y
 function buildOnboardingCityState(
   terrain: TerrainData,
   opts: {
+    readonly level: number;
     readonly xp: number;
     readonly canLevelUp: boolean;
+    readonly hasNewBuildCards: boolean;
     readonly population: number;
     readonly money: number;
     readonly focusTile: { readonly x: number; readonly y: number };
@@ -173,7 +178,7 @@ function buildOnboardingCityState(
     ...base,
     city: {
       ...base.city,
-      level: 1,
+      level: opts.level,
       xp: opts.xp,
       xpTotal: opts.xp,
       protectedUntil: GALLERY_FIXED_TIME + 3 * BORDER_DAY_MS,
@@ -187,11 +192,11 @@ function buildOnboardingCityState(
     protectionDaysLeft: 3,
     population: opts.population,
     satisfactionTier: opts.population > 0 ? 'good' : 'normal',
-    xpForNextLevel: computeXpForNextLevel(1),
+    xpForNextLevel: computeXpForNextLevel(opts.level),
     canLevelUp: opts.canLevelUp,
     badgeGlowFrozenPhase: opts.canLevelUp ? 0.5 : undefined,
     pendingMailCount: 0,
-    hasNewBuildCards: false,
+    hasNewBuildCards: opts.hasNewBuildCards,
     clockNowMs: GALLERY_FIXED_TIME,
     initialCamera: { worldX: world.x, worldY: world.y, zoom: opts.zoom },
   };
@@ -218,9 +223,7 @@ function seedOnboardingShowcaseSession(
   const state = session.getState();
   state.tutorialStep = seed.tutorialStep;
 
-  const probe = createOnboardingController({ terrain, getState: () => session.getState() });
-  const recRoad = probe.getRecommendedRoad();
-  probe.dispose();
+  const recRoad = findRecommendedRoadSegment(terrain);
   const focusTile = recRoad
     ? {
         x: Math.round((recRoad.start.x + recRoad.end.x) / 2),
@@ -260,8 +263,10 @@ function createOnboardingSceneContext(
 ): {
   readonly screen: CityScreenView;
   readonly onboardingController: OnboardingController;
+  readonly session: ReturnType<typeof createCitySimSession>;
 } {
   const terrain = createOnboardingShowcaseTerrain();
+  const level = seed.level ?? 1;
   const xp = seed.xp ?? 0;
   const { session, focusTile } = seedOnboardingShowcaseSession(terrain, seed);
   const onboardingController = createOnboardingController({
@@ -272,13 +277,19 @@ function createOnboardingSceneContext(
     initialTutorialEnabled: true,
     initialIsOnline: true,
   });
+  if (level > 1) {
+    session.syncMeta({ level });
+    session.getState().seenNewTags.delete('river_port');
+  }
 
-  const canLevelUp = xp >= BALANCE_CONFIG_V1.experience.levelThresholds[1];
+  const canLevelUp = level === 1 && xp >= BALANCE_CONFIG_V1.experience.levelThresholds[1];
   const screen = createCityScreen(
     metrics,
     buildOnboardingCityState(terrain, {
+      level,
       xp,
       canLevelUp,
+      hasNewBuildCards: Boolean(seed.hasNewBuildCards),
       population: seed.seedStarterCity ? 80 : 0,
       money: session.getState().money,
       focusTile,
@@ -294,7 +305,7 @@ function createOnboardingSceneContext(
     },
   );
   screen.setOnboardingPointerPhase(0.5);
-  return { screen, onboardingController };
+  return { screen, onboardingController, session };
 }
 
 function buildA3Step1Scene(metrics: UiLayoutMetrics, openSkipConfirm: boolean): Container {
@@ -330,7 +341,9 @@ function buildA3bStep5Scene(metrics: UiLayoutMetrics): Container {
 function buildOutroKeyframeScene(metrics: UiLayoutMetrics, progress01: number): Container {
   const { screen, onboardingController } = createOnboardingSceneContext(metrics, {
     tutorialStep: TUTORIAL_STEP.LEVEL_UP_2,
+    level: 2,
     xp: 120,
+    hasNewBuildCards: true,
     seedStarterCity: true,
     withTaxLedger: true,
   });

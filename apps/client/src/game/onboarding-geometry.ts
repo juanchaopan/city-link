@@ -16,13 +16,16 @@ import {
   isNavigableRiverAt,
   isWaterAt,
   listRoadSegments,
+  OBJECT_STATUS_CODE,
   previewPlaceFacility,
+  previewZoneBrush,
   type SimTerrainView,
   tileIndexOf,
   tileXOf,
   tileYOf,
 } from '@city-link/sim';
 import type { Climate, TerrainData } from '@city-link/terrain/codec';
+import { toSimTerrainView } from './city-sim-bridge';
 
 /** 整数格坐标点。 */
 export interface GridPoint {
@@ -44,6 +47,13 @@ export interface UtilityPlacementCandidates {
   readonly validAnchors: readonly GridPoint[];
   readonly highlightTiles: readonly number[];
   readonly recommendedAnchor: GridPoint | null;
+}
+
+/** 第 3 步划区地图引导候选区域（紧贴玩家实际已建道路并经 `previewZoneBrush` 校验）。 */
+export interface ZoneGuideCandidate {
+  readonly tiles: readonly number[];
+  readonly start: GridPoint;
+  readonly end: GridPoint;
 }
 
 const PREFERRED_ROAD_LENGTHS = [10, 9, 8] as const;
@@ -69,20 +79,6 @@ const DIRS_8: readonly (readonly [number, number])[] = [
   [-1, 1],
   [-1, -1],
 ];
-
-/** 将 `TerrainData` 或 `SimTerrainView` 归一化为 `SimTerrainView`。 */
-export function toSimTerrainView(terrain: TerrainData | SimTerrainView): SimTerrainView {
-  if ('header' in terrain) {
-    return {
-      size: terrain.header.mapSize,
-      heights: terrain.heights,
-      surface: terrain.surface,
-      navigableBits: terrain.navigableBits,
-      coastal: terrain.header.flags.coastal,
-    };
-  }
-  return terrain;
-}
 
 function buildFlatLandMask(view: SimTerrainView): Uint8Array {
   const { size } = view;
@@ -214,47 +210,26 @@ interface RoadScanContext {
   readonly margin: number;
 }
 
-function scanHorizontalSegments(ctx: RoadScanContext): ScoredRoadCandidate | null {
+function scanSegmentsByAxis(
+  ctx: RoadScanContext,
+  orientation: 'horizontal' | 'vertical',
+): ScoredRoadCandidate | null {
   const { flatMask, dist, hasRiver, size, length, margin } = ctx;
+  const horizontal = orientation === 'horizontal';
   let best: ScoredRoadCandidate | null = null;
-  const maxY = size - 1 - margin;
-  const maxX = size - 1 - margin;
-  for (let y = margin; y <= maxY; y += 1) {
+  const maxBound = size - 1 - margin;
+  for (let outer = margin; outer <= maxBound; outer += 1) {
     let run = 0;
-    const rowOffset = y * size;
-    for (let x = margin; x <= maxX; x += 1) {
-      run = flatMask[rowOffset + x] === 1 ? run + 1 : 0;
-      if (run < length) continue;
-      const cand = scoreSegment({
-        startX: x - length + 1,
-        startY: y,
-        length,
-        orientation: 'horizontal',
-        size,
-        dist,
-        hasRiver,
-      });
-      if (isBetterRoadCandidate(cand, best)) best = cand;
-    }
-  }
-  return best;
-}
-
-function scanVerticalSegments(ctx: RoadScanContext): ScoredRoadCandidate | null {
-  const { flatMask, dist, hasRiver, size, length, margin } = ctx;
-  let best: ScoredRoadCandidate | null = null;
-  const maxY = size - 1 - margin;
-  const maxX = size - 1 - margin;
-  for (let x = margin; x <= maxX; x += 1) {
-    let run = 0;
-    for (let y = margin; y <= maxY; y += 1) {
+    for (let inner = margin; inner <= maxBound; inner += 1) {
+      const x = horizontal ? inner : outer;
+      const y = horizontal ? outer : inner;
       run = flatMask[y * size + x] === 1 ? run + 1 : 0;
       if (run < length) continue;
       const cand = scoreSegment({
-        startX: x,
-        startY: y - length + 1,
+        startX: horizontal ? x - length + 1 : x,
+        startY: horizontal ? y : y - length + 1,
         length,
-        orientation: 'vertical',
+        orientation,
         size,
         dist,
         hasRiver,
@@ -269,8 +244,8 @@ function findBestSegmentOfLength(ctx: RoadScanContext): ScoredRoadCandidate | nu
   if (ctx.length <= 0 || ctx.size <= ctx.margin * 2 || ctx.length > ctx.size - ctx.margin * 2) {
     return null;
   }
-  const hBest = scanHorizontalSegments(ctx);
-  const vBest = scanVerticalSegments(ctx);
+  const hBest = scanSegmentsByAxis(ctx, 'horizontal');
+  const vBest = scanSegmentsByAxis(ctx, 'vertical');
   if (!hBest) return vBest;
   if (!vBest) return hBest;
   return isBetterRoadCandidate(hBest, vBest) ? hBest : vBest;
@@ -401,6 +376,12 @@ function addNearby2x2Anchors(x: number, y: number, size: number, candidateKeys: 
   }
 }
 
+function toSortedGridPoints(keys: Iterable<number>, size: number): GridPoint[] {
+  return Array.from(keys)
+    .sort((a, b) => a - b)
+    .map((idx) => ({ x: tileXOf(idx, size), y: tileYOf(idx, size) }));
+}
+
 function collectAnchorsNearNavigableRiver(view: SimTerrainView): GridPoint[] {
   const { size } = view;
   const candidateKeys = new Set<number>();
@@ -411,9 +392,41 @@ function collectAnchorsNearNavigableRiver(view: SimTerrainView): GridPoint[] {
       }
     }
   }
-  return Array.from(candidateKeys)
-    .sort((a, b) => a - b)
-    .map((idx) => ({ x: tileXOf(idx, size), y: tileYOf(idx, size) }));
+  return toSortedGridPoints(candidateKeys, size);
+}
+
+function evaluateUtilityPlantCandidates(params: {
+  readonly view: SimTerrainView;
+  readonly state: CitySimState;
+  readonly subtype: 'waterPlant' | 'thermalPowerPlant';
+  readonly candidates: readonly GridPoint[];
+  readonly referenceTargets: readonly GridPoint[];
+  readonly config: BalanceConfig;
+  readonly climate: Climate;
+}): UtilityPlacementCandidates {
+  const { view, state, subtype, candidates, referenceTargets, config, climate } = params;
+  const validAnchors: GridPoint[] = [];
+  for (const anchor of candidates) {
+    const preview = previewPlaceFacility(
+      state,
+      view,
+      {
+        kind: 'utility_plant',
+        subtype,
+        level: 1,
+        anchorX: anchor.x,
+        anchorY: anchor.y,
+        cityClimate: climate,
+      },
+      config,
+    );
+    if (preview.valid) validAnchors.push(anchor);
+  }
+  return {
+    validAnchors,
+    highlightTiles: collectFootprintTiles(validAnchors, 2, 2, view.size),
+    recommendedAnchor: pickRecommendedAnchor(validAnchors, referenceTargets, view.size),
+  };
 }
 
 /**
@@ -426,32 +439,15 @@ export function findRiverWaterPlantTiles(
   climate: Climate = 'temperate',
 ): UtilityPlacementCandidates {
   const view = toSimTerrainView(terrain);
-  const candidates = collectAnchorsNearNavigableRiver(view);
-  const validAnchors: GridPoint[] = [];
-
-  for (const anchor of candidates) {
-    const preview = previewPlaceFacility(
-      state,
-      view,
-      {
-        kind: 'utility_plant',
-        subtype: 'waterPlant',
-        level: 1,
-        anchorX: anchor.x,
-        anchorY: anchor.y,
-        cityClimate: climate,
-      },
-      config,
-    );
-    if (preview.valid) validAnchors.push(anchor);
-  }
-
-  const roadPoints = collectRoadPoints(state, view.size);
-  return {
-    validAnchors,
-    highlightTiles: collectFootprintTiles(validAnchors, 2, 2, view.size),
-    recommendedAnchor: pickRecommendedAnchor(validAnchors, roadPoints, view.size),
-  };
+  return evaluateUtilityPlantCandidates({
+    view,
+    state,
+    subtype: 'waterPlant',
+    candidates: collectAnchorsNearNavigableRiver(view),
+    referenceTargets: collectRoadPoints(state, view.size),
+    config,
+    climate,
+  });
 }
 
 function collectAnchorsNearRoads(roadPoints: readonly GridPoint[], size: number): GridPoint[] {
@@ -459,9 +455,7 @@ function collectAnchorsNearRoads(roadPoints: readonly GridPoint[], size: number)
   for (const pt of roadPoints) {
     addNearby2x2Anchors(pt.x, pt.y, size, candidateKeys);
   }
-  return Array.from(candidateKeys)
-    .sort((a, b) => a - b)
-    .map((idx) => ({ x: tileXOf(idx, size), y: tileYOf(idx, size) }));
+  return toSortedGridPoints(candidateKeys, size);
 }
 
 function findRoadCentroid(roadPoints: readonly GridPoint[]): GridPoint[] {
@@ -494,31 +488,323 @@ export function findRoadAdjacentPowerPlantTiles(
   if (roadPoints.length === 0) {
     return { validAnchors: [], highlightTiles: [], recommendedAnchor: null };
   }
+  return evaluateUtilityPlantCandidates({
+    view,
+    state,
+    subtype: 'thermalPowerPlant',
+    candidates: collectAnchorsNearRoads(roadPoints, view.size),
+    referenceTargets: findRoadCentroid(roadPoints),
+    config,
+    climate,
+  });
+}
 
-  const candidates = collectAnchorsNearRoads(roadPoints, view.size);
-  const validAnchors: GridPoint[] = [];
-  for (const anchor of candidates) {
-    const preview = previewPlaceFacility(
-      state,
-      view,
-      {
-        kind: 'utility_plant',
-        subtype: 'thermalPowerPlant',
-        level: 1,
-        anchorX: anchor.x,
-        anchorY: anchor.y,
-        cityClimate: climate,
-      },
-      config,
-    );
-    if (preview.valid) validAnchors.push(anchor);
+interface ZoneRectBox {
+  readonly minX: number;
+  readonly minY: number;
+  readonly maxX: number;
+  readonly maxY: number;
+}
+
+const ZONE_GUIDE_MAX_ROAD_SAMPLES = 48;
+const ZONE_GUIDE_TOP_PRECHECK_LIMIT = 8;
+
+function samplePointsEvenly(points: readonly GridPoint[], limit: number): readonly GridPoint[] {
+  if (points.length <= limit) return points;
+  const sampled: GridPoint[] = [];
+  const step = points.length / limit;
+  for (let i = 0; i < limit; i += 1) {
+    const pt = points[Math.floor(i * step)];
+    if (pt) sampled.push(pt);
   }
+  return sampled;
+}
 
+function collectFacilityOccupiedTiles(state: CitySimState, size: number): Set<number> {
+  const occupied = new Set<number>();
+  for (const fac of state.facilities.values()) {
+    for (let dy = 0; dy < fac.depth; dy += 1) {
+      for (let dx = 0; dx < fac.width; dx += 1) {
+        occupied.add(tileIndexOf(fac.anchorX + dx, fac.anchorY + dy, size));
+      }
+    }
+  }
+  return occupied;
+}
+
+function isOrthogonallyAdjacentToRoad(
+  x: number,
+  y: number,
+  size: number,
+  roadTiles: ReadonlySet<number>,
+): boolean {
+  for (const [dx, dy] of DIRS_4) {
+    const nx = x + dx;
+    const ny = y + dy;
+    if (nx < 0 || ny < 0 || nx >= size || ny >= size) continue;
+    if (roadTiles.has(tileIndexOf(nx, ny, size))) return true;
+  }
+  return false;
+}
+
+function pushClampedZoneRect(out: Map<string, ZoneRectBox>, size: number, box: ZoneRectBox): void {
+  const x0 = Math.max(0, Math.min(size - 1, box.minX));
+  const y0 = Math.max(0, Math.min(size - 1, box.minY));
+  const x1 = Math.max(x0, Math.min(size - 1, box.maxX));
+  const y1 = Math.max(y0, Math.min(size - 1, box.maxY));
+  const key = `${String(x0)},${String(y0)},${String(x1)},${String(y1)}`;
+  if (!out.has(key)) out.set(key, { minX: x0, minY: y0, maxX: x1, maxY: y1 });
+}
+
+function buildZoneCandidateRects(
+  roadPoints: readonly GridPoint[],
+  size: number,
+): readonly ZoneRectBox[] {
+  const rects = new Map<string, ZoneRectBox>();
+  for (const pt of samplePointsEvenly(roadPoints, ZONE_GUIDE_MAX_ROAD_SAMPLES)) {
+    // 正交紧贴道路四侧的 4×3 / 3×4 示范框（近路边与道路距离恒为 1）
+    pushClampedZoneRect(rects, size, {
+      minX: pt.x,
+      minY: pt.y - 3,
+      maxX: pt.x + 3,
+      maxY: pt.y - 1,
+    });
+    pushClampedZoneRect(rects, size, {
+      minX: pt.x,
+      minY: pt.y + 1,
+      maxX: pt.x + 3,
+      maxY: pt.y + 3,
+    });
+    pushClampedZoneRect(rects, size, {
+      minX: pt.x - 3,
+      minY: pt.y,
+      maxX: pt.x - 1,
+      maxY: pt.y + 3,
+    });
+    pushClampedZoneRect(rects, size, {
+      minX: pt.x + 1,
+      minY: pt.y,
+      maxX: pt.x + 3,
+      maxY: pt.y + 3,
+    });
+  }
+  return Array.from(rects.values());
+}
+
+interface ScoredZoneCandidate {
+  readonly rect: ZoneRectBox;
+  readonly tiles: readonly number[];
+  readonly adjacentCount: number;
+  readonly blockedCount: number;
+}
+
+function isBetterZoneCandidate(a: ScoredZoneCandidate, b: ScoredZoneCandidate | null): boolean {
+  if (!b) return true;
+  if (a.tiles.length !== b.tiles.length) return a.tiles.length > b.tiles.length;
+  if (a.adjacentCount !== b.adjacentCount) return a.adjacentCount > b.adjacentCount;
+  if (a.blockedCount !== b.blockedCount) return a.blockedCount < b.blockedCount;
+  if (a.rect.minY !== b.rect.minY) return a.rect.minY < b.rect.minY;
+  return a.rect.minX < b.rect.minX;
+}
+
+function isTileBlockedForZonePrecheck(params: {
+  readonly view: SimTerrainView;
+  readonly state: CitySimState;
+  readonly roadTiles: ReadonlySet<number>;
+  readonly facilityTiles: ReadonlySet<number>;
+  readonly x: number;
+  readonly y: number;
+  readonly idx: number;
+}): boolean {
+  const { view, state, roadTiles, facilityTiles, x, y, idx } = params;
+  return (
+    isWaterAt(view, idx) ||
+    !isFlatTile(view, x, y) ||
+    roadTiles.has(idx) ||
+    facilityTiles.has(idx) ||
+    (state.zoneGrid[idx] ?? 0) !== 0
+  );
+}
+
+function precheckZoneRect(params: {
+  readonly rect: ZoneRectBox;
+  readonly view: SimTerrainView;
+  readonly state: CitySimState;
+  readonly roadTiles: ReadonlySet<number>;
+  readonly facilityTiles: ReadonlySet<number>;
+}): ScoredZoneCandidate | null {
+  const { rect, view, state, roadTiles, facilityTiles } = params;
+  const tiles: number[] = [];
+  let adjacentCount = 0;
+  let blockedCount = 0;
+  for (let y = rect.minY; y <= rect.maxY; y += 1) {
+    for (let x = rect.minX; x <= rect.maxX; x += 1) {
+      const idx = tileIndexOf(x, y, view.size);
+      if (isTileBlockedForZonePrecheck({ view, state, roadTiles, facilityTiles, x, y, idx })) {
+        blockedCount += 1;
+        continue;
+      }
+      tiles.push(idx);
+      if (isOrthogonallyAdjacentToRoad(x, y, view.size, roadTiles)) adjacentCount += 1;
+    }
+  }
+  return adjacentCount > 0 && tiles.length > 0
+    ? { rect, tiles, adjacentCount, blockedCount }
+    : null;
+}
+
+function toZoneGuideCandidateFromTiles(tiles: readonly number[], size: number): ZoneGuideCandidate {
+  let minX = size;
+  let minY = size;
+  let maxX = 0;
+  let maxY = 0;
+  for (const idx of tiles) {
+    const x = tileXOf(idx, size);
+    const y = tileYOf(idx, size);
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+  }
   return {
-    validAnchors,
-    highlightTiles: collectFootprintTiles(validAnchors, 2, 2, view.size),
-    recommendedAnchor: pickRecommendedAnchor(validAnchors, findRoadCentroid(roadPoints), view.size),
+    tiles,
+    start: { x: minX, y: minY },
+    end: { x: maxX, y: maxY },
   };
+}
+
+function evaluateRectWithPreviewZoneBrush(params: {
+  readonly rect: ZoneRectBox;
+  readonly view: SimTerrainView;
+  readonly state: CitySimState;
+  readonly zoneType: 'residential' | 'industrial';
+  readonly roadTiles: ReadonlySet<number>;
+  readonly config: BalanceConfig;
+}): ScoredZoneCandidate | null {
+  const { rect, view, state, zoneType, roadTiles, config } = params;
+  const preview = previewZoneBrush(
+    state,
+    view,
+    {
+      zone: zoneType,
+      densityCap: 'low',
+      rect: { x0: rect.minX, y0: rect.minY, x1: rect.maxX, y1: rect.maxY },
+    },
+    config,
+  );
+  if (!preview.valid) return null;
+  const tiles: number[] = [];
+  let adjacentCount = 0;
+  for (const tile of preview.tiles) {
+    if (tile.action !== 'new' || tile.unbuildableSlope || !isFlatTile(view, tile.x, tile.y)) {
+      continue;
+    }
+    tiles.push(tile.tileIndex);
+    if (isOrthogonallyAdjacentToRoad(tile.x, tile.y, view.size, roadTiles)) adjacentCount += 1;
+  }
+  if (adjacentCount === 0 || tiles.length === 0) return null;
+  const blockedCount = preview.excludedWaterTiles.length + preview.slopeTiles.length;
+  return { rect, tiles, adjacentCount, blockedCount };
+}
+
+function rankZonePrechecks(
+  rects: readonly ZoneRectBox[],
+  view: SimTerrainView,
+  state: CitySimState,
+  roadTiles: ReadonlySet<number>,
+): ScoredZoneCandidate[] {
+  const facilityTiles = collectFacilityOccupiedTiles(state, view.size);
+  const scored: ScoredZoneCandidate[] = [];
+  for (const rect of rects) {
+    const res = precheckZoneRect({ rect, view, state, roadTiles, facilityTiles });
+    if (res) scored.push(res);
+  }
+  scored.sort((a, b) => (isBetterZoneCandidate(a, b) ? -1 : 1));
+  return scored;
+}
+
+function resolveZoneAnchorPoints(
+  view: SimTerrainView,
+  state: CitySimState,
+): { readonly points: readonly GridPoint[]; readonly hasBuiltRoads: boolean } {
+  const builtRoadPoints = collectRoadPoints(state, view.size);
+  if (builtRoadPoints.length > 0) {
+    return { points: builtRoadPoints, hasBuiltRoads: true };
+  }
+  const fallback = findRecommendedRoadSegment(view);
+  const points =
+    fallback?.tiles.map((idx) => ({
+      x: tileXOf(idx, view.size),
+      y: tileYOf(idx, view.size),
+    })) ?? [];
+  return { points, hasBuiltRoads: false };
+}
+
+function hasConstructingRoad(state: CitySimState): boolean {
+  for (let slot = 0; slot < state.roads.count; slot += 1) {
+    if (state.roads.status[slot] === OBJECT_STATUS_CODE.CONSTRUCTING) return true;
+  }
+  return false;
+}
+
+function pickBestVerifiedZoneCandidate(params: {
+  readonly topCandidates: readonly ScoredZoneCandidate[];
+  readonly view: SimTerrainView;
+  readonly state: CitySimState;
+  readonly zoneType: 'residential' | 'industrial';
+  readonly roadTiles: ReadonlySet<number>;
+  readonly config: BalanceConfig;
+}): ScoredZoneCandidate | null {
+  const { topCandidates, view, state, zoneType, roadTiles, config } = params;
+  let best: ScoredZoneCandidate | null = null;
+  const limit = Math.min(topCandidates.length, ZONE_GUIDE_TOP_PRECHECK_LIMIT);
+  for (let i = 0; i < limit; i += 1) {
+    const cand = topCandidates[i];
+    if (!cand) continue;
+    const verified = evaluateRectWithPreviewZoneBrush({
+      rect: cand.rect,
+      view,
+      state,
+      zoneType,
+      roadTiles,
+      config,
+    });
+    if (verified && isBetterZoneCandidate(verified, best)) best = verified;
+  }
+  if (best) return best;
+  // 若玩家所修道路尚在施工中（previewZoneBrush 仅认已完工普通路），回退到已预检的贴路平地示范框
+  return hasConstructingRoad(state) ? (topCandidates[0] ?? null) : null;
+}
+
+/**
+ * 计算第 3 步住宅 / 工业划区地图引导候选区域：
+ * - 优先基于玩家实际已建道路生成正交紧贴道路（距离 = 1）的候选矩形并经 `previewZoneBrush` 校验；
+ * - 尚未修路时优雅回退至 `findRecommendedRoadSegment` 旁平地候选格；
+ * - 避开水体、坡地、已有设施与已有分区，保证示范格可真实长楼。
+ */
+export function findZoneGuideCandidate(
+  terrain: TerrainData | SimTerrainView,
+  state: CitySimState,
+  zoneType: 'residential' | 'industrial',
+  config: BalanceConfig = BALANCE_CONFIG_V1,
+): ZoneGuideCandidate | null {
+  const view = toSimTerrainView(terrain);
+  const { points, hasBuiltRoads } = resolveZoneAnchorPoints(view, state);
+  if (points.length === 0) return null;
+
+  const roadTiles = new Set(points.map((pt) => tileIndexOf(pt.x, pt.y, view.size)));
+  const topCandidates = rankZonePrechecks(
+    buildZoneCandidateRects(points, view.size),
+    view,
+    state,
+    roadTiles,
+  );
+  if (topCandidates.length === 0) return null;
+
+  const chosen = hasBuiltRoads
+    ? pickBestVerifiedZoneCandidate({ topCandidates, view, state, zoneType, roadTiles, config })
+    : (topCandidates[0] ?? null);
+  return chosen ? toZoneGuideCandidateFromTiles(chosen.tiles, view.size) : null;
 }
 
 function bfsComponent(

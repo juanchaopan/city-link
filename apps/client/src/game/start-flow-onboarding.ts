@@ -61,14 +61,11 @@ export interface AttachCityOnboardingParams {
 export interface StartFlowOnboardingCoordinator {
   syncFromEnter(enter: EnterResult): void;
   syncFromResume(res: SessionResumeResult): void;
-  onCityCreated(alreadyCreated: boolean): void;
+  onCityCreated(alreadyCreated: boolean, serverPlayerCityCount?: number): void;
   attachCity(params: AttachCityOnboardingParams): OnboardingController;
   detachCity(): void;
   getOnboardingController(): OnboardingController | null;
-  getTutorialEnabled(): boolean;
-  getPlayerCityCount(): number | null;
   completeConnectGuideToServer(): Promise<boolean>;
-  flushPendingConnectGuideSyncIfNeeded(): void;
   setOnline(isOnline: boolean): void;
   observeOnlineTaxAccrual(taxAmount: number): void;
   observeOfflineClaimCollected(claim: OfflineClaimSummary): void;
@@ -85,7 +82,7 @@ interface OnboardingCoordinatorRuntime {
   flushingConnectGuide: boolean;
   onboarding: OnboardingController | null;
   firstTaxReporter: FirstTaxReporter | null;
-  activeCityId: string | null;
+  unsubMailForOnboarding: (() => void) | null;
   disposed: boolean;
 }
 
@@ -179,10 +176,16 @@ function applyPositiveTax(rt: OnboardingCoordinatorRuntime, taxAmount: number): 
 }
 
 function detachCityInRuntime(rt: OnboardingCoordinatorRuntime): void {
+  rt.unsubMailForOnboarding?.();
+  rt.unsubMailForOnboarding = null;
   rt.onboarding?.dispose();
   rt.onboarding = null;
   rt.firstTaxReporter = null;
-  rt.activeCityId = null;
+}
+
+function isMailListReadyForOnboarding(city: ActiveCityBootstrap, mail: MailController): boolean {
+  if (mail.hasLoadedServerMails()) return true;
+  return (city.mailVersion ?? 0) === 0 && !mail.getMailViewModel().isLoading;
 }
 
 function attachCityInRuntime(
@@ -200,9 +203,20 @@ function attachCityInRuntime(
     initialTutorialEnabled: rt.tutorialEnabled,
     initialIsOnline: isOnline,
     hasUnclaimedLevel2Reward: () => hasUnclaimedLevel2RewardMail(mail),
+    isMailListLoaded: () => isMailListReadyForOnboarding(city, mail),
     onGuideEnd: () => {
       void rt.host.notifySubscribe.triggerSubscribe('guide_end');
     },
+  });
+
+  let wasMailLoaded = mail.hasLoadedServerMails();
+  rt.unsubMailForOnboarding = mail.store.subscribe(() => {
+    if (rt.disposed || rt.onboarding !== onboarding) return;
+    const loadedNow = mail.hasLoadedServerMails();
+    if (!wasMailLoaded && loadedNow) {
+      wasMailLoaded = true;
+      onboarding.reconcile();
+    }
   });
 
   const firstTaxReporter = createFirstTaxReporter({
@@ -220,7 +234,6 @@ function attachCityInRuntime(
 
   rt.onboarding = onboarding;
   rt.firstTaxReporter = firstTaxReporter;
-  rt.activeCityId = city.cityId;
   return onboarding;
 }
 
@@ -242,7 +255,12 @@ function syncServerMetaInRuntime(
 function recordCityCreatedInRuntime(
   rt: OnboardingCoordinatorRuntime,
   alreadyCreated: boolean,
+  serverPlayerCityCount?: number,
 ): void {
+  if (serverPlayerCityCount !== undefined) {
+    rt.playerCityCount = serverPlayerCityCount;
+    return;
+  }
   if (alreadyCreated) {
     if (rt.playerCityCount === null || rt.playerCityCount === 0) {
       rt.playerCityCount = 1;
@@ -263,7 +281,7 @@ function createInitialCoordinatorRuntime(
     flushingConnectGuide: false,
     onboarding: null,
     firstTaxReporter: null,
-    activeCityId: null,
+    unsubMailForOnboarding: null,
     disposed: false,
   };
 }
@@ -288,22 +306,17 @@ export function createStartFlowOnboardingCoordinator(
     syncFromResume: (res) => {
       syncServerMetaInRuntime(rt, res);
     },
-    onCityCreated: (alreadyCreated) => {
-      recordCityCreatedInRuntime(rt, alreadyCreated);
+    onCityCreated: (alreadyCreated, serverPlayerCityCount) => {
+      recordCityCreatedInRuntime(rt, alreadyCreated, serverPlayerCityCount);
     },
     attachCity: (params) => attachCityInRuntime(rt, params),
     detachCity: () => {
       detachCityInRuntime(rt);
     },
     getOnboardingController: () => rt.onboarding,
-    getTutorialEnabled: () => rt.tutorialEnabled,
-    getPlayerCityCount: () => rt.playerCityCount,
     completeConnectGuideToServer: async () => {
       const playerId = rt.host.getPlayerId();
       return playerId ? sendCompleteConnectGuide(rt, playerId) : false;
-    },
-    flushPendingConnectGuideSyncIfNeeded: () => {
-      flushPendingSyncIfNeeded(rt);
     },
     setOnline(isOnline) {
       rt.onboarding?.setOnline(isOnline);

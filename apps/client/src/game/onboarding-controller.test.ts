@@ -8,10 +8,14 @@ import {
   encodeCitySave,
   encodeZoneType,
   exportCitySave,
+  isFlatTile,
+  isWaterAt,
   loadCitySaveIntoState,
   type SimTerrainView,
   TERRAIN_SURFACE,
   tileIndexOf,
+  tileXOf,
+  tileYOf,
   upsertBuilding,
   upsertFacility,
 } from '@city-link/sim';
@@ -22,6 +26,7 @@ import {
   findRecommendedRoadSegment,
   findRiverWaterPlantTiles,
   findRoadAdjacentPowerPlantTiles,
+  findZoneGuideCandidate,
   TUTORIAL_STEP,
 } from './onboarding-controller';
 
@@ -69,6 +74,33 @@ function addActiveBuilding(state: CitySimState, id = 900): void {
     residentsByEdu: [10, 0, 0, 0],
     jobsByStars: [0, 0, 0, 0],
   });
+}
+
+function assertZoneGuideAdjacentAndFlat(
+  terrain: SimTerrainView,
+  roadTileSet: ReadonlySet<number>,
+  tiles: readonly number[],
+): void {
+  expect(tiles.length).toBeGreaterThan(0);
+  const dirs: readonly (readonly [number, number])[] = [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+  ];
+  let hasAdjacent = false;
+  for (const idx of tiles) {
+    const x = tileXOf(idx, 32);
+    const y = tileYOf(idx, 32);
+    expect(isWaterAt(terrain, idx)).toBe(false);
+    expect(isFlatTile(terrain, x, y)).toBe(true);
+    expect(x).toBeLessThanOrEqual(11);
+    expect(y).toBeGreaterThanOrEqual(20);
+    if (dirs.some(([dx, dy]) => roadTileSet.has(tileIndexOf(x + dx, y + dy, 32)))) {
+      hasAdjacent = true;
+    }
+  }
+  expect(hasAdjacent).toBe(true);
 }
 
 function pushPositiveTaxLedger(state: CitySimState, amount = 500): void {
@@ -232,7 +264,8 @@ describe('新手引导状态机与推荐几何计算（onboarding-controller）'
 
     ctrl.setOnline(false);
     vm = ctrl.getViewModel();
-    expect(vm.levelBadgeOfflineDimmed).toBe(true);
+    expect(vm.isOnline).toBe(false);
+    expect(vm.canLevelUpNow).toBe(true);
     expect(vm.spotlightTarget).toBe('none');
     expect(vm.bannerText).toContain('联网后点徽章升到 2 级');
     ctrl.setOnline(true);
@@ -244,9 +277,10 @@ describe('新手引导状态机与推荐几何计算（onboarding-controller）'
     expect(ctrl.getViewModel().spotlightTarget).toBe('mail_button');
     expect(ctrl.getViewModel().goalChips.level2Reached).toBe(true);
 
-    // 断网时信封按钮置灰提示
+    // 断网时信封提示联网再领
     ctrl.setOnline(false);
-    expect(ctrl.getViewModel().mailButtonOfflineDimmed).toBe(true);
+    expect(ctrl.getViewModel().isOnline).toBe(false);
+    expect(ctrl.getViewModel().spotlightTarget).toBe('none');
     expect(ctrl.getViewModel().bannerText).toContain('联网后打开信封领取 2 级升级奖励');
     ctrl.setOnline(true);
 
@@ -446,5 +480,67 @@ describe('新手引导状态机与推荐几何计算（onboarding-controller）'
     addActiveBuilding(state);
     expect(ctrl.onPositiveTaxReceived()).toBe(true);
     expect(state.tutorialStep).toBe(TUTORIAL_STEP.LEVEL_UP_2);
+  });
+
+  it('第 3 步划区引导按玩家实际已建道路与 previewZoneBrush 计算：落在玩家自选路旁、紧贴道路且不含水体', () => {
+    const terrain = makeRiverTerrain(32);
+    const state = createCitySimState({ level: 1, money: 3_500_000 });
+    // 玩家在远离推荐位（河岸 x=14..16）的西侧平地 (x=3..8, y=24) 修路
+    const roadTiles = [3, 4, 5, 6, 7, 8].map((x) => tileIndexOf(x, 24, 32));
+    addRoadSegment(state, {
+      id: 1,
+      grade: 'two_lane',
+      elevated: false,
+      status: 'active',
+      tiles: roadTiles,
+    });
+    const roadTileSet = new Set(roadTiles);
+
+    const resGuide = findZoneGuideCandidate(terrain, state, 'residential');
+    expect(resGuide).not.toBeNull();
+    if (!resGuide) return;
+    assertZoneGuideAdjacentAndFlat(terrain, roadTileSet, resGuide.tiles);
+
+    // 划完住宅区后，工业区自动避开已有住宅并同样紧贴玩家实际道路
+    const resCode = encodeZoneType('residential');
+    for (const idx of resGuide.tiles) state.zoneGrid[idx] = resCode;
+    const indGuide = findZoneGuideCandidate(terrain, state, 'industrial');
+    expect(indGuide).not.toBeNull();
+    if (!indGuide) return;
+    expect(indGuide.tiles.every((idx) => state.zoneGrid[idx] === 0)).toBe(true);
+    assertZoneGuideAdjacentAndFlat(terrain, roadTileSet, indGuide.tiles);
+  });
+
+  it('站内信未首次刷新前不误终结 Lv2 首城引导，且 setUiContext 值相等早退不重复通知', () => {
+    const terrain = makeRiverTerrain(32);
+    const state = createCitySimState({ level: 2, money: 3_500_000 });
+    state.tutorialStep = TUTORIAL_STEP.LEVEL_UP_2;
+    let mailLoaded = false;
+    let hasUnclaimed = false;
+
+    const ctrl = createOnboardingController({
+      terrain,
+      getState: () => state,
+      isMailListLoaded: () => mailLoaded,
+      hasUnclaimedLevel2Reward: () => hasUnclaimed,
+    });
+    // 站内信尚未拉回：保持挂起（不终结为 COMPLETED，也不弹遮罩）
+    expect(state.tutorialStep).toBe(TUTORIAL_STEP.LEVEL_UP_2);
+    expect(ctrl.getViewModel().active).toBe(false);
+
+    // 站内信拉回发现存在未领 2 级奖励 → 准确进入 CLAIM_LEVEL2_REWARD (7)
+    mailLoaded = true;
+    hasUnclaimed = true;
+    expect(ctrl.reconcile()).toBe(TUTORIAL_STEP.CLAIM_LEVEL2_REWARD);
+    expect(ctrl.getViewModel().active).toBe(true);
+    expect(ctrl.getViewModel().spotlightTarget).toBe('mail_button');
+
+    // setUiContext 值相等早退，不触发 store 通知
+    const listener = vi.fn();
+    ctrl.store.subscribe(listener);
+    expect(ctrl.setUiContext({ trayOpen: true, activeCategory: 'roads' })).toBe(true);
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(ctrl.setUiContext({ trayOpen: true, activeCategory: 'roads' })).toBe(false);
+    expect(listener).toHaveBeenCalledTimes(1);
   });
 });

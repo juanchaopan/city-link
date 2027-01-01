@@ -21,15 +21,17 @@ import {
 } from '@city-link/sim';
 import type { Climate, TerrainData } from '@city-link/terrain/codec';
 import type { ActiveBuildTool, BuildCategoryId } from './build-catalog';
+import { toSimTerrainView } from './city-sim-bridge';
 import {
   findNavigableRiverBoatPath,
   findRecommendedRoadSegment,
   findRiverWaterPlantTiles,
   findRoadAdjacentPowerPlantTiles,
+  findZoneGuideCandidate,
   type GridPoint,
   type RecommendedRoadSegment,
-  toSimTerrainView,
   type UtilityPlacementCandidates,
+  type ZoneGuideCandidate,
 } from './onboarding-geometry';
 import { createStore, type Store } from './store';
 
@@ -38,10 +40,11 @@ export {
   findRecommendedRoadSegment,
   findRiverWaterPlantTiles,
   findRoadAdjacentPowerPlantTiles,
+  findZoneGuideCandidate,
   type GridPoint,
   type RecommendedRoadSegment,
-  toSimTerrainView,
   type UtilityPlacementCandidates,
+  type ZoneGuideCandidate,
 };
 
 /** 新手引导细分子阶段编码（与 `CTSV v7` `localState.tutorialStep` 逐值对应）。 */
@@ -116,8 +119,6 @@ export interface OnboardingViewModel {
   readonly goalChips: OnboardingGoalChips;
   readonly isOnline: boolean;
   readonly canLevelUpNow: boolean;
-  readonly levelBadgeOfflineDimmed: boolean;
-  readonly mailButtonOfflineDimmed: boolean;
   readonly outroActive: boolean;
   readonly outroReason: 'completed' | 'skipped' | null;
   readonly outroBoatPath: readonly GridPoint[];
@@ -132,13 +133,17 @@ export interface OnboardingControllerOptions {
   readonly initialTutorialEnabled?: boolean;
   readonly initialIsOnline?: boolean;
   readonly hasUnclaimedLevel2Reward?: () => boolean;
+  readonly isMailListLoaded?: () => boolean;
   readonly onGuideEnd?: () => void;
 }
 
 export interface OnboardingController {
   readonly store: Store<OnboardingViewModel>;
   getViewModel(): OnboardingViewModel;
-  reconcile(opts?: { readonly hasUnclaimedLevel2Reward?: boolean }): TutorialStep;
+  reconcile(opts?: {
+    readonly hasUnclaimedLevel2Reward?: boolean;
+    readonly isMailListLoaded?: boolean;
+  }): TutorialStep;
   onRoadBuilt(grade?: RoadGrade): boolean;
   onUtilityBuilt(kind: string): boolean;
   onZonePainted(zoneType: BrushZoneType | ZoneType): boolean;
@@ -152,10 +157,11 @@ export interface OnboardingController {
   finishOutro(): void;
   setTutorialEnabled(enabled: boolean): void;
   setOnline(isOnline: boolean): void;
-  setUiContext(patch: Partial<OnboardingUiContext>): void;
+  setUiContext(patch: Partial<OnboardingUiContext>): boolean;
   getRecommendedRoad(): RecommendedRoadSegment | null;
   getWaterPlantCandidates(): UtilityPlacementCandidates;
   getPowerPlantCandidates(): UtilityPlacementCandidates;
+  getZoneGuideCandidate(zoneType: 'residential' | 'industrial'): ZoneGuideCandidate | null;
   dispose(): void;
 }
 
@@ -251,10 +257,13 @@ function advanceBuildStepsByExistingObjects(
 function reconcileAtLevel2OrAbove(
   current: TutorialStep,
   hasUnclaimedLevel2Reward: boolean,
+  isMailListLoaded: boolean,
 ): TutorialStep {
   if (current === TUTORIAL_STEP.ROAD) return TUTORIAL_STEP.COMPLETED;
   if (current <= TUTORIAL_STEP.LEVEL_UP_2) {
-    return hasUnclaimedLevel2Reward ? TUTORIAL_STEP.CLAIM_LEVEL2_REWARD : TUTORIAL_STEP.COMPLETED;
+    if (hasUnclaimedLevel2Reward) return TUTORIAL_STEP.CLAIM_LEVEL2_REWARD;
+    // 站内信首次刷新完成前暂不终结为 COMPLETED，防止异步竞态跳过首城 2 级领奖引导
+    return isMailListLoaded ? TUTORIAL_STEP.COMPLETED : current;
   }
   return current;
 }
@@ -267,11 +276,18 @@ export function computeReconciledTutorialStep(params: {
   readonly tutorialEnabled: boolean;
   readonly hasPositiveTaxInCity: boolean;
   readonly hasUnclaimedLevel2Reward: boolean;
+  readonly isMailListLoaded?: boolean;
 }): TutorialStep {
   const { state, tutorialEnabled, hasPositiveTaxInCity, hasUnclaimedLevel2Reward } = params;
   const current = normalizeTutorialStep(state.tutorialStep);
   if (!tutorialEnabled || current >= TUTORIAL_STEP.COMPLETED) return current;
-  if (state.level >= 2) return reconcileAtLevel2OrAbove(current, hasUnclaimedLevel2Reward);
+  if (state.level >= 2) {
+    return reconcileAtLevel2OrAbove(
+      current,
+      hasUnclaimedLevel2Reward,
+      params.isMailListLoaded ?? true,
+    );
+  }
 
   const afterBuild =
     current <= TUTORIAL_STEP.ZONE_INDUSTRIAL
@@ -454,6 +470,11 @@ function resolveFreePlayPresentation(params: {
   return { maskMode: 'none', spotlightTarget: 'none', bannerText: '' };
 }
 
+interface CachedCandidate<T> {
+  readonly key: string;
+  readonly value: T;
+}
+
 interface OnboardingRuntime {
   readonly options: OnboardingControllerOptions;
   readonly terrainView: SimTerrainView;
@@ -469,6 +490,11 @@ interface OnboardingRuntime {
   guideEndTriggered: boolean;
   cachedRecommendedRoad: RecommendedRoadSegment | null | undefined;
   cachedBoatPath: readonly GridPoint[] | null;
+  cachedWaterCandidates: CachedCandidate<UtilityPlacementCandidates> | null;
+  cachedPowerCandidates: CachedCandidate<UtilityPlacementCandidates> | null;
+  cachedZoneCandidates: Partial<
+    Record<'residential' | 'industrial', CachedCandidate<ZoneGuideCandidate | null>>
+  >;
   disposed: boolean;
 }
 
@@ -504,32 +530,30 @@ function buildGoalChips(
   };
 }
 
-function resolveOfflineDimFlags(
-  active: boolean,
+function isAwaitingLevel2MailReconcile(
+  rt: OnboardingRuntime,
+  state: CitySimState,
   step: TutorialStep,
-  canLevelUpNow: boolean,
-  isOnline: boolean,
-): { readonly levelBadgeOfflineDimmed: boolean; readonly mailButtonOfflineDimmed: boolean } {
-  if (!active || isOnline) {
-    return { levelBadgeOfflineDimmed: false, mailButtonOfflineDimmed: false };
+): boolean {
+  if (state.level < 2 || step < TUTORIAL_STEP.WATER_PLANT || step > TUTORIAL_STEP.LEVEL_UP_2) {
+    return false;
   }
-  return {
-    levelBadgeOfflineDimmed: step === TUTORIAL_STEP.LEVEL_UP_2 && canLevelUpNow,
-    mailButtonOfflineDimmed: step === TUTORIAL_STEP.CLAIM_LEVEL2_REWARD,
-  };
+  return !(rt.options.isMailListLoaded?.() ?? true);
 }
 
 function buildViewModel(rt: OnboardingRuntime): OnboardingViewModel {
   const state = rt.options.getState();
   const config = rt.options.getConfig?.() ?? BALANCE_CONFIG_V1;
   const step = normalizeTutorialStep(state.tutorialStep);
-  const active = rt.tutorialEnabled && step < TUTORIAL_STEP.COMPLETED;
+  const active =
+    rt.tutorialEnabled &&
+    step < TUTORIAL_STEP.COMPLETED &&
+    !isAwaitingLevel2MailReconcile(rt, state, step);
   const goalChips = buildGoalChips(rt, state, step, active);
   const canLevelUpNow = state.level === 1 && canCityLevelUp(state.level, state.xpTotal, config);
   const pres = active
     ? resolveStepPresentation(rt, step, goalChips.buildingGrown, canLevelUpNow)
     : { maskMode: 'none' as const, spotlightTarget: 'none' as const, bannerText: '' };
-  const offlineDims = resolveOfflineDimFlags(active, step, canLevelUpNow, rt.isOnline);
 
   return {
     active,
@@ -545,7 +569,6 @@ function buildViewModel(rt: OnboardingRuntime): OnboardingViewModel {
     goalChips,
     isOnline: rt.isOnline,
     canLevelUpNow,
-    ...offlineDims,
     outroActive: rt.outroActive,
     outroReason: rt.outroReason,
     outroBoatPath: rt.outroBoatPath,
@@ -598,7 +621,7 @@ function normalizeUtilityKind(kind: string): 'waterPlant' | 'thermalPowerPlant' 
 
 function handleReconcile(
   rt: OnboardingRuntime,
-  opts?: { readonly hasUnclaimedLevel2Reward?: boolean },
+  opts?: { readonly hasUnclaimedLevel2Reward?: boolean; readonly isMailListLoaded?: boolean },
 ): TutorialStep {
   const state = rt.options.getState();
   if (hasLedgerPositiveTax(state)) rt.hasPositiveTaxInCity = true;
@@ -608,6 +631,7 @@ function handleReconcile(
     hasPositiveTaxInCity: rt.hasPositiveTaxInCity,
     hasUnclaimedLevel2Reward:
       opts?.hasUnclaimedLevel2Reward ?? rt.options.hasUnclaimedLevel2Reward?.() ?? false,
+    isMailListLoaded: opts?.isMailListLoaded ?? rt.options.isMailListLoaded?.() ?? true,
   });
   setStepAndMarkDirty(rt, next);
   publish(rt);
@@ -739,6 +763,69 @@ function createSkipAndOutroActions(rt: OnboardingRuntime) {
   };
 }
 
+function computePlacementCacheKey(state: CitySimState): string {
+  return [
+    state.level,
+    state.tutorialStep,
+    state.saveSeq,
+    state.nextObjectId,
+    state.roads.count,
+    state.roads.tilePoolUsed,
+    state.facilities.size,
+    state.buildings.size,
+    state.constructions.size,
+    state.zonePatches.length,
+    state.rails.size,
+    state.pendingRails.size,
+  ].join(':');
+}
+
+function getCachedWaterCandidates(rt: OnboardingRuntime): UtilityPlacementCandidates {
+  const state = rt.options.getState();
+  const key = computePlacementCacheKey(state);
+  if (rt.cachedWaterCandidates?.key === key) return rt.cachedWaterCandidates.value;
+  const value = findRiverWaterPlantTiles(
+    rt.terrainView,
+    state,
+    rt.options.getConfig?.() ?? BALANCE_CONFIG_V1,
+    rt.options.getClimate?.() ?? 'temperate',
+  );
+  rt.cachedWaterCandidates = { key, value };
+  return value;
+}
+
+function getCachedPowerCandidates(rt: OnboardingRuntime): UtilityPlacementCandidates {
+  const state = rt.options.getState();
+  const key = computePlacementCacheKey(state);
+  if (rt.cachedPowerCandidates?.key === key) return rt.cachedPowerCandidates.value;
+  const value = findRoadAdjacentPowerPlantTiles(
+    rt.terrainView,
+    state,
+    rt.options.getConfig?.() ?? BALANCE_CONFIG_V1,
+    rt.options.getClimate?.() ?? 'temperate',
+  );
+  rt.cachedPowerCandidates = { key, value };
+  return value;
+}
+
+function getCachedZoneGuideCandidate(
+  rt: OnboardingRuntime,
+  zoneType: 'residential' | 'industrial',
+): ZoneGuideCandidate | null {
+  const state = rt.options.getState();
+  const key = computePlacementCacheKey(state);
+  const existing = rt.cachedZoneCandidates[zoneType];
+  if (existing?.key === key) return existing.value;
+  const value = findZoneGuideCandidate(
+    rt.terrainView,
+    state,
+    zoneType,
+    rt.options.getConfig?.() ?? BALANCE_CONFIG_V1,
+  );
+  rt.cachedZoneCandidates[zoneType] = { key, value };
+  return value;
+}
+
 function initOnboardingRuntime(options: OnboardingControllerOptions): OnboardingRuntime {
   const terrainView = toSimTerrainView(options.terrain);
   const rt: OnboardingRuntime = {
@@ -756,6 +843,9 @@ function initOnboardingRuntime(options: OnboardingControllerOptions): Onboarding
     guideEndTriggered: false,
     cachedRecommendedRoad: undefined,
     cachedBoatPath: null,
+    cachedWaterCandidates: null,
+    cachedPowerCandidates: null,
+    cachedZoneCandidates: {},
     disposed: false,
   };
   (rt as { store: Store<OnboardingViewModel> }).store = createStore(buildViewModel(rt));
@@ -787,9 +877,18 @@ export function createOnboardingController(
       rt.isOnline = isOnline;
       publish(rt);
     },
-    setUiContext(patch: Partial<OnboardingUiContext>) {
-      rt.uiContext = { ...rt.uiContext, ...patch };
+    setUiContext(patch: Partial<OnboardingUiContext>): boolean {
+      const next: OnboardingUiContext = { ...rt.uiContext, ...patch };
+      if (
+        next.trayOpen === rt.uiContext.trayOpen &&
+        next.activeCategory === rt.uiContext.activeCategory &&
+        next.activeTool === rt.uiContext.activeTool
+      ) {
+        return false;
+      }
+      rt.uiContext = next;
       publish(rt);
+      return true;
     },
     getRecommendedRoad() {
       if (rt.cachedRecommendedRoad === undefined) {
@@ -797,20 +896,9 @@ export function createOnboardingController(
       }
       return rt.cachedRecommendedRoad;
     },
-    getWaterPlantCandidates: () =>
-      findRiverWaterPlantTiles(
-        rt.terrainView,
-        options.getState(),
-        options.getConfig?.() ?? BALANCE_CONFIG_V1,
-        options.getClimate?.() ?? 'temperate',
-      ),
-    getPowerPlantCandidates: () =>
-      findRoadAdjacentPowerPlantTiles(
-        rt.terrainView,
-        options.getState(),
-        options.getConfig?.() ?? BALANCE_CONFIG_V1,
-        options.getClimate?.() ?? 'temperate',
-      ),
+    getWaterPlantCandidates: () => getCachedWaterCandidates(rt),
+    getPowerPlantCandidates: () => getCachedPowerCandidates(rt),
+    getZoneGuideCandidate: (zoneType) => getCachedZoneGuideCandidate(rt, zoneType),
     dispose() {
       rt.disposed = true;
     },

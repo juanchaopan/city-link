@@ -33,10 +33,7 @@ export interface BorderPreviewSyncResult {
 
 export interface BuildHostBorderBridge {
   syncBorderSummaries(): void;
-  openBorderPortBubble(
-    port: BorderPortDisplayItem,
-    options?: { readonly showFirstConnectGuide?: boolean },
-  ): void;
+  openBorderPortBubble(port: BorderPortDisplayItem): void;
   openBorderPortById(pairId: string, kind: BorderPortKind): boolean;
   handleBackFromBuild(): boolean;
   handleLeaveOrSwitchTool(): void;

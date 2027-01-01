@@ -447,13 +447,15 @@ async function handleSessionResumeAction(
   player: PlayerDoc,
   services: Services,
 ): Promise<SessionResumeResult> {
-  const result = await services.city.resumeSession({
-    player,
-    cityId: request.cityId,
-    sessionId: request.sessionId,
-    forceTakeover: request.forceTakeover,
-  });
-  const tutorialEnabled = await services.ops.isTutorialEnabled();
+  const [result, tutorialEnabled] = await Promise.all([
+    services.city.resumeSession({
+      player,
+      cityId: request.cityId,
+      sessionId: request.sessionId,
+      forceTakeover: request.forceTakeover,
+    }),
+    services.ops.isTutorialEnabled(),
+  ]);
   return {
     ...result,
     guideConnectDone: player.guide_connect_done,
