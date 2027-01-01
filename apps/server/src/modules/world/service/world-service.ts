@@ -165,7 +165,7 @@ export interface WorldService {
   ): Promise<FriendRequestResult>;
   respondFriend(
     player: WorldSocialPlayerRecord,
-    input: { requesterPlayerId: string; accept: boolean; mailId?: string },
+    input: { requesterPlayerId: string; accept: boolean },
   ): Promise<FriendRespondResult>;
   listFriends(player: Pick<WorldSocialPlayerRecord, 'id' | 'status'>): Promise<FriendListResult>;
   getFriendRelation(

@@ -567,6 +567,42 @@ describe('I1 / I1b 地区地图界面与交互', () => {
     screen.destroy();
   });
 
+  it('3/3 上限态连续点击两个不同灰色“＋”格时，3/3 小签正确移动到新点击格上方', () => {
+    const slots = makeRegionSlots().map((slot) =>
+      slot.slotId === 's_2_2' || slot.slotId === 's_3_3' ? { ...slot, canInvite: true } : slot,
+    );
+    const regionMap = makeRegionMap({ slots, activeHoldCount: 3, maxHoldCount: 3 });
+    const baseVm = makeSocialVm({ regionMap, holdLimitHintVisible: false });
+    const onInviteSlot = vi.fn();
+    const screen = createRegionMapScreen({
+      metrics: METRICS,
+      initialViewModel: baseVm,
+      isOnline: () => true,
+      callbacks: { ...baseCallbacks, onInviteSlot },
+      now: () => NOW_MS,
+      instant: true,
+    });
+
+    const tapAndReadTagPos = (slotId: string) => {
+      pressButton(findByLabel(screen.view, `region-slot-invite-${slotId}`) as ButtonContainer);
+      expect(onInviteSlot).toHaveBeenLastCalledWith(slotId);
+      screen.update({ ...baseVm, holdLimitHintVisible: true });
+      const plus = findByLabel(screen.view, `region-slot-invite-${slotId}`);
+      const tag = findByLabel(screen.view, 'region-hold-limit-tag');
+      expect(plus).not.toBeNull();
+      expect(tag).not.toBeNull();
+      expect(tag?.x).toBe((plus?.x ?? 0) - 6);
+      expect(tag?.y).toBeLessThan(plus?.y ?? 0);
+      return { x: tag?.x, y: tag?.y };
+    };
+
+    // 第一次点击 s_2_2 出现 3/3 提示；保持同一 regionMap 与 holdLimitHintVisible=true 连续点击 s_3_3 应移动锚点
+    const posAt22 = tapAndReadTagPos('s_2_2');
+    const posAt33 = tapAndReadTagPos('s_3_3');
+    expect(posAt33).not.toEqual(posAt22);
+    screen.destroy();
+  });
+
   it('无好友展示 S1 “+ 邀请好友”（断网置灰带断线标）；点好友头像弹当前/历史缩略图浮层且与城市气泡互斥', () => {
     const onInviteSlot = vi.fn();
     const emptyScreen = createRegionMapScreen({

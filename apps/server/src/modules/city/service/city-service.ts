@@ -441,7 +441,7 @@ function buildCityCreateResponse(params: {
   };
 }
 
-interface CommitNewCityParams {
+interface CommitNewCityBaseParams {
   player: PlayerDoc;
   slotCtx: SlotContext;
   moderated: ModeratedCityName;
@@ -450,9 +450,20 @@ interface CommitNewCityParams {
   allowedInviteHolderPlayerId?: string;
   replacedTaken?: boolean;
   inviteForFriendship?: InvitationDoc | null;
-  returnNullOnSlotTaken?: boolean;
 }
 
+type CommitNewCityParams = CommitNewCityBaseParams & {
+  returnNullOnSlotTaken?: boolean;
+};
+
+function commitNewCity(
+  deps: CityServiceDependencies,
+  params: CommitNewCityBaseParams & { returnNullOnSlotTaken: true },
+): Promise<CityCreateResult | null>;
+function commitNewCity(
+  deps: CityServiceDependencies,
+  params: CommitNewCityBaseParams & { returnNullOnSlotTaken?: false },
+): Promise<CityCreateResult>;
 async function commitNewCity(
   deps: CityServiceDependencies,
   params: CommitNewCityParams,
@@ -522,7 +533,7 @@ async function createCityOnInviteReplacementSlot(
   if (!slotCtx?.slot.terrain_ready || !slotCtx.slot.terrain_file_id) {
     throw new AppError('WORLD_PREPARING', '新地区正在规划中，请稍后重试');
   }
-  const committed = await commitNewCity(deps, {
+  return commitNewCity(deps, {
     player: params.player,
     slotCtx,
     moderated: params.moderated,
@@ -531,10 +542,6 @@ async function createCityOnInviteReplacementSlot(
     replacedTaken: true,
     inviteForFriendship: params.inviteForFriendship,
   });
-  if (!committed) {
-    throw new AppError('SLOT_TAKEN', '原来的位置被占了，换成了下一个空位');
-  }
-  return committed;
 }
 
 async function executeInviteTargetCityCreate(
@@ -627,7 +634,7 @@ async function executeStandardCityCreate(
     validInvite && (await isInviteTargetSlotTaken(deps.world, validInvite, createNowMs))
       ? validInvite
       : null;
-  const committed = await commitNewCity(deps, {
+  return commitNewCity(deps, {
     player,
     slotCtx,
     moderated,
@@ -635,10 +642,6 @@ async function executeStandardCityCreate(
     offerIdForFailure: offerId,
     inviteForFriendship,
   });
-  if (!committed) {
-    throw new AppError('SLOT_TAKEN', '原来的位置被占了，换成了下一个空位');
-  }
-  return committed;
 }
 
 async function executeCreateCity(

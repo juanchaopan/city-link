@@ -1585,7 +1585,6 @@ describe('入口路由与滑窗限流、维护模式', () => {
     expect(respFriendSpy).toHaveBeenCalledWith(samplePlayer, {
       requesterPlayerId: 'player-2',
       accept: true,
-      mailId: 'friend_req_player-2_player-1',
     });
 
     expect(

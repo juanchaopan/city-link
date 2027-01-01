@@ -2902,6 +2902,135 @@ describe('邀请冷启动与热切前台处理（协议 v15）', () => {
     flow.dispose();
   });
 
+  it('preview/naming 热切均传 hotInviteOnly=true；naming 提交中拦截新热切并作废在途热切', async () => {
+    const invitedSlotA = {
+      ...makePreviewResult().current,
+      slotId: 'c_1_1_6',
+      regionName: '青川地区',
+      countryName: '华夏联邦',
+    };
+    const invitedSlotB = {
+      ...makePreviewResult().current,
+      slotId: 'c_1_1_7',
+      regionName: '青川地区',
+      countryName: '华夏联邦',
+    };
+    const namingHotDeferred: {
+      resolve?: (res: ReturnType<typeof makeEnterResult>) => void;
+    } = {};
+    const createCityDeferred: {
+      resolve?: (res: CityCreateResult) => void;
+    } = {};
+
+    const enter = vi
+      .fn()
+      .mockResolvedValueOnce(makeEnterResult({ state: 'new' }))
+      .mockResolvedValueOnce(
+        makeEnterResult({
+          state: 'new',
+          inviteOutcome: {
+            status: 'reserved',
+            inviterPlayerId: 'p-inviter-a',
+            inviterDisplayName: '甲城',
+            inviterAvatarId: 2,
+            targetSlotId: 'c_1_1_6',
+            inviteCode: 'PrevHot_01',
+          },
+          invitedSlot: invitedSlotA,
+        }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<ReturnType<typeof makeEnterResult>>((resolve) => {
+            namingHotDeferred.resolve = resolve;
+          }),
+      );
+    const createCity = vi.fn(
+      () =>
+        new Promise<CityCreateResult>((resolve) => {
+          createCityDeferred.resolve = resolve;
+        }),
+    );
+
+    const flow = createStartFlow({
+      client: createMockClient({ enter, createCity }),
+      storage: createMemoryStorage(),
+      now: () => BASE_TIME,
+    });
+
+    await flow.start();
+    expect(flow.store.get().screen).toBe('preview');
+
+    // 1. preview 页面热切邀请必须携带 { hotInviteOnly: true }
+    await flow.handleReceiveInviteCode('PrevHot_01');
+    expect(enter).toHaveBeenNthCalledWith(2, expect.any(Number), 'PrevHot_01', {
+      hotInviteOnly: true,
+    });
+    expect(flow.store.get()).toMatchObject({ screen: 'naming', slotId: 'c_1_1_6' });
+
+    // 2. naming 页面热切邀请同样携带 { hotInviteOnly: true }（在途挂起）
+    const inFlightNamingHot = flow.handleReceiveInviteCode('NameHot_02');
+    expect(enter).toHaveBeenNthCalledWith(3, expect.any(Number), 'NameHot_02', {
+      hotInviteOnly: true,
+    });
+
+    // 3. 开始提交建城：立刻进入 submitting=true 并递增 hotInviteGen 作废在途热切
+    flow.setInputText('自建新城');
+    const submitPromise = flow.submitName();
+    expect(flow.store.get()).toMatchObject({
+      screen: 'naming',
+      slotId: 'c_1_1_6',
+      submitting: true,
+    });
+
+    // 4. naming.submitting 期间收到新热切邀请必须被直接拦截，不发请求、不覆写画面
+    await flow.handleReceiveInviteCode('BlockSub_03');
+    expect(enter).toHaveBeenCalledTimes(3);
+    expect(flow.store.get()).toMatchObject({
+      screen: 'naming',
+      slotId: 'c_1_1_6',
+      submitting: true,
+    });
+
+    // 5. 之前在途的 NameHot_02 晚到返回 reserved，因已被作废绝不覆写 naming.submitting 画面
+    namingHotDeferred.resolve?.(
+      makeEnterResult({
+        state: 'new',
+        inviteOutcome: {
+          status: 'reserved',
+          inviterPlayerId: 'p-inviter-b',
+          inviterDisplayName: '乙城',
+          inviterAvatarId: 3,
+          targetSlotId: 'c_1_1_7',
+          inviteCode: 'NameHot_02',
+        },
+        invitedSlot: invitedSlotB,
+      }),
+    );
+    await inFlightNamingHot;
+    expect(flow.store.get()).toMatchObject({
+      screen: 'naming',
+      slotId: 'c_1_1_6',
+      submitting: true,
+    });
+
+    // 6. 建城完成后顺利进入 city，且不被旧热切污染
+    createCityDeferred.resolve?.({
+      serverTime: BASE_TIME,
+      sessionId: 'sess-sub-1',
+      alreadyCreated: false,
+      usedDefaultName: false,
+      city: makeCity({ slotId: 'c_1_1_6', name: '自建新城' }),
+    });
+    await submitPromise;
+    expect(flow.store.get()).toMatchObject({
+      screen: 'city',
+      sessionId: 'sess-sub-1',
+      inviteNotice: null,
+    });
+    flow.dispose();
+  });
+
   it('离线或隐私页跳过的邀请码不被吞掉；A1 热切收到 slot_taken 刷新选位并保留 inviteCode；受邀 A2 遇 NOT_FOUND 退回 A1', async () => {
     const enter = vi
       .fn()

@@ -146,6 +146,7 @@ interface RegionRenderSnapshot {
   readonly regionMapError: string | null;
   readonly invitingSlotId: string | null;
   readonly holdLimitHintVisible: boolean;
+  readonly lastLimitSlotId: string | null;
   readonly isOffline: boolean;
   readonly friends: SocialMapViewModel['friends'];
   readonly selectedFriendId: string | null;
@@ -400,6 +401,7 @@ function buildRegionRenderSnapshot(rt: RegionMapScreenRuntime): RegionRenderSnap
     regionMapError: vm.regionMapError,
     invitingSlotId: vm.invitingSlotId,
     holdLimitHintVisible: vm.holdLimitHintVisible,
+    lastLimitSlotId: rt.lastLimitSlotId,
     isOffline,
     friends: vm.friends,
     selectedFriendId: sel.kind === 'friend' ? sel.playerId : null,
@@ -438,6 +440,7 @@ function shouldRebuildRegionMap(
     prev.regionMap !== next.regionMap ||
     prev.invitingSlotId !== next.invitingSlotId ||
     prev.holdLimitHintVisible !== next.holdLimitHintVisible ||
+    (next.holdLimitHintVisible && prev.lastLimitSlotId !== next.lastLimitSlotId) ||
     prev.isOffline !== next.isOffline
   ) {
     return true;

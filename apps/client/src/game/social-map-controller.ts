@@ -244,11 +244,15 @@ function pruneFriendListByCityId(
 }
 
 function pruneDeletedFriendCity(rt: SocialMapRuntime, cityId: string): void {
-  const { friends: nextFriends } = pruneFriendListByCityId(rt.friends, cityId);
-  rt.friends = nextFriends;
+  const friendsPruned = pruneFriendListByCityId(rt.friends, cityId);
+  if (friendsPruned.pruned) {
+    rt.friends = friendsPruned.friends;
+  }
   if (rt.regionMap) {
     const regionPruned = pruneFriendListByCityId(rt.regionMap.friends, cityId);
-    rt.regionMap = { ...rt.regionMap, friends: regionPruned.friends };
+    if (regionPruned.pruned) {
+      rt.regionMap = { ...rt.regionMap, friends: regionPruned.friends };
+    }
   }
   rt.friendPreviews.delete(cityId);
   evictCityMediaCache(rt, cityId);

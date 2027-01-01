@@ -871,6 +871,7 @@ function setLoadingFromError(rt: FlowRuntime, error: GameClientError): void {
 
 function enterAccountRestrictedState(rt: FlowRuntime): void {
   rt.adController.abortInFlight();
+  invalidateHotInvite(rt);
   invalidateVerifySession(rt);
   resetNeighborLoading(rt);
   disposeSyncController(rt);
@@ -880,6 +881,7 @@ function enterAccountRestrictedState(rt: FlowRuntime): void {
 function enterSessionConflictState(rt: FlowRuntime, cityId: string, cityName: string): void {
   rt.adController.abortInFlight();
   rt.activeCitySession?.offline.clearForSessionExit();
+  invalidateHotInvite(rt);
   invalidateVerifySession(rt);
   resetNeighborLoading(rt);
   disposeSyncController(rt);
@@ -930,6 +932,7 @@ function enterEndedCityState(
   rt.myCity.clearDeferredCityEnded();
   rt.adController.notifyCityEnded();
   rt.activeCitySession?.offline.clearForSessionExit();
+  invalidateHotInvite(rt);
   invalidateVerifySession(rt);
   resetNeighborLoading(rt);
   disposeSyncController(rt);
@@ -1643,6 +1646,7 @@ async function enterCityState(
     ? resolveOfflineBootstrapFromLocalSave(rt, params.city, fallbackMoney)
     : { city: params.city, money: fallbackMoney, creditsApplied: undefined };
 
+  invalidateHotInvite(rt);
   invalidateVerifySession(rt);
   resetNeighborLoading(rt);
   rt.lastEndedCity = null;
@@ -1806,6 +1810,7 @@ async function runStart(rt: FlowRuntime): Promise<void> {
   rt.myCity.clearDeferredCityEnded();
   rt.adController.abortInFlight();
   rt.lastEndedCity = null;
+  invalidateHotInvite(rt);
   invalidateVerifySession(rt);
   resetNeighborLoading(rt);
   disposeSyncController(rt);
@@ -2038,6 +2043,7 @@ async function runSubmitName(rt: FlowRuntime): Promise<void> {
   const cur = rt.store.get();
   if (cur.screen !== 'naming' || cur.submitting || !cur.validation.ok) return;
 
+  invalidateHotInvite(rt);
   const inviteCode = cur.invitedBy?.inviteCode ?? rt.pendingInviteCode ?? undefined;
   rt.store.set({ ...cur, submitting: true, canSubmit: false, errorText: null });
   try {
@@ -2916,8 +2922,12 @@ function isBlockingHotInviteScreen(screen: StartFlowState['screen']): boolean {
   return screen === 'loading' || screen === 'privacy' || screen === 'session_conflict';
 }
 
+function isSubmittingNamingScreen(state: StartFlowState): boolean {
+  return state.screen === 'naming' && state.submitting;
+}
+
 function canProcessHotInvite(cur: StartFlowState): boolean {
-  if (isBlockingHotInviteScreen(cur.screen)) return false;
+  if (isBlockingHotInviteScreen(cur.screen) || isSubmittingNamingScreen(cur)) return false;
   return !(cur.screen === 'city' && (cur.offline || cur.sessionId === null));
 }
 
@@ -2934,13 +2944,15 @@ async function applyHotInviteOnNewPlayerScreen(
   res: EnterResult,
   hasNotice: boolean,
 ): Promise<void> {
+  if (isSubmittingNamingScreen(latest)) return;
+  const resolvedCode = res.inviteOutcome?.inviteCode ?? code;
   if (isReservedHotInvite(res)) {
-    rt.pendingInviteCode = res.inviteOutcome?.inviteCode ?? code;
+    rt.pendingInviteCode = resolvedCode;
     enterInvitedNamingScreen(rt, res);
     return;
   }
   if (latest.screen === 'preview' && res.inviteOutcome?.status === 'slot_taken') {
-    rt.pendingInviteCode = res.inviteOutcome.inviteCode ?? code;
+    rt.pendingInviteCode = resolvedCode;
     await loadPreview(rt, {
       forcePreviousSlotTaken: true,
       canReturnToEnded: latest.canReturnToEnded,
@@ -2974,8 +2986,8 @@ async function applyHotInviteOutcomeByScreen(
   }
 }
 
-function syncHotInviteEnterMeta(rt: FlowRuntime, res: EnterResult, startedOnCity: boolean): void {
-  if (!startedOnCity || res.city !== undefined) {
+function syncHotInviteEnterMeta(rt: FlowRuntime, res: EnterResult): void {
+  if (res.state !== 'active_city' || res.city !== undefined) {
     rt.lastEnter = res;
   }
   rt.myCity.syncProfileFromEnter(res);
@@ -3002,7 +3014,7 @@ async function finishHotInviteSuccess(
   const { code, startedOnCity, res } = params;
   const latest = rt.store.get();
   if (isBlockingHotInviteScreen(latest.screen)) return;
-  syncHotInviteEnterMeta(rt, res, startedOnCity);
+  syncHotInviteEnterMeta(rt, res);
   if (startedOnCity || latest.screen !== 'city') {
     rt.lastConsumedInviteCode = code;
   }
@@ -3020,9 +3032,7 @@ async function runHandleReceiveInviteCode(rt: FlowRuntime, rawCode: string): Pro
   rt.inFlightHotInviteCode = code;
   const startedOnCity = cur.screen === 'city';
   try {
-    const res = startedOnCity
-      ? await rt.client.enter(CONFIG_VERSION, code, { hotInviteOnly: true })
-      : await rt.client.enter(CONFIG_VERSION, code);
+    const res = await rt.client.enter(CONFIG_VERSION, code, { hotInviteOnly: true });
     if (isStaleHotInvite(rt, gen)) return;
     await finishHotInviteSuccess(rt, { code, startedOnCity, res });
   } catch (error) {
@@ -3382,6 +3392,7 @@ function resetRuntimeForAccountRestart(rt: FlowRuntime): void {
   invalidateHotInvite(rt, true);
   rt.adController.abortInFlight();
   rt.activeCitySession?.offline.clearForSessionExit();
+  invalidateHotInvite(rt);
   invalidateVerifySession(rt);
   resetNeighborLoading(rt);
   disposeSyncController(rt);
@@ -3400,6 +3411,7 @@ function resetRuntimeForAccountRestart(rt: FlowRuntime): void {
 function cleanupActiveCityBeforeDeferredEnd(rt: FlowRuntime, cityId: string): void {
   rt.selectToken += 1;
   rt.activeCitySession?.offline.clearForSessionExit();
+  invalidateHotInvite(rt);
   invalidateVerifySession(rt);
   resetNeighborLoading(rt);
   disposeSyncController(rt);

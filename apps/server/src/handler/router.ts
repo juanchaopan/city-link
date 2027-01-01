@@ -685,7 +685,6 @@ async function handleSocialOrMapAction(
       return services.world.respondFriend(player, {
         requesterPlayerId: request.requesterPlayerId,
         accept: request.accept,
-        mailId: request.mailId,
       });
     case 'friend.list':
       return services.world.listFriends(player);

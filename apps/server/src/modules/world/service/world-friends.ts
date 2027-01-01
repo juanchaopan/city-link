@@ -291,7 +291,7 @@ async function resolveResponderMails(
 export async function executeFriendRespond(
   deps: Pick<WorldSocialServiceDeps, 'repository' | 'ports' | 'now'>,
   player: WorldSocialPlayerRecord,
-  input: { requesterPlayerId: string; accept: boolean; mailId?: string },
+  input: { requesterPlayerId: string; accept: boolean },
 ): Promise<FriendRespondResult> {
   assertActiveSocialPlayer(player);
   if (input.requesterPlayerId === player.id) {
