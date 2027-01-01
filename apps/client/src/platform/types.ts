@@ -1,4 +1,9 @@
-import type { AdGrantPurpose, GameRequest, NotifyTemplate } from '@city-link/protocol';
+import {
+  type AdGrantPurpose,
+  type GameRequest,
+  inviteCodeSchema,
+  type NotifyTemplate,
+} from '@city-link/protocol';
 import type { ICanvas, Renderer } from 'pixi.js';
 
 export interface Viewport {
@@ -61,6 +66,30 @@ export type CloudFileUploader = (cloudPath: string, bytes: Uint8Array) => Promis
 /** 下载云存储二进制文件（支持 fileID 或云存储路径）。 */
 export type CloudFileDownloader = (fileIdOrPath: string) => Promise<Uint8Array>;
 
+/** 下载临时下载链接（https://）或云存储路径的二进制文件（用于参观快照等）。 */
+export type TempFileDownloader = (urlOrFileId: string) => Promise<Uint8Array>;
+
+/** 邀请分享卡片参数（仅含公开文案与短码，严禁携带微信头像或昵称）。 */
+export interface InviteShareOptions {
+  readonly code: string;
+  readonly title: string;
+  readonly imageUrl?: string;
+}
+
+/** 邀请分享卡片调用结果。 */
+export interface InviteShareResult {
+  readonly shared: boolean;
+  readonly query: string;
+}
+
+/** 校验并提取合法邀请短码（6–32 位 `[A-Za-z0-9_-]`），非法值统一返回 `null`。 */
+export function parseInviteCode(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  const parsed = inviteCodeSchema.safeParse(trimmed);
+  return parsed.success ? parsed.data : null;
+}
+
 /** 本地二进制存储接口（供 A/B 双份存档写入与回退读取使用）。 */
 export interface BinaryStorage {
   readLocalBytes: (key: string) => Uint8Array | null;
@@ -118,6 +147,10 @@ export interface Platform extends BinaryStorage {
   evictTerrainCache: TerrainCacheEvictor;
   uploadCloudFile: CloudFileUploader;
   downloadCloudFile: CloudFileDownloader;
+  downloadTempFile: TempFileDownloader;
+  getLaunchInviteCode(): string | null;
+  onReceiveInviteCode(listener: (code: string) => void): () => void;
+  shareInviteCard(options: InviteShareOptions): Promise<InviteShareResult>;
   onAppUpdateReady(listener: () => void): () => void;
   applyAppUpdate(): void;
   onLifecycle(listener: LifecycleListener): () => void;

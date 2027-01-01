@@ -1,11 +1,13 @@
 /**
- * I3b 历史城市只读 2.5D 灰色地图查看器。
+ * 只读参观 2.5D 地图查看器（共用支持 I3 好友彩色实地参观、I3a 灰色“看看”干线浏览与 I3b 历史城市灰色查看）。
  *
- * 复用 `MapCamera` 与 `attachMapGestures` 提供单指平移、双指捏合缩放与滚轮缩放，
- * 将 `CTVS v1` 快照与地形以棕灰只读样式合批渲染；点选楼宇/农田/设施仅返回只读信息，
- * 不含税率、资金或任何操作入口。
+ * 复用 `MapCamera` 与 `attachMapGestures` 提供单指平移、双指捏合缩放与滚轮缩放：
+ * - `mode: 'full', palette: 'color'`（I3）：彩色地形、河流、分区、路网与 2.5D 建筑，点选返回只读气泡（含满意度表情分档，严禁税/资金/库存）；
+ * - `mode: 'full', palette: 'sepia'`（I3b）：棕灰只读历史视图；
+ * - `mode: 'grey_trunk'`（I3a）：仅绘灰色地形、河流与高速/铁路干线，不画普通路与楼宇，点地图恒返回 `null`。
  */
 
+import type { NeighborTrunkLine } from '@city-link/protocol';
 import type {
   VisitBuildingRecord,
   VisitFacilityRecord,
@@ -22,14 +24,22 @@ import {
   type MapCameraState,
   TILE_W,
   tileToWorld,
+  type WorldPoint,
   worldToTile,
   ZOOM_TIERS,
 } from './map-camera';
 import { attachMapGestures } from './map-gesture';
+import { MAX_RAIL_SLEEPERS_PER_NEIGHBOR, MAX_RENDER_TRUNK_POINTS } from './neighbor-gray-map';
 import { FULL_TERRAIN_RASTER_SIZE, rasterizeTerrain } from './terrain-raster';
 import { applySepiaGrayToPixels, toSepiaGray } from './visit-thumbnail';
 
-/** I3b 点中只读目标时返回的气泡数据（严禁包含税、资金或操作）。 */
+/** 参观视图调色板：彩色（I3）或棕灰（I3a / I3b）。 */
+export type VisitCityPalette = 'color' | 'sepia';
+
+/** 参观视图渲染模式：完整建筑快照（I3 / I3b）或仅灰色地形加干线（I3a）。 */
+export type VisitCityViewMode = 'full' | 'grey_trunk';
+
+/** 点中只读目标时返回的气泡数据（严禁包含税、资金、库存或操作）。 */
 export interface VisitInspectTarget {
   readonly kind: 'building' | 'farm' | 'facility';
   readonly title: string;
@@ -37,6 +47,8 @@ export interface VisitInspectTarget {
   readonly stars?: number;
   readonly populationOrJobs?: number;
   readonly isResidential?: boolean;
+  /** 满意度分档（0..4，来自 CTVS v1 公开头部，供 I3 气泡展示表情）。 */
+  readonly satisfactionMood?: number;
   readonly worldX: number;
   readonly worldY: number;
   readonly screenX: number;
@@ -47,6 +59,12 @@ export interface VisitCityViewOptions {
   readonly viewport: Pick<Viewport, 'width' | 'height'>;
   readonly terrain: TerrainData | null;
   readonly visitSnapshot: VisitSnapshotData | null;
+  /** 调色板（默认 `'sepia'` 兼容 #39 历史城市查看）。 */
+  readonly palette?: VisitCityPalette;
+  /** 渲染模式（默认 `'full'`；I3a 灰色“看看”模式传 `'grey_trunk'`）。 */
+  readonly mode?: VisitCityViewMode;
+  /** `mode === 'grey_trunk'` 时叠加展示的高速与铁路干线折线。 */
+  readonly trunkLines?: readonly NeighborTrunkLine[];
   readonly isOverlayOpen?: () => boolean;
   readonly onDismissOverlay?: () => void;
   readonly onSelectTarget?: (target: VisitInspectTarget | null) => void;
@@ -64,56 +82,113 @@ export interface VisitCityViewHandle {
   destroy(): void;
 }
 
-interface GrayBoxTone {
+interface BoxTone {
   readonly top: number;
   readonly left: number;
   readonly right: number;
 }
 
-const VISIT_BG_COLOR = 0x9b978f;
-const FALLBACK_LAND_COLOR = 0xbdb9b1;
-const FALLBACK_GRID_COLOR = 0x9f9b93;
-const FALLBACK_RIVER_COLOR = 0x8b959a;
+interface VisitSceneTheme {
+  readonly bgColor: number;
+  readonly fallbackLand: number;
+  readonly fallbackStroke: number;
+  readonly fallbackGrid: number;
+  readonly fallbackRiver: number;
+  readonly zoneColors: readonly number[];
+  readonly parkColor: number;
+  readonly wasteColor: number;
+  readonly roadColor: number;
+  readonly elevatedRoadColor: number;
+  readonly railColor: number;
+  readonly prismStroke: number;
+  readonly buildingTones: Readonly<Record<string, BoxTone>>;
+  readonly defaultBoxTone: BoxTone;
+  readonly sepiaTerrain: boolean;
+}
 
-const ZONE_GRAY_COLORS: readonly number[] = [
-  0x000000,
-  toSepiaGray(0x6fc46c),
-  toSepiaGray(0x579be2),
-  toSepiaGray(0xe4b94b),
-  toSepiaGray(0xb98a4a),
-  toSepiaGray(0x78be6a),
-  toSepiaGray(0x8b7e6b),
+const COLOR_ZONE_COLORS: readonly number[] = [
+  0x000000, 0x6fc46c, 0x579be2, 0xe4b94b, 0xb98a4a, 0x78be6a, 0x8b7e6b,
 ];
 
-const DEFAULT_GRAY_BOX_TONE: GrayBoxTone = {
-  top: toSepiaGray(0xd8dfe4),
-  left: toSepiaGray(0xa4aeb6),
-  right: toSepiaGray(0x7f8991),
+const COLOR_DEFAULT_BOX_TONE: BoxTone = {
+  top: 0xd8e4ec,
+  left: 0xa4b8c8,
+  right: 0x7d94a6,
 };
 
-const BUILDING_GRAY_TONES: Record<string, GrayBoxTone> = {
-  residential: {
-    top: toSepiaGray(0xe6c8a0),
-    left: toSepiaGray(0xb89c78),
-    right: toSepiaGray(0x937a5b),
-  },
-  commercial: {
-    top: toSepiaGray(0xa8c8dc),
-    left: toSepiaGray(0x7a9ab0),
-    right: toSepiaGray(0x5c798c),
-  },
-  industrial: {
-    top: toSepiaGray(0xdcc686),
-    left: toSepiaGray(0xb29c60),
-    right: toSepiaGray(0x8b7844),
-  },
-  agricultural: {
-    top: toSepiaGray(0xc9b682),
-    left: toSepiaGray(0xa69362),
-    right: toSepiaGray(0x85744a),
-  },
-  facility: DEFAULT_GRAY_BOX_TONE,
+const COLOR_BUILDING_TONES: Readonly<Record<string, BoxTone>> = {
+  residential: { top: 0xebd0a8, left: 0xc69f6f, right: 0xa37c50 },
+  commercial: { top: 0x99cae8, left: 0x679ec2, right: 0x49799c },
+  industrial: { top: 0xe6cd7a, left: 0xbfa352, right: 0x987f39 },
+  agricultural: { top: 0xcfb674, left: 0xab9252, right: 0x89723c },
+  facility: COLOR_DEFAULT_BOX_TONE,
 };
+
+function toSepiaTone(tone: BoxTone): BoxTone {
+  return {
+    top: toSepiaGray(tone.top),
+    left: toSepiaGray(tone.left),
+    right: toSepiaGray(tone.right),
+  };
+}
+
+const SEPIA_DEFAULT_BOX_TONE: BoxTone = toSepiaTone(COLOR_DEFAULT_BOX_TONE);
+
+const SEPIA_BUILDING_TONES: Readonly<Record<string, BoxTone>> = {
+  residential: toSepiaTone(COLOR_BUILDING_TONES.residential ?? COLOR_DEFAULT_BOX_TONE),
+  commercial: toSepiaTone(COLOR_BUILDING_TONES.commercial ?? COLOR_DEFAULT_BOX_TONE),
+  industrial: toSepiaTone(COLOR_BUILDING_TONES.industrial ?? COLOR_DEFAULT_BOX_TONE),
+  agricultural: toSepiaTone(COLOR_BUILDING_TONES.agricultural ?? COLOR_DEFAULT_BOX_TONE),
+  facility: SEPIA_DEFAULT_BOX_TONE,
+};
+
+const SEPIA_THEME: VisitSceneTheme = {
+  bgColor: 0x9b978f,
+  fallbackLand: 0xbdb9b1,
+  fallbackStroke: 0x7a766e,
+  fallbackGrid: 0x9f9b93,
+  fallbackRiver: 0x8b959a,
+  zoneColors: COLOR_ZONE_COLORS.map((c, idx) => (idx === 0 ? 0 : toSepiaGray(c))),
+  parkColor: 0x9ea397,
+  wasteColor: 0x847e76,
+  roadColor: 0x5c5953,
+  elevatedRoadColor: 0x6f6c66,
+  railColor: 0x4b4843,
+  prismStroke: 0x625f58,
+  buildingTones: SEPIA_BUILDING_TONES,
+  defaultBoxTone: SEPIA_DEFAULT_BOX_TONE,
+  sepiaTerrain: true,
+};
+
+const COLOR_THEME: VisitSceneTheme = {
+  bgColor: 0x7ea6b8,
+  fallbackLand: 0x96c471,
+  fallbackStroke: 0x668e4d,
+  fallbackGrid: 0x7fad5d,
+  fallbackRiver: 0x4aa8de,
+  zoneColors: COLOR_ZONE_COLORS,
+  parkColor: 0x6ec067,
+  wasteColor: 0x8e7d67,
+  roadColor: 0x4f5a64,
+  elevatedRoadColor: 0x697682,
+  railColor: 0x6e5948,
+  prismStroke: 0x4d5b66,
+  buildingTones: COLOR_BUILDING_TONES,
+  defaultBoxTone: COLOR_DEFAULT_BOX_TONE,
+  sepiaTerrain: false,
+};
+
+const TRUNK_HIGHWAY_BASE = 0x747b80;
+const TRUNK_HIGHWAY_STRIPE = 0xcad0d4;
+const TRUNK_RAIL_BASE = 0x7a6554;
+const TRUNK_RAIL_SLEEPER = 0xedeae4;
+const TRUNK_SLEEPER_DASH = 16;
+const TRUNK_SLEEPER_GAP = 20;
+
+function resolveVisitTheme(palette: VisitCityPalette, mode: VisitCityViewMode): VisitSceneTheme {
+  if (mode === 'grey_trunk') return SEPIA_THEME;
+  return palette === 'color' ? COLOR_THEME : SEPIA_THEME;
+}
 
 const BUILDING_TYPE_TITLES: Record<string, string> = {
   residential: '住宅建筑',
@@ -155,7 +230,8 @@ function drawWorldPrism(
   g: Graphics,
   rect: { readonly x: number; readonly y: number; readonly w: number; readonly h: number },
   heightPx: number,
-  tone: GrayBoxTone,
+  tone: BoxTone,
+  strokeColor: number,
 ): void {
   const p0 = tileToWorld(rect.x, rect.y);
   const p1 = tileToWorld(rect.x + rect.w, rect.y);
@@ -175,20 +251,19 @@ function drawWorldPrism(
     p3.y - heightPx,
   ])
     .fill(tone.top)
-    .stroke({ color: 0x625f58, width: 1.2, alpha: 0.65 });
+    .stroke({ color: strokeColor, width: 1.2, alpha: 0.65 });
 }
 
-function drawFallbackDiamondWorld(worldLayer: Container): void {
+function drawFallbackDiamondWorld(worldLayer: Container, theme: VisitSceneTheme): void {
   const g = new Graphics();
   const top = tileToWorld(0, 0);
   const right = tileToWorld(MAP_SIZE, 0);
   const bottom = tileToWorld(MAP_SIZE, MAP_SIZE);
   const left = tileToWorld(0, MAP_SIZE);
   g.poly([top.x, top.y, right.x, right.y, bottom.x, bottom.y, left.x, left.y])
-    .fill(FALLBACK_LAND_COLOR)
-    .stroke({ color: 0x7a766e, width: 8 });
+    .fill(theme.fallbackLand)
+    .stroke({ color: theme.fallbackStroke, width: 8 });
 
-  // 淡灰等距网格与一条穿城灰河
   for (let i = 16; i < MAP_SIZE; i += 16) {
     const a = tileToWorld(i, 0);
     const b = tileToWorld(i, MAP_SIZE);
@@ -197,26 +272,29 @@ function drawFallbackDiamondWorld(worldLayer: Container): void {
     const d = tileToWorld(MAP_SIZE, i);
     g.moveTo(c.x, c.y).lineTo(d.x, d.y);
   }
-  g.stroke({ color: FALLBACK_GRID_COLOR, width: 2, alpha: 0.5 });
+  g.stroke({ color: theme.fallbackGrid, width: 2, alpha: 0.5 });
 
   const r0 = tileToWorld(0, 150);
   const r1 = tileToWorld(MAP_SIZE, 130);
   const r2 = tileToWorld(MAP_SIZE, 162);
   const r3 = tileToWorld(0, 182);
-  g.poly([r0.x, r0.y, r1.x, r1.y, r2.x, r2.y, r3.x, r3.y]).fill(FALLBACK_RIVER_COLOR);
+  g.poly([r0.x, r0.y, r1.x, r1.y, r2.x, r2.y, r3.x, r3.y]).fill(theme.fallbackRiver);
   worldLayer.addChild(g);
 }
 
-function attachGrayTerrainLayer(
+function attachVisitTerrainLayer(
   worldLayer: Container,
   terrain: TerrainData | null,
+  theme: VisitSceneTheme,
 ): Texture | null {
   if (!terrain) {
-    drawFallbackDiamondWorld(worldLayer);
+    drawFallbackDiamondWorld(worldLayer, theme);
     return null;
   }
   const raster = rasterizeTerrain(terrain, FULL_TERRAIN_RASTER_SIZE);
-  applySepiaGrayToPixels(raster.pixels);
+  if (theme.sepiaTerrain) {
+    applySepiaGrayToPixels(raster.pixels);
+  }
   const source = new BufferImageSource({
     resource: raster.pixels,
     width: raster.width,
@@ -234,25 +312,29 @@ function attachGrayTerrainLayer(
   return texture;
 }
 
-function drawSnapshotZonesAndAreas(g: Graphics, snapshot: VisitSnapshotData): void {
+function drawSnapshotZonesAndAreas(
+  g: Graphics,
+  snapshot: VisitSnapshotData,
+  theme: VisitSceneTheme,
+): void {
   const gs = snapshot.gridSize;
   const step = 2;
   for (let ty = 0; ty < gs; ty += step) {
     for (let tx = 0; tx < gs; tx += step) {
       const code = snapshot.zones[ty * gs + tx] ?? 0;
-      if (code <= 0 || code >= ZONE_GRAY_COLORS.length) continue;
+      if (code <= 0 || code >= theme.zoneColors.length) continue;
       const p0 = tileToWorld(tx, ty);
       const p1 = tileToWorld(tx + step, ty);
       const p2 = tileToWorld(tx + step, ty + step);
       const p3 = tileToWorld(tx, ty + step);
       g.poly([p0.x, p0.y, p1.x, p1.y, p2.x, p2.y, p3.x, p3.y]).fill({
-        color: ZONE_GRAY_COLORS[code] ?? 0x99958d,
+        color: theme.zoneColors[code] ?? theme.fallbackLand,
         alpha: 0.45,
       });
     }
   }
   for (const area of snapshot.areas) {
-    const fill = area.kind === 'park' ? 0x9ea397 : 0x847e76;
+    const fill = area.kind === 'park' ? theme.parkColor : theme.wasteColor;
     for (const tile of area.tiles.slice(0, 600)) {
       const tx = tile % gs;
       const ty = Math.floor(tile / gs);
@@ -283,18 +365,93 @@ function strokeTilePolyline(
   g.stroke({ color: style.color, width: style.width, cap: style.cap, join: 'round' });
 }
 
-function drawSnapshotNetworks(g: Graphics, snapshot: VisitSnapshotData): void {
+function drawSnapshotNetworks(
+  g: Graphics,
+  snapshot: VisitSnapshotData,
+  theme: VisitSceneTheme,
+): void {
   const gs = snapshot.gridSize;
   for (const road of snapshot.roads) {
     const width = road.grade === 'highway' ? 22 : road.grade === 'four_lane' ? 16 : 11;
     strokeTilePolyline(g, road.tiles, gs, {
-      color: road.elevated ? 0x6f6c66 : 0x5c5953,
+      color: road.elevated ? theme.elevatedRoadColor : theme.roadColor,
       width,
       cap: 'round',
     });
   }
   for (const rail of snapshot.rails) {
-    strokeTilePolyline(g, rail.tiles, gs, { color: 0x4b4843, width: 8, cap: 'butt' });
+    strokeTilePolyline(g, rail.tiles, gs, { color: theme.railColor, width: 8, cap: 'butt' });
+  }
+}
+
+function drawWorldPolyline(g: Graphics, points: readonly WorldPoint[]): void {
+  const first = points[0];
+  if (!first) return;
+  g.moveTo(first.x, first.y);
+  for (let i = 1; i < points.length; i += 1) {
+    const pt = points[i];
+    if (pt) g.lineTo(pt.x, pt.y);
+  }
+}
+
+function drawTrunkRailSleepers(
+  g: Graphics,
+  railPolylines: readonly (readonly WorldPoint[])[],
+): void {
+  let remaining = MAX_RAIL_SLEEPERS_PER_NEIGHBOR;
+  let drawn = 0;
+  const stride = TRUNK_SLEEPER_DASH + TRUNK_SLEEPER_GAP;
+  for (const pts of railPolylines) {
+    for (let i = 0; i < pts.length - 1 && remaining > 0; i += 1) {
+      const a = pts[i];
+      const b = pts[i + 1];
+      if (!a || !b) continue;
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const total = Math.hypot(dx, dy);
+      if (total < 1) continue;
+      const ux = dx / total;
+      const uy = dy / total;
+      for (let dist = 0; dist < total && remaining > 0; dist += stride) {
+        const end = Math.min(total, dist + TRUNK_SLEEPER_DASH);
+        g.moveTo(a.x + ux * dist, a.y + uy * dist).lineTo(a.x + ux * end, a.y + uy * end);
+        remaining -= 1;
+        drawn += 1;
+      }
+    }
+  }
+  if (drawn > 0) {
+    g.stroke({ color: TRUNK_RAIL_SLEEPER, width: 9, cap: 'butt' });
+  }
+}
+
+/** I3a 灰色“看看”模式：仅绘高速灰线与铁路棕/白轨枕虚线，不绘普通道路与楼宇。 */
+function drawGreyTrunkLines(g: Graphics, trunkLines: readonly NeighborTrunkLine[]): void {
+  let remainingPoints = MAX_RENDER_TRUNK_POINTS;
+  const railPolylines: WorldPoint[][] = [];
+  for (const line of trunkLines) {
+    if (line.points.length < 2 || remainingPoints < 2) continue;
+    const takeCount = Math.min(line.points.length, remainingPoints);
+    remainingPoints -= takeCount;
+    const pts: WorldPoint[] = [];
+    for (let i = 0; i < takeCount; i += 1) {
+      const pt = line.points[i];
+      if (pt) pts.push(tileToWorld(pt.x + 0.5, pt.y + 0.5, 0));
+    }
+    if (pts.length < 2) continue;
+    if (line.kind === 'highway') {
+      drawWorldPolyline(g, pts);
+      g.stroke({ color: TRUNK_HIGHWAY_BASE, width: 42, cap: 'round', join: 'round' });
+      drawWorldPolyline(g, pts);
+      g.stroke({ color: TRUNK_HIGHWAY_STRIPE, width: 7, cap: 'round', join: 'round' });
+    } else {
+      drawWorldPolyline(g, pts);
+      g.stroke({ color: TRUNK_RAIL_BASE, width: 22, cap: 'butt', join: 'miter' });
+      railPolylines.push(pts);
+    }
+  }
+  if (railPolylines.length > 0) {
+    drawTrunkRailSleepers(g, railPolylines);
   }
 }
 
@@ -305,10 +462,14 @@ interface SortedVisitVolume {
   readonly w: number;
   readonly h: number;
   readonly heightPx: number;
-  readonly tone: GrayBoxTone;
+  readonly tone: BoxTone;
 }
 
-function drawSnapshotVolumes(g: Graphics, snapshot: VisitSnapshotData): void {
+function drawSnapshotVolumes(
+  g: Graphics,
+  snapshot: VisitSnapshotData,
+  theme: VisitSceneTheme,
+): void {
   const volumes: SortedVisitVolume[] = [];
   for (const b of snapshot.buildings) {
     const densityMult = b.density === 'high' ? 2.4 : b.density === 'medium' ? 1.55 : 1.0;
@@ -319,7 +480,7 @@ function drawSnapshotVolumes(g: Graphics, snapshot: VisitSnapshotData): void {
       w: b.width,
       h: b.height,
       heightPx: (12 + b.stars * 7) * densityMult,
-      tone: BUILDING_GRAY_TONES[b.type] ?? DEFAULT_GRAY_BOX_TONE,
+      tone: theme.buildingTones[b.type] ?? theme.defaultBoxTone,
     });
   }
   for (const f of snapshot.farms) {
@@ -330,7 +491,7 @@ function drawSnapshotVolumes(g: Graphics, snapshot: VisitSnapshotData): void {
       w: f.width,
       h: f.height,
       heightPx: 6,
-      tone: BUILDING_GRAY_TONES.agricultural ?? DEFAULT_GRAY_BOX_TONE,
+      tone: theme.buildingTones.agricultural ?? theme.defaultBoxTone,
     });
   }
   for (const fac of snapshot.facilities) {
@@ -341,16 +502,25 @@ function drawSnapshotVolumes(g: Graphics, snapshot: VisitSnapshotData): void {
       w: fac.width,
       h: fac.height,
       heightPx: 14 + fac.level * 4,
-      tone: DEFAULT_GRAY_BOX_TONE,
+      tone: theme.defaultBoxTone,
     });
   }
   volumes.sort((a, b) => a.depth - b.depth);
   for (const v of volumes) {
-    drawWorldPrism(g, { x: v.x, y: v.y, w: v.w, h: v.h }, v.heightPx, v.tone);
+    drawWorldPrism(g, { x: v.x, y: v.y, w: v.w, h: v.h }, v.heightPx, v.tone, theme.prismStroke);
   }
 }
 
-function resolveFocusWorldPoint(snapshot: VisitSnapshotData | null): { x: number; y: number } {
+function resolveFocusWorldPoint(
+  mode: VisitCityViewMode,
+  snapshot: VisitSnapshotData | null,
+  trunkLines: readonly NeighborTrunkLine[] | undefined,
+): { x: number; y: number } {
+  if (mode === 'grey_trunk') {
+    const firstLine = trunkLines?.[0];
+    const midPt = firstLine?.points[Math.floor(firstLine.points.length / 2)];
+    return midPt ? tileToWorld(midPt.x + 0.5, midPt.y + 0.5) : CITY_CENTER_WORLD;
+  }
   if (!snapshot) return CITY_CENTER_WORLD;
   const firstBuilding = snapshot.buildings[0];
   if (firstBuilding) {
@@ -389,6 +559,7 @@ function hitContainsRect(
 
 function buildInspectTargetFromBuilding(
   b: VisitBuildingRecord,
+  satisfactionMood: number,
   camera: MapCamera,
 ): VisitInspectTarget {
   const world = tileToWorld(b.anchorX + b.width / 2, b.anchorY + b.height / 2);
@@ -400,6 +571,7 @@ function buildInspectTargetFromBuilding(
     stars: b.stars,
     populationOrJobs: b.residentsOrJobs,
     isResidential: b.type === 'residential',
+    satisfactionMood,
     worldX: world.x,
     worldY: world.y,
     screenX: screen.x,
@@ -407,7 +579,11 @@ function buildInspectTargetFromBuilding(
   };
 }
 
-function buildInspectTargetFromFarm(f: VisitFarmRecord, camera: MapCamera): VisitInspectTarget {
+function buildInspectTargetFromFarm(
+  f: VisitFarmRecord,
+  satisfactionMood: number,
+  camera: MapCamera,
+): VisitInspectTarget {
   const world = tileToWorld(f.anchorX + f.width / 2, f.anchorY + f.height / 2);
   const screen = camera.worldToScreen(world.x, world.y);
   return {
@@ -415,6 +591,7 @@ function buildInspectTargetFromFarm(f: VisitFarmRecord, camera: MapCamera): Visi
     title: '农田',
     category: f.category,
     stars: f.stars,
+    satisfactionMood,
     worldX: world.x,
     worldY: world.y,
     screenX: screen.x,
@@ -424,6 +601,7 @@ function buildInspectTargetFromFarm(f: VisitFarmRecord, camera: MapCamera): Visi
 
 function buildInspectTargetFromFacility(
   fac: VisitFacilityRecord,
+  satisfactionMood: number,
   camera: MapCamera,
 ): VisitInspectTarget {
   const world = tileToWorld(fac.anchorX + fac.width / 2, fac.anchorY + fac.height / 2);
@@ -436,6 +614,7 @@ function buildInspectTargetFromFacility(
     kind: 'facility',
     title,
     category: fac.subtype ?? fac.kind,
+    satisfactionMood,
     worldX: world.x,
     worldY: world.y,
     screenX: screen.x,
@@ -465,26 +644,31 @@ function findInspectTargetAtTile(
   tileY: number,
 ): VisitInspectTarget | null {
   if (!snapshot) return null;
+  const mood = snapshot.satisfactionTier;
   const b = findLastHitRect(snapshot.buildings, tileX, tileY);
-  if (b) return buildInspectTargetFromBuilding(b, camera);
+  if (b) return buildInspectTargetFromBuilding(b, mood, camera);
   const fac = findLastHitRect(snapshot.facilities, tileX, tileY);
-  if (fac) return buildInspectTargetFromFacility(fac, camera);
+  if (fac) return buildInspectTargetFromFacility(fac, mood, camera);
   const f = findLastHitRect(snapshot.farms, tileX, tileY);
-  return f ? buildInspectTargetFromFarm(f, camera) : null;
+  return f ? buildInspectTargetFromFarm(f, mood, camera) : null;
 }
 
-function buildVisitWorldScene(
-  viewport: Pick<Viewport, 'width' | 'height'>,
-  terrain: TerrainData | null,
-  visitSnapshot: VisitSnapshotData | null,
-): {
+function buildVisitWorldScene(params: {
+  readonly viewport: Pick<Viewport, 'width' | 'height'>;
+  readonly terrain: TerrainData | null;
+  readonly visitSnapshot: VisitSnapshotData | null;
+  readonly mode: VisitCityViewMode;
+  readonly theme: VisitSceneTheme;
+  readonly trunkLines?: readonly NeighborTrunkLine[];
+}): {
   readonly view: Container;
   readonly worldContainer: Container;
   readonly ownedTexture: Texture | null;
 } {
+  const { viewport, terrain, visitSnapshot, mode, theme, trunkLines } = params;
   const view = new Container();
   view.label = 'visit-city-view';
-  const bg = new Graphics().rect(0, 0, viewport.width, viewport.height).fill(VISIT_BG_COLOR);
+  const bg = new Graphics().rect(0, 0, viewport.width, viewport.height).fill(theme.bgColor);
   const hitLayer = new Container();
   hitLayer.eventMode = 'static';
   hitLayer.hitArea = new Rectangle(0, 0, viewport.width, viewport.height);
@@ -492,12 +676,18 @@ function buildVisitWorldScene(
   worldContainer.label = 'visit-city-world';
   worldContainer.eventMode = 'none';
 
-  const ownedTexture = attachGrayTerrainLayer(worldContainer, terrain);
-  if (visitSnapshot) {
+  const ownedTexture = attachVisitTerrainLayer(worldContainer, terrain, theme);
+  if (mode === 'grey_trunk') {
+    if (trunkLines && trunkLines.length > 0) {
+      const trunkG = new Graphics();
+      drawGreyTrunkLines(trunkG, trunkLines);
+      worldContainer.addChild(trunkG);
+    }
+  } else if (visitSnapshot) {
     const snapG = new Graphics();
-    drawSnapshotZonesAndAreas(snapG, visitSnapshot);
-    drawSnapshotNetworks(snapG, visitSnapshot);
-    drawSnapshotVolumes(snapG, visitSnapshot);
+    drawSnapshotZonesAndAreas(snapG, visitSnapshot, theme);
+    drawSnapshotNetworks(snapG, visitSnapshot, theme);
+    drawSnapshotVolumes(snapG, visitSnapshot, theme);
     worldContainer.addChild(snapG);
   }
   view.addChild(bg, hitLayer, worldContainer);
@@ -546,16 +736,22 @@ function bindVisitViewGestures(params: {
   };
 }
 
-/** 创建 I3b 历史城市只读灰色 2.5D 地图查看器（支持平移、缩放与点楼只读拾取）。 */
+/** 创建只读参观 2.5D 地图查看器（支持 I3 彩色、I3a 灰色干线与 I3b 历史灰阶）。 */
 export function createVisitCityView(options: VisitCityViewOptions): VisitCityViewHandle {
-  const { viewport, terrain, visitSnapshot } = options;
-  const { view, worldContainer, ownedTexture } = buildVisitWorldScene(
+  const { viewport, terrain, visitSnapshot, trunkLines } = options;
+  const palette: VisitCityPalette = options.palette ?? 'sepia';
+  const mode: VisitCityViewMode = options.mode ?? 'full';
+  const theme = resolveVisitTheme(palette, mode);
+  const { view, worldContainer, ownedTexture } = buildVisitWorldScene({
     viewport,
     terrain,
     visitSnapshot,
-  );
+    mode,
+    theme,
+    trunkLines,
+  });
   const camera = new MapCamera(viewport);
-  const focus = resolveFocusWorldPoint(visitSnapshot);
+  const focus = resolveFocusWorldPoint(mode, visitSnapshot, trunkLines);
   camera.setInstant(focus.x, focus.y, ZOOM_TIERS.district);
 
   const syncTransform = () => {
@@ -570,7 +766,7 @@ export function createVisitCityView(options: VisitCityViewOptions): VisitCityVie
   syncTransform();
 
   const hitTestTile = (tileX: number, tileY: number) =>
-    findInspectTargetAtTile(visitSnapshot, camera, tileX, tileY);
+    mode === 'grey_trunk' ? null : findInspectTargetAtTile(visitSnapshot, camera, tileX, tileY);
   const gestures = bindVisitViewGestures({ view, camera, options, hitTestTile, syncTransform });
 
   return {

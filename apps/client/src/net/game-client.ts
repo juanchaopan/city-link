@@ -36,14 +36,26 @@ import {
   type CitySyncRequest,
   type CitySyncResult,
   citySyncResultSchema,
+  type CityVisitRequest,
+  type CityVisitResult,
+  cityVisitResultSchema,
   type CreditListRequest,
   type CreditListResult,
   creditListResultSchema,
   type EnterResult,
   enterResultSchema,
   type ErrorCode,
+  type FriendListResult,
+  friendListResultSchema,
+  type FriendRequestResult,
+  friendRequestResultSchema,
+  type FriendRespondRequest,
+  type FriendRespondResult,
+  friendRespondResultSchema,
   type GameRequest,
   gameResponseSchema,
+  type InviteCreateResult,
+  inviteCreateResultSchema,
   type LevelUpRequest,
   type LevelUpResult,
   levelUpResultSchema,
@@ -74,8 +86,17 @@ import {
   slotPreviewResultSchema,
   type SlotSelectResult,
   slotSelectResultSchema,
+  type WorldCountryMapResult,
+  worldCountryMapResultSchema,
+  type WorldRegionMapResult,
+  worldRegionMapResultSchema,
 } from '@city-link/protocol';
-import type { CallGame, TerrainCacheEvictor, TerrainDownloader } from '../platform/types';
+import type {
+  CallGame,
+  TempFileDownloader,
+  TerrainCacheEvictor,
+  TerrainDownloader,
+} from '../platform/types';
 
 /** 全部网络请求与地形下载的默认超时时间（10 秒）。 */
 export const REQUEST_TIMEOUT_MS = 10_000;
@@ -134,14 +155,16 @@ export type RegisterVisitSnapshotInput = Omit<
   'action' | 'protocolVersion'
 >;
 export type UpdateProfileInput = Omit<AccountUpdateProfileRequest, 'action' | 'protocolVersion'>;
+export type RespondFriendInput = Omit<FriendRespondRequest, 'action' | 'protocolVersion'>;
+export type VisitCityInput = Omit<CityVisitRequest, 'action' | 'protocolVersion'>;
 
 export interface GameClient {
   ping(): Promise<PingResult>;
-  enter(configVersion?: number): Promise<EnterResult>;
+  enter(configVersion?: number, inviteCode?: string): Promise<EnterResult>;
   agreePrivacy(version: number): Promise<PrivacyAgreeResult>;
   previewSlot(): Promise<SlotPreviewResult>;
   selectSlot(slotId: string): Promise<SlotSelectResult>;
-  createCity(slotId: string, name: string): Promise<CityCreateResult>;
+  createCity(slotId: string, name: string, inviteCode?: string): Promise<CityCreateResult>;
   getCityNeighbors(cityId: string): Promise<CityNeighborsResult>;
   resumeSession(params: ResumeSessionParams): Promise<SessionResumeResult>;
   syncCity(input: SyncCityInput): Promise<CitySyncResult>;
@@ -164,13 +187,22 @@ export interface GameClient {
   registerVisitSnapshot(input: RegisterVisitSnapshotInput): Promise<CityRegisterVisitResult>;
   updateProfile(input: UpdateProfileInput): Promise<AccountUpdateProfileResult>;
   deleteAccount(): Promise<AccountDeleteResult>;
+  getRegionMap(regionId?: string): Promise<WorldRegionMapResult>;
+  getCountryMap(): Promise<WorldCountryMapResult>;
+  createInvite(targetSlotId?: string): Promise<InviteCreateResult>;
+  requestFriend(targetPlayerId: string): Promise<FriendRequestResult>;
+  respondFriend(input: RespondFriendInput): Promise<FriendRespondResult>;
+  listFriends(): Promise<FriendListResult>;
+  visitCity(input: VisitCityInput): Promise<CityVisitResult>;
   downloadTerrain(fileId: string, cacheKey: string): Promise<Uint8Array>;
+  downloadTempFile?(urlOrFileId: string): Promise<Uint8Array>;
   evictTerrainCache(cacheKey: string): void;
 }
 
 export interface GameClientOptions {
   callGame: CallGame;
   downloadTerrain?: TerrainDownloader;
+  downloadTempFile?: TempFileDownloader;
   evictTerrainCache?: TerrainCacheEvictor;
   timeoutMs?: number;
 }
@@ -219,6 +251,11 @@ const USER_FACING_SERVER_ERROR_MESSAGES: Readonly<Partial<Record<ErrorCode, stri
   AD_ALREADY_CONSUMED: '该奖励已经领取过了',
   NO_ALTERNATIVE_SLOT: '当前暂无其他空位可换',
   NAME_REJECTED: '换一个名字',
+  HOLD_LIMIT_REACHED: '当前留位已满（3/3）',
+  SLOT_UNAVAILABLE: '该位置已被占用或留位，请刷新重试',
+  NO_ADJACENT_FREE_SLOT: '当前城市周围没有可邀请的空位',
+  FRIEND_REQUEST_COOLDOWN: '对方刚拒绝了你的申请，请稍后再试',
+  FORBIDDEN: '当前没有权限执行该操作',
 };
 
 /** 将结构化客户端错误映射为面向玩家的简体中文提示，绝不裸露英文错误码或 requestId。 */
@@ -288,11 +325,13 @@ async function sendRequest<T>(
   return parsed.data;
 }
 
-function buildEnterRequest(configVersion?: number): GameRequest {
-  if (configVersion === undefined) {
-    return { action: 'enter', protocolVersion: PROTOCOL_VERSION };
-  }
-  return { action: 'enter', protocolVersion: PROTOCOL_VERSION, configVersion };
+function buildEnterRequest(configVersion?: number, inviteCode?: string): GameRequest {
+  return {
+    action: 'enter',
+    protocolVersion: PROTOCOL_VERSION,
+    ...(configVersion !== undefined ? { configVersion } : {}),
+    ...(inviteCode !== undefined ? { inviteCode } : {}),
+  };
 }
 
 function buildResumeRequest({
@@ -465,15 +504,90 @@ function createMyCityAndAccountMethods(
   };
 }
 
-export function createGameClient(options: GameClientOptions): GameClient {
-  const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
-  const { callGame, downloadTerrain, evictTerrainCache } = options;
-  const call = <T>(request: GameRequest, schema: ParseSchema<T>): Promise<T> =>
-    sendRequest(callGame, request, schema, timeoutMs);
+function createMapAndInviteMethods(
+  call: <T>(request: GameRequest, schema: ParseSchema<T>) => Promise<T>,
+): Pick<GameClient, 'getRegionMap' | 'getCountryMap' | 'createInvite'> {
+  return {
+    getRegionMap: (regionId) =>
+      call(
+        {
+          action: 'world.regionMap',
+          protocolVersion: PROTOCOL_VERSION,
+          ...(regionId !== undefined ? { regionId } : {}),
+        },
+        worldRegionMapResultSchema,
+      ),
+    getCountryMap: () =>
+      call(
+        { action: 'world.countryMap', protocolVersion: PROTOCOL_VERSION },
+        worldCountryMapResultSchema,
+      ),
+    createInvite: (targetSlotId) =>
+      call(
+        {
+          action: 'invite.create',
+          protocolVersion: PROTOCOL_VERSION,
+          ...(targetSlotId !== undefined ? { targetSlotId } : {}),
+        },
+        inviteCreateResultSchema,
+      ),
+  };
+}
 
+function createFriendAndVisitMethods(
+  call: <T>(request: GameRequest, schema: ParseSchema<T>) => Promise<T>,
+): Pick<GameClient, 'requestFriend' | 'respondFriend' | 'listFriends' | 'visitCity'> {
+  return {
+    requestFriend: (targetPlayerId) =>
+      call(
+        { action: 'friend.request', protocolVersion: PROTOCOL_VERSION, targetPlayerId },
+        friendRequestResultSchema,
+      ),
+    respondFriend: (input) =>
+      call(
+        {
+          action: 'friend.respond',
+          protocolVersion: PROTOCOL_VERSION,
+          requesterPlayerId: input.requesterPlayerId,
+          accept: input.accept,
+          ...(input.mailId !== undefined ? { mailId: input.mailId } : {}),
+        },
+        friendRespondResultSchema,
+      ),
+    listFriends: () =>
+      call({ action: 'friend.list', protocolVersion: PROTOCOL_VERSION }, friendListResultSchema),
+    visitCity: (input) =>
+      call(
+        {
+          action: 'city.visit',
+          protocolVersion: PROTOCOL_VERSION,
+          cityId: input.cityId,
+          mode: input.mode,
+        },
+        cityVisitResultSchema,
+      ),
+  };
+}
+
+function createCoreCityMethods(
+  call: <T>(request: GameRequest, schema: ParseSchema<T>) => Promise<T>,
+): Pick<
+  GameClient,
+  | 'ping'
+  | 'enter'
+  | 'agreePrivacy'
+  | 'previewSlot'
+  | 'selectSlot'
+  | 'createCity'
+  | 'getCityNeighbors'
+  | 'resumeSession'
+  | 'syncCity'
+  | 'listCredits'
+> {
   return {
     ping: () => call({ action: 'ping', protocolVersion: PROTOCOL_VERSION }, pingResultSchema),
-    enter: (configVersion) => call(buildEnterRequest(configVersion), enterResultSchema),
+    enter: (configVersion, inviteCode) =>
+      call(buildEnterRequest(configVersion, inviteCode), enterResultSchema),
     agreePrivacy: (version) =>
       call(
         { action: 'privacy.agree', protocolVersion: PROTOCOL_VERSION, version },
@@ -486,9 +600,15 @@ export function createGameClient(options: GameClientOptions): GameClient {
         { action: 'slot.select', protocolVersion: PROTOCOL_VERSION, slotId },
         slotSelectResultSchema,
       ),
-    createCity: (slotId, name) =>
+    createCity: (slotId, name, inviteCode) =>
       call(
-        { action: 'city.create', protocolVersion: PROTOCOL_VERSION, slotId, name },
+        {
+          action: 'city.create',
+          protocolVersion: PROTOCOL_VERSION,
+          slotId,
+          name,
+          ...(inviteCode !== undefined ? { inviteCode } : {}),
+        },
         cityCreateResultSchema,
       ),
     getCityNeighbors: (cityId) =>
@@ -507,10 +627,23 @@ export function createGameClient(options: GameClientOptions): GameClient {
         { ...input, action: 'credit.list', protocolVersion: PROTOCOL_VERSION },
         creditListResultSchema,
       ),
+  };
+}
+
+export function createGameClient(options: GameClientOptions): GameClient {
+  const timeoutMs = options.timeoutMs ?? REQUEST_TIMEOUT_MS;
+  const { callGame, downloadTerrain, downloadTempFile, evictTerrainCache } = options;
+  const call = <T>(request: GameRequest, schema: ParseSchema<T>): Promise<T> =>
+    sendRequest(callGame, request, schema, timeoutMs);
+
+  return {
+    ...createCoreCityMethods(call),
     ...createLevelAndMailMethods(call),
     ...createBorderAndNotifyMethods(call),
     ...createAdMethods(call),
     ...createMyCityAndAccountMethods(call),
+    ...createMapAndInviteMethods(call),
+    ...createFriendAndVisitMethods(call),
     downloadTerrain: (fileId, cacheKey) => {
       if (!downloadTerrain) {
         return Promise.reject(
@@ -519,6 +652,12 @@ export function createGameClient(options: GameClientOptions): GameClient {
       }
       return withTimeout(downloadTerrain(fileId, cacheKey), timeoutMs);
     },
+    ...(downloadTempFile
+      ? {
+          downloadTempFile: (urlOrFileId: string) =>
+            withTimeout(downloadTempFile(urlOrFileId), timeoutMs),
+        }
+      : {}),
     evictTerrainCache: (cacheKey) => {
       evictTerrainCache?.(cacheKey);
     },

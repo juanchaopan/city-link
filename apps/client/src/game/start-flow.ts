@@ -3,6 +3,8 @@ import {
   type CitySyncResult,
   type EndedCitySummary,
   type EnterResult,
+  type FriendRelationStatus,
+  inviteCodeSchema,
   type MailItem,
   type MaintenanceStatus,
   type OfflineClaimSummary,
@@ -37,7 +39,11 @@ import {
 } from './level-controller';
 import { createMailController, type MailController } from './mail-controller';
 import type { MyCityController } from './my-city-controller';
-import { loadNeighborsForCity, type NeighborMapEntry } from './neighbor-loader';
+import {
+  loadNeighborsForCity,
+  type NeighborMapEntry,
+  updateNeighborFriendStatus,
+} from './neighbor-loader';
 import {
   createNotifySubscribeController,
   type NotifySubscribeController,
@@ -62,6 +68,12 @@ import {
   type SaveCloudStorage,
 } from './save-manager';
 import {
+  createSocialMapController,
+  type SocialInviteShareOptions,
+  type SocialInviteShareResult,
+  type SocialMapController,
+} from './social-map-controller';
+import {
   createStartFlowMyCityCoordinator,
   type EndedCityTransitionMedia,
   type StartFlowMyCityCoordinator,
@@ -72,6 +84,7 @@ import {
   isBackgroundHidePastOfflineThreshold,
 } from './start-flow-offline';
 import {
+  buildInviteOutcomeNotice,
   buildNamingState,
   type CityScreenState,
   clearLocalCityCache,
@@ -81,6 +94,7 @@ import {
   computeXpForNextLevel,
   type ConnectionStatus,
   formatMaintenanceMessage,
+  type InviteNotice,
   makeLoadingState,
   mapErrorToLoadingState,
   type PreviewScreenState,
@@ -118,6 +132,10 @@ export interface StartFlowDependencies {
   cloudStorage?: SaveCloudStorage;
   adPort?: RewardedVideoAdPort;
   requestSubscribeMessage?: SubscribeMessageRequester;
+  getLaunchInviteCode?: () => string | null;
+  onReceiveInviteCode?: (listener: (code: string) => void) => () => void;
+  shareInviteCard?: (options: SocialInviteShareOptions) => Promise<SocialInviteShareResult>;
+  downloadTempFile?: (urlOrFileId: string) => Promise<Uint8Array>;
   applyAppUpdate?: () => void;
   now?: () => number;
   monotonicNow?: () => number;
@@ -160,6 +178,14 @@ export interface StartFlowController {
   handleAppUpdateReady(): void;
   dismissUpdateOverlay(): void;
   applyAppUpdate(): void;
+  dismissInviteNotice(): void;
+  dismissReplacedTakenNotice(): void;
+  handleReceiveInviteCode(code: string): Promise<void>;
+  updateNeighborFriendStatus(
+    targetPlayerId: string,
+    friendStatus: FriendRelationStatus,
+    cooldownDaysLeft?: number,
+  ): void;
   tick(nowMs: number): void;
   requestNeighbors(): Promise<void>;
   getSyncController(): SyncController | null;
@@ -172,6 +198,7 @@ export interface StartFlowController {
   getRewardedAdController(): RewardedAdController;
   getOfflineReturnController(): OfflineReturnController | null;
   getMyCityController(): MyCityController;
+  getSocialMapController(): SocialMapController;
   setUiOfflineCardGate(patch: {
     readonly hasBlockingUiOverlay?: boolean;
     readonly isDrawingOnMap?: boolean;
@@ -207,6 +234,7 @@ interface FlowRuntime {
   readonly storage: StartFlowStorage;
   readonly binaryStorage?: SaveBinaryStorage;
   readonly cloudStorage?: SaveCloudStorage;
+  readonly getLaunchInviteCode?: () => string | null;
   readonly applyAppUpdate?: () => void;
   readonly store: Store<StartFlowState>;
   readonly now: () => number;
@@ -222,6 +250,7 @@ interface FlowRuntime {
   readonly notifySubscribe: NotifySubscribeController;
   readonly adController: RewardedAdController;
   readonly myCity: StartFlowMyCityCoordinator;
+  readonly socialMap: SocialMapController;
   lastEnter: EnterResult | null;
   lastPreview: PreviewScreenState | null;
   lastEndedCity: EndedCitySummary | null;
@@ -241,6 +270,11 @@ interface FlowRuntime {
   pendingPrivacyResolvers: ((agreed: boolean) => void)[];
   updateOverlay: UpdateOverlayMode;
   updateReason?: UpdateReason;
+  launchInviteCodeConsumed: boolean;
+  pendingInviteCode: string | null;
+  inviteNotice: InviteNotice | null;
+  unsubReceiveInvite: (() => void) | null;
+  handlingHotInvite: boolean;
   syncController: SyncController | null;
   unsubSync: (() => void) | null;
   activeCitySession: ActiveCitySession | null;
@@ -279,6 +313,7 @@ function attachUpdateOverlay<T extends StartFlowState>(rt: FlowRuntime, state: T
     ...state,
     updateOverlay: effectiveOverlay,
     ...(effectiveOverlay !== 'none' && rt.updateReason ? { updateReason: rt.updateReason } : {}),
+    ...(rt.inviteNotice !== null ? { inviteNotice: rt.inviteNotice } : { inviteNotice: null }),
   };
 }
 
@@ -1445,7 +1480,12 @@ function attachCitySyncController(
 
 function buildInitialCityScreenState(
   rt: FlowRuntime,
-  params: { city: ActiveCityBootstrap; sessionId: string | null; usedDefaultName: boolean },
+  params: {
+    city: ActiveCityBootstrap;
+    sessionId: string | null;
+    usedDefaultName: boolean;
+    replacedTakenNotice?: string | null;
+  },
   syncSnap: SyncStatusSnapshot,
   cachedReady: TerrainData | null,
 ): CityScreenState {
@@ -1470,6 +1510,7 @@ function buildInitialCityScreenState(
     hasNewBuildCards: true,
     neighbors: [],
     neighborsStatus: 'idle',
+    ...(params.replacedTakenNotice ? { replacedTakenNotice: params.replacedTakenNotice } : {}),
   };
 }
 
@@ -1577,6 +1618,7 @@ async function enterCityState(
     maintenance?: MaintenanceStatus;
     offlineClaim?: OfflineClaimSummary;
     entryReason?: 'cold_start' | 'takeover';
+    replacedTakenNotice?: string | null;
   },
 ): Promise<void> {
   const { sessionId, usedDefaultName, offline, maintenance } = params;
@@ -1609,7 +1651,12 @@ async function enterCityState(
   rt.store.set(
     buildInitialCityScreenState(
       rt,
-      { city, sessionId, usedDefaultName },
+      {
+        city,
+        sessionId,
+        usedDefaultName,
+        replacedTakenNotice: params.replacedTakenNotice,
+      },
       latestSyncSnap,
       cachedReady,
     ),
@@ -1618,6 +1665,54 @@ async function enterCityState(
   if (!cachedReady) {
     await loadCityTerrain(rt, city.cityId, city.terrainFileId, city.terrainCacheKey);
   }
+}
+
+function normalizeValidInviteCode(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const parsed = inviteCodeSchema.safeParse(raw.trim());
+  return parsed.success ? parsed.data : null;
+}
+
+function recordEnterInviteOutcome(
+  rt: FlowRuntime,
+  enter: EnterResult,
+  sentInviteCode: string | null,
+): void {
+  const notice = buildInviteOutcomeNotice(enter.inviteOutcome);
+  if (notice) {
+    rt.inviteNotice = notice;
+  }
+  const status = enter.inviteOutcome?.status;
+  if (status === 'reserved' || status === 'slot_taken') {
+    rt.pendingInviteCode = enter.inviteOutcome?.inviteCode ?? sentInviteCode;
+  } else {
+    rt.pendingInviteCode = null;
+  }
+}
+
+function enterInvitedNamingScreen(rt: FlowRuntime, enter: EnterResult): boolean {
+  const outcome = enter.inviteOutcome;
+  const slot = enter.invitedSlot;
+  if (outcome?.status !== 'reserved' || !slot) return false;
+  const inviteCode = outcome.inviteCode ?? rt.pendingInviteCode;
+  if (!inviteCode) return false;
+  rt.lastPreview = null;
+  rt.pendingInviteCode = inviteCode;
+  rt.store.set(
+    buildNamingState({
+      slotId: slot.slotId,
+      regionName: slot.regionName,
+      countryName: slot.countryName,
+      inputText: '',
+      invitedBy: {
+        displayName: outcome.inviterDisplayName ?? '好友',
+        avatarId: outcome.inviterAvatarId ?? 1,
+        inviteCode,
+      },
+      canBackToPreview: false,
+    }),
+  );
+  return true;
 }
 
 async function routeAfterPrivacy(rt: FlowRuntime, enter: EnterResult): Promise<void> {
@@ -1647,7 +1742,12 @@ async function routeAfterPrivacy(rt: FlowRuntime, enter: EnterResult): Promise<v
     rt.store.set(makeLoadingState('new_player_paused', 0, '新玩家暂缓进入，请稍后再试', '重试'));
     return;
   }
-  await loadPreview(rt);
+  if (enterInvitedNamingScreen(rt, enter)) {
+    return;
+  }
+  await loadPreview(rt, {
+    forcePreviousSlotTaken: enter.inviteOutcome?.status === 'slot_taken',
+  });
 }
 
 async function handleStartError(
@@ -1702,8 +1802,13 @@ async function runStart(rt: FlowRuntime): Promise<void> {
   );
 
   try {
-    const enter = await rt.client.enter(CONFIG_VERSION);
+    const launchInviteCode = rt.launchInviteCodeConsumed
+      ? null
+      : normalizeValidInviteCode(rt.getLaunchInviteCode?.());
+    const enter = await rt.client.enter(CONFIG_VERSION, launchInviteCode ?? undefined);
+    rt.launchInviteCodeConsumed = true;
     rt.lastEnter = enter;
+    recordEnterInviteOutcome(rt, enter, launchInviteCode);
     rt.myCity.syncProfileFromEnter(enter);
     rt.serverTimeOffsetMs = enter.serverTime - rt.now();
     rt.adController.updateAdRuntime(enter.adRuntime);
@@ -1916,15 +2021,18 @@ async function runSubmitName(rt: FlowRuntime): Promise<void> {
   const cur = rt.store.get();
   if (cur.screen !== 'naming' || cur.submitting || !cur.validation.ok) return;
 
+  const inviteCode = cur.invitedBy?.inviteCode ?? rt.pendingInviteCode ?? undefined;
   rt.store.set({ ...cur, submitting: true, canSubmit: false, errorText: null });
   try {
-    const result = await rt.client.createCity(cur.slotId, cur.validation.normalized);
+    const result = await rt.client.createCity(cur.slotId, cur.validation.normalized, inviteCode);
+    rt.pendingInviteCode = null;
     rt.serverTimeOffsetMs = result.serverTime - rt.now();
     await enterCityState(rt, {
       city: result.city,
       sessionId: result.sessionId,
       usedDefaultName: result.usedDefaultName,
       offline: false,
+      replacedTakenNotice: result.replacedTaken ? '原来的位置被占了，已为你分配新位置' : null,
     });
   } catch (error) {
     await handleCreateCityError(rt, toGameClientError(error));
@@ -2719,6 +2827,163 @@ async function runRequestNeighbors(rt: FlowRuntime): Promise<void> {
   });
 }
 
+function syncHotInviteActiveCitySession(
+  rt: FlowRuntime,
+  latest: CityScreenState,
+  res: EnterResult,
+): boolean {
+  if (res.state !== 'active_city' || !res.sessionId || res.city?.cityId !== latest.city.cityId) {
+    return false;
+  }
+  const isMaint = Boolean(res.maintenance?.active);
+  rt.syncController?.updateSession(res.sessionId, {
+    maintenance: res.maintenance,
+    deferFlush: false,
+  });
+  rt.store.set({
+    ...latest,
+    sessionId: res.sessionId,
+    offline: isMaint,
+    connectionStatus: isMaint ? 'maintenance' : 'online',
+    maintenanceUntil: res.maintenance?.until,
+    serverTimeOffsetMs: rt.serverTimeOffsetMs,
+  });
+  return true;
+}
+
+function applyHotInviteEnterOnActiveCity(
+  rt: FlowRuntime,
+  expectedCityId: string,
+  res: EnterResult,
+): void {
+  const latest = rt.store.get();
+  if (latest.screen !== 'city' || latest.city.cityId !== expectedCityId) return;
+  if (res.state === 'account_restricted') {
+    enterAccountRestrictedState(rt);
+    return;
+  }
+  if (res.state === 'city_ended' && res.endedCity) {
+    enterEndedCityState(rt, res.endedCity);
+    return;
+  }
+  if (!syncHotInviteActiveCitySession(rt, latest, res)) {
+    rt.store.set(latest);
+  }
+}
+
+function canProcessHotInvite(cur: StartFlowState): boolean {
+  if (cur.screen === 'loading' || cur.screen === 'privacy' || cur.screen === 'session_conflict') {
+    return false;
+  }
+  return !(cur.screen === 'city' && (cur.offline || cur.sessionId === null));
+}
+
+function applyHotInviteOutcomeByScreen(
+  rt: FlowRuntime,
+  cur: StartFlowState,
+  code: string,
+  res: EnterResult,
+  hasNotice: boolean,
+): void {
+  if (cur.screen === 'city') {
+    applyHotInviteEnterOnActiveCity(rt, cur.city.cityId, res);
+    return;
+  }
+  if (cur.screen === 'city_ended') {
+    const latest = rt.store.get();
+    if (latest.screen === 'city_ended') rt.store.set(latest);
+    return;
+  }
+  if (res.state === 'new' && res.inviteOutcome?.status === 'reserved' && res.invitedSlot) {
+    rt.pendingInviteCode = res.inviteOutcome.inviteCode ?? code;
+    enterInvitedNamingScreen(rt, res);
+    return;
+  }
+  if (hasNotice) rt.store.set(rt.store.get());
+}
+
+async function runHandleReceiveInviteCode(rt: FlowRuntime, rawCode: string): Promise<void> {
+  const code = normalizeValidInviteCode(rawCode);
+  const cur = rt.store.get();
+  if (!code || rt.handlingHotInvite || !canProcessHotInvite(cur)) return;
+
+  rt.handlingHotInvite = true;
+  try {
+    const res = await rt.client.enter(CONFIG_VERSION, code);
+    rt.lastEnter = res;
+    rt.myCity.syncProfileFromEnter(res);
+    rt.serverTimeOffsetMs = res.serverTime - rt.now();
+    rt.adController.updateAdRuntime(res.adRuntime);
+    const notice = buildInviteOutcomeNotice(res.inviteOutcome);
+    if (notice) rt.inviteNotice = notice;
+    applyHotInviteOutcomeByScreen(rt, cur, code, res, notice !== null);
+  } catch (error) {
+    if (cur.screen === 'city') {
+      handleCityFatalOrMaintenanceError(rt, cur.city, toGameClientError(error));
+    }
+  } finally {
+    rt.handlingHotInvite = false;
+  }
+}
+
+function updateCityNeighborFriendStatus(
+  rt: FlowRuntime,
+  targetPlayerId: string,
+  friendStatus: FriendRelationStatus,
+  cooldownDaysLeft?: number,
+): void {
+  const cur = rt.store.get();
+  if (cur.screen !== 'city' || cur.neighbors.length === 0) return;
+  const nextNeighbors = updateNeighborFriendStatus(cur.neighbors, targetPlayerId, {
+    friendStatus,
+    ...(cooldownDaysLeft !== undefined ? { friendCooldownDaysLeft: cooldownDaysLeft } : {}),
+  });
+  if (nextNeighbors === cur.neighbors) return;
+  rt.store.set({ ...cur, neighbors: nextNeighbors });
+  if (rt.activeCitySession?.cityId === cur.city.cityId) {
+    rt.activeCitySession.border.setNeighbors(nextNeighbors);
+  }
+}
+
+function createControllerAccessorActions(rt: FlowRuntime) {
+  return {
+    getSyncController: () => rt.syncController,
+    getCitySimSession: () => rt.activeCitySession?.session ?? null,
+    getEconomyController: () => rt.activeCitySession?.economy ?? null,
+    getLevelController: () => rt.activeCitySession?.level ?? null,
+    getMailController: () => rt.activeCitySession?.mail ?? null,
+    getBorderController: () => rt.activeCitySession?.border ?? null,
+    getNotifySubscribeController: () => rt.notifySubscribe,
+    getRewardedAdController: () => rt.adController,
+    getOfflineReturnController: () => rt.activeCitySession?.offline.returnController ?? null,
+    getMyCityController: () => rt.myCity.controller,
+    getSocialMapController: () => rt.socialMap,
+  };
+}
+
+function createInviteNoticeActions(rt: FlowRuntime) {
+  return {
+    dismissInviteNotice() {
+      if (rt.inviteNotice === null) return;
+      rt.inviteNotice = null;
+      rt.store.set(rt.store.get());
+    },
+    dismissReplacedTakenNotice() {
+      const cur = rt.store.get();
+      if (cur.screen !== 'city' || !cur.replacedTakenNotice) return;
+      rt.store.set({ ...cur, replacedTakenNotice: null });
+    },
+    handleReceiveInviteCode: (code: string) => runHandleReceiveInviteCode(rt, code),
+    updateNeighborFriendStatus: (
+      targetPlayerId: string,
+      friendStatus: FriendRelationStatus,
+      cooldownDaysLeft?: number,
+    ) => {
+      updateCityNeighborFriendStatus(rt, targetPlayerId, friendStatus, cooldownDaysLeft);
+    },
+  };
+}
+
 function createUpdateAndSyncActions(rt: FlowRuntime) {
   return {
     handleAppUpdateReady() {
@@ -2743,6 +3008,8 @@ function createUpdateAndSyncActions(rt: FlowRuntime) {
       rt.applyAppUpdate?.();
     },
 
+    ...createInviteNoticeActions(rt),
+
     tick(nowMs: number) {
       rt.activeCitySession?.offline.stepCatchUpFrame();
       rt.syncController?.tick(nowMs);
@@ -2751,25 +3018,7 @@ function createUpdateAndSyncActions(rt: FlowRuntime) {
 
     requestNeighbors: () => runRequestNeighbors(rt),
 
-    getSyncController: () => rt.syncController,
-
-    getCitySimSession: () => rt.activeCitySession?.session ?? null,
-
-    getEconomyController: () => rt.activeCitySession?.economy ?? null,
-
-    getLevelController: () => rt.activeCitySession?.level ?? null,
-
-    getMailController: () => rt.activeCitySession?.mail ?? null,
-
-    getBorderController: () => rt.activeCitySession?.border ?? null,
-
-    getNotifySubscribeController: () => rt.notifySubscribe,
-
-    getRewardedAdController: () => rt.adController,
-
-    getOfflineReturnController: () => rt.activeCitySession?.offline.returnController ?? null,
-
-    getMyCityController: () => rt.myCity.controller,
+    ...createControllerAccessorActions(rt),
 
     setUiOfflineCardGate(patch: {
       readonly hasBlockingUiOverlay?: boolean;
@@ -2780,6 +3029,9 @@ function createUpdateAndSyncActions(rt: FlowRuntime) {
     },
 
     dispose() {
+      rt.unsubReceiveInvite?.();
+      rt.unsubReceiveInvite = null;
+      rt.socialMap.dispose();
       rt.myCity.dispose();
       rt.adController.dispose();
       resetNeighborLoading(rt);
@@ -2830,7 +3082,9 @@ function createNamingAndSessionActions(rt: FlowRuntime) {
 
     backToPreview() {
       const cur = rt.store.get();
-      if (cur.screen !== 'naming' || cur.submitting || !rt.lastPreview) return;
+      if (cur.screen !== 'naming' || cur.submitting || !cur.canBackToPreview || !rt.lastPreview) {
+        return;
+      }
       restorePreviewState(rt, rt.lastPreview);
     },
 
@@ -3023,6 +3277,9 @@ function resetRuntimeForAccountRestart(rt: FlowRuntime): void {
   rt.lastCity = null;
   rt.privacyReturnState = null;
   rt.cachedPlayerId = null;
+  rt.pendingInviteCode = null;
+  rt.inviteNotice = null;
+  rt.socialMap.reset();
 }
 
 function cleanupActiveCityBeforeDeferredEnd(rt: FlowRuntime, cityId: string): void {
@@ -3075,15 +3332,44 @@ function attachFlowMyCity(rt: FlowRuntime): StartFlowMyCityCoordinator {
   });
 }
 
-function createFlowRuntime(
-  deps: StartFlowDependencies,
-  rawStore: Store<StartFlowState>,
-): FlowRuntime {
-  const rt: FlowRuntime = {
+function attachFlowSocialMap(rt: FlowRuntime, deps: StartFlowDependencies): SocialMapController {
+  const downloadTemp =
+    deps.downloadTempFile ??
+    (deps.client.downloadTempFile
+      ? (urlOrFileId: string) =>
+          deps.client.downloadTempFile
+            ? deps.client.downloadTempFile(urlOrFileId)
+            : Promise.reject(new Error('未配置临时文件下载通道'))
+      : undefined);
+  return createSocialMapController({
+    client: deps.client,
+    getIsOnline: () => {
+      const cur = rt.store.get();
+      if (cur.screen === 'city') return !cur.offline && cur.sessionId !== null;
+      return cur.screen !== 'loading';
+    },
+    shareInviteCard: deps.shareInviteCard,
+    downloadTempFile: downloadTemp,
+    now: () => serverNow(rt),
+    onFriendStatusChanged: (targetPlayerId, friendStatus, cooldownDaysLeft) => {
+      updateCityNeighborFriendStatus(rt, targetPlayerId, friendStatus, cooldownDaysLeft);
+    },
+    onMailVersionUpdated: (mailVersion) => {
+      void rt.activeCitySession?.mail.observeMailVersion(mailVersion);
+    },
+    onServerError: (error) => {
+      handleMyCityHostServerError(rt, error);
+    },
+  });
+}
+
+function createInitialFlowRuntimeState(deps: StartFlowDependencies): FlowRuntime {
+  return {
     client: deps.client,
     storage: deps.storage,
     binaryStorage: deps.binaryStorage,
     cloudStorage: deps.cloudStorage,
+    getLaunchInviteCode: deps.getLaunchInviteCode,
     applyAppUpdate: deps.applyAppUpdate,
     store: null as unknown as Store<StartFlowState>,
     now: deps.now ?? (() => Date.now()),
@@ -3096,6 +3382,7 @@ function createFlowRuntime(
     notifySubscribe: null as unknown as NotifySubscribeController,
     adController: null as unknown as RewardedAdController,
     myCity: null as unknown as StartFlowMyCityCoordinator,
+    socialMap: null as unknown as SocialMapController,
     lastEnter: null,
     lastPreview: null,
     lastEndedCity: null,
@@ -3114,6 +3401,11 @@ function createFlowRuntime(
     randomCursor: 0,
     pendingPrivacyResolvers: [],
     updateOverlay: 'none',
+    launchInviteCodeConsumed: false,
+    pendingInviteCode: null,
+    inviteNotice: null,
+    unsubReceiveInvite: null,
+    handlingHotInvite: false,
     syncController: null,
     unsubSync: null,
     activeCitySession: null,
@@ -3127,11 +3419,24 @@ function createFlowRuntime(
     enteredOfflineFromCache: false,
     cachedPlayerId: undefined,
   };
+}
+
+function createFlowRuntime(
+  deps: StartFlowDependencies,
+  rawStore: Store<StartFlowState>,
+): FlowRuntime {
+  const rt = createInitialFlowRuntimeState(deps);
   (rt as { store: Store<StartFlowState> }).store = wrapFlowStore(rt, rawStore);
   (rt as { notifySubscribe: NotifySubscribeController }).notifySubscribe =
     attachFlowNotifySubscribe(rt, deps);
   (rt as { adController: RewardedAdController }).adController = attachFlowRewardedAd(rt, deps);
   (rt as { myCity: StartFlowMyCityCoordinator }).myCity = attachFlowMyCity(rt);
+  (rt as { socialMap: SocialMapController }).socialMap = attachFlowSocialMap(rt, deps);
+  if (deps.onReceiveInviteCode) {
+    rt.unsubReceiveInvite = deps.onReceiveInviteCode((code) => {
+      void runHandleReceiveInviteCode(rt, code);
+    });
+  }
   return rt;
 }
 

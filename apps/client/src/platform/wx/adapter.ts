@@ -1,7 +1,15 @@
 import type { NotifyTemplate } from '@city-link/protocol';
 import type { Adapter, ICanvas, ICanvasRenderingContext2D } from 'pixi.js';
 import wechatConfig from '../../../config/wechat.json';
-import type { BinaryStorage, CloudFileDownloader, CloudFileUploader } from '../types';
+import type {
+  BinaryStorage,
+  CloudFileDownloader,
+  CloudFileUploader,
+  InviteShareOptions,
+  InviteShareResult,
+  TempFileDownloader,
+} from '../types';
+import { parseInviteCode } from '../types';
 
 // Pixi 用 instanceof 判断 WebGL 版本；微信的上下文不一定是全局类的实例，所以按能力判断。
 const webGl1Probe = {
@@ -148,13 +156,78 @@ export function createWxBinaryStorage(fs: WechatMinigame.FileSystemManager): Bin
   };
 }
 
-/** 微信云存储文件直传与下载：经 FileSystemManager 临时文件中转，无 DOM/eval。 */
+/** 判断是否为标准 HTTP(S) 临时下载链接。 */
+function isHttpUrl(urlOrFileId: string): boolean {
+  return /^https?:\/\//i.test(urlOrFileId);
+}
+
+interface MaybeWxDownloadFileApi {
+  downloadFile?: (option: {
+    url: string;
+    success?: (res: { tempFilePath?: string; statusCode?: number }) => void;
+    fail?: (err: { errMsg?: string }) => void;
+  }) => void;
+}
+
+function downloadWxHttpTempFile(
+  fs: WechatMinigame.FileSystemManager,
+  url: string,
+): Promise<Uint8Array> {
+  const wxApi = wx as unknown as MaybeWxDownloadFileApi;
+  if (typeof wxApi.downloadFile !== 'function') {
+    return Promise.reject(new Error('当前微信基础库不支持 downloadFile'));
+  }
+  return new Promise<Uint8Array>((resolve, reject) => {
+    wxApi.downloadFile?.({
+      url,
+      success: (res) => {
+        const tempPath = res.tempFilePath ?? '';
+        if (res.statusCode !== 200 || tempPath.length === 0) {
+          reject(new Error(`微信下载临时文件失败（状态码 ${String(res.statusCode)}）`));
+          return;
+        }
+        try {
+          const raw = fs.readFileSync(tempPath);
+          if (!(raw instanceof ArrayBuffer)) {
+            reject(new Error('微信读取临时文件内容失败'));
+            return;
+          }
+          resolve(new Uint8Array(raw).slice());
+        } catch (error) {
+          reject(error instanceof Error ? error : new Error(String(error)));
+        } finally {
+          tryUnlinkWxFile(fs, tempPath);
+        }
+      },
+      fail: (err) => {
+        reject(new Error(err.errMsg ?? '微信下载临时文件失败'));
+      },
+    });
+  });
+}
+
+/** 微信云存储与临时链接下载：HTTP(S) 走 wx.downloadFile 并清理临时文件，其余走云存储下载。 */
 export function createWxCloudFiles(fs: WechatMinigame.FileSystemManager): {
   uploadCloudFile: CloudFileUploader;
   downloadCloudFile: CloudFileDownloader;
+  downloadTempFile: TempFileDownloader;
 } {
   const uploadTmpDir = `${wx.env.USER_DATA_PATH}/saves_tmp`;
   let uploadSeq = 0;
+
+  const downloadCloudFile: CloudFileDownloader = async (fileIdOrPath) => {
+    const downloaded = await wx.cloud.downloadFile({ fileID: fileIdOrPath });
+    if (downloaded.statusCode !== 200) {
+      throw new Error(
+        `微信下载云文件失败（状态码 ${String(downloaded.statusCode)}）：${fileIdOrPath}`,
+      );
+    }
+    const raw = fs.readFileSync(downloaded.tempFilePath);
+    if (!(raw instanceof ArrayBuffer)) {
+      throw new Error(`微信读取云文件临时内容失败：${fileIdOrPath}`);
+    }
+    return new Uint8Array(raw);
+  };
 
   return {
     async uploadCloudFile(cloudPath, bytes) {
@@ -172,20 +245,73 @@ export function createWxCloudFiles(fs: WechatMinigame.FileSystemManager): {
         tryUnlinkWxFile(fs, tmpPath);
       }
     },
-    async downloadCloudFile(fileIdOrPath) {
-      const downloaded = await wx.cloud.downloadFile({ fileID: fileIdOrPath });
-      if (downloaded.statusCode !== 200) {
-        throw new Error(
-          `微信下载云文件失败（状态码 ${String(downloaded.statusCode)}）：${fileIdOrPath}`,
-        );
-      }
-      const raw = fs.readFileSync(downloaded.tempFilePath);
-      if (!(raw instanceof ArrayBuffer)) {
-        throw new Error(`微信读取云文件临时内容失败：${fileIdOrPath}`);
-      }
-      return new Uint8Array(raw);
-    },
+    downloadCloudFile,
+    downloadTempFile: (urlOrFileId) =>
+      isHttpUrl(urlOrFileId)
+        ? downloadWxHttpTempFile(fs, urlOrFileId)
+        : downloadCloudFile(urlOrFileId),
   };
+}
+
+interface MaybeWxLaunchAndShareApi {
+  getLaunchOptionsSync?: () => { readonly query?: Readonly<Record<string, unknown>> } | undefined;
+  shareAppMessage?: (option: { title: string; query: string; imageUrl?: string }) => void;
+  onShow?: (
+    listener: (res?: { readonly query?: Readonly<Record<string, unknown>> }) => void,
+  ) => void;
+  offShow?: (
+    listener: (res?: { readonly query?: Readonly<Record<string, unknown>> }) => void,
+  ) => void;
+}
+
+/** 安全读取微信冷启动参数中的合法邀请码（query.invite）。 */
+export function readWxLaunchInviteCode(): string | null {
+  try {
+    const wxApi = wx as unknown as MaybeWxLaunchAndShareApi;
+    if (typeof wxApi.getLaunchOptionsSync !== 'function') return null;
+    const launch = wxApi.getLaunchOptionsSync();
+    return parseInviteCode(launch?.query?.invite);
+  } catch {
+    return null;
+  }
+}
+
+/** 订阅微信热切前台（wx.onShow）携带的新邀请码，独立于 onLifecycle 并按最近处理码去重。 */
+export function subscribeWxReceiveInviteCode(listener: (code: string) => void): () => void {
+  const wxApi = wx as unknown as MaybeWxLaunchAndShareApi;
+  if (typeof wxApi.onShow !== 'function') {
+    return () => undefined;
+  }
+  let lastHandledCode = readWxLaunchInviteCode();
+  const handleShow = (res?: { readonly query?: Readonly<Record<string, unknown>> }) => {
+    const code = parseInviteCode(res?.query?.invite);
+    if (!code || code === lastHandledCode) return;
+    lastHandledCode = code;
+    listener(code);
+  };
+  wxApi.onShow(handleShow);
+  return () => {
+    wxApi.offShow?.(handleShow);
+  };
+}
+
+/** 调起微信转发分享卡片（仅透传公开标题、邀请码 query 与可选预览图）。 */
+export function shareWxInviteCard(options: InviteShareOptions): Promise<InviteShareResult> {
+  const query = `invite=${options.code}`;
+  const wxApi = wx as unknown as MaybeWxLaunchAndShareApi;
+  if (typeof wxApi.shareAppMessage !== 'function') {
+    return Promise.resolve({ shared: false, query });
+  }
+  try {
+    wxApi.shareAppMessage({
+      title: options.title,
+      query,
+      ...(options.imageUrl ? { imageUrl: options.imageUrl } : {}),
+    });
+    return Promise.resolve({ shared: true, query });
+  } catch {
+    return Promise.resolve({ shared: false, query });
+  }
 }
 
 interface MaybeUpdateManagerApi {

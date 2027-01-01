@@ -1522,4 +1522,164 @@ describe('游戏接口客户端', () => {
       requestId: 'v14-bad-del',
     });
   });
+
+  it('支持协议 v15 的 inviteCode 透传、7 个社交地图动作、downloadTempFile 与新增错误码文案', async () => {
+    const regionMapRes = {
+      serverTime: 1_700_700_000_000,
+      region: {
+        id: 'c_1_1',
+        name: '青川地区',
+        climate: 'temperate' as const,
+        countryId: 'c_1',
+        countryName: '华夏联邦',
+      },
+      slots: Array.from({ length: 16 }, (_, idx) => ({
+        slotId: `c_1_1_${String(idx + 1)}`,
+        x: idx % 4,
+        y: Math.floor(idx / 4),
+        seq: idx + 1,
+        coastal: false,
+        gateway: false,
+        edge: [],
+        riverEdges: [],
+        terrainScore: 80,
+        canInvite: idx === 1,
+        isSelf: idx === 0,
+      })),
+      crossRegionInviteSlots: [],
+      links: [],
+      activeHoldCount: 0,
+      maxHoldCount: 3,
+      friends: [],
+    };
+    const countryMapRes = {
+      serverTime: 1_700_700_001_000,
+      country: { id: 'c_1', seq: 1, name: '华夏联邦' },
+      regions: [],
+      gateways: [],
+      riverPaths: [],
+      hasCoast: false,
+    };
+    const inviteRes = {
+      serverTime: 1_700_700_002_000,
+      code: 'Inv_V15_001',
+      targetSlotId: 'c_1_1_2',
+      expiresAt: 1_700_959_202_000,
+      shareTitle: '青川城邀请你来做邻居',
+      activeHoldCount: 1,
+      maxHoldCount: 3,
+      reused: false,
+    };
+    const friendReqRes = {
+      serverTime: 1_700_700_003_000,
+      friendStatus: 'pending_sent' as const,
+    };
+    const friendRespRes = {
+      serverTime: 1_700_700_004_000,
+      friendStatus: 'accepted' as const,
+      mailVersion: 3,
+    };
+    const friendListRes = {
+      serverTime: 1_700_700_005_000,
+      friends: [],
+    };
+    const visitRes = {
+      serverTime: 1_700_700_006_000,
+      mode: 'grey' as const,
+      cityId: 'c-other',
+      playerId: 'p-other',
+      cityName: '北岭城',
+      cityNameStatus: 'approved' as const,
+      ownerNickname: null,
+      ownerAvatarId: 2,
+      level: 3,
+      regionId: 'c_1_1',
+      regionName: '青川地区',
+      climate: 'temperate' as const,
+      syncSeq: 2,
+      terrainFileId: 'cloud://terrain/2.bin.gz',
+      terrainCacheKey: 't_2',
+      terrainVersion: 1,
+      friendStatus: 'none' as const,
+      trunkLines: [],
+    };
+
+    const callGame = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, data: regionMapRes, requestId: 'v15-1' })
+      .mockResolvedValueOnce({ ok: true, data: countryMapRes, requestId: 'v15-2' })
+      .mockResolvedValueOnce({ ok: true, data: inviteRes, requestId: 'v15-3' })
+      .mockResolvedValueOnce({ ok: true, data: friendReqRes, requestId: 'v15-4' })
+      .mockResolvedValueOnce({ ok: true, data: friendRespRes, requestId: 'v15-5' })
+      .mockResolvedValueOnce({ ok: true, data: friendListRes, requestId: 'v15-6' })
+      .mockResolvedValueOnce({ ok: true, data: visitRes, requestId: 'v15-7' });
+
+    const downloadTempFile = vi.fn(() => Promise.resolve(new Uint8Array([1, 2, 3])));
+    const client = createGameClient({ callGame, downloadTempFile });
+
+    await expect(client.getRegionMap('c_1_1')).resolves.toEqual(regionMapRes);
+    expect(callGame).toHaveBeenNthCalledWith(1, {
+      action: 'world.regionMap',
+      protocolVersion: PROTOCOL_VERSION,
+      regionId: 'c_1_1',
+    });
+
+    await expect(client.getCountryMap()).resolves.toEqual(countryMapRes);
+    expect(callGame).toHaveBeenNthCalledWith(2, {
+      action: 'world.countryMap',
+      protocolVersion: PROTOCOL_VERSION,
+    });
+
+    await expect(client.createInvite('c_1_1_2')).resolves.toEqual(inviteRes);
+    expect(callGame).toHaveBeenNthCalledWith(3, {
+      action: 'invite.create',
+      protocolVersion: PROTOCOL_VERSION,
+      targetSlotId: 'c_1_1_2',
+    });
+
+    await expect(client.requestFriend('p-other')).resolves.toEqual(friendReqRes);
+    expect(callGame).toHaveBeenNthCalledWith(4, {
+      action: 'friend.request',
+      protocolVersion: PROTOCOL_VERSION,
+      targetPlayerId: 'p-other',
+    });
+
+    await expect(
+      client.respondFriend({ requesterPlayerId: 'p-other', accept: true, mailId: 'm1' }),
+    ).resolves.toEqual(friendRespRes);
+    expect(callGame).toHaveBeenNthCalledWith(5, {
+      action: 'friend.respond',
+      protocolVersion: PROTOCOL_VERSION,
+      requesterPlayerId: 'p-other',
+      accept: true,
+      mailId: 'm1',
+    });
+
+    await expect(client.listFriends()).resolves.toEqual(friendListRes);
+    await expect(client.visitCity({ cityId: 'c-other', mode: 'grey' })).resolves.toEqual(visitRes);
+    await expect(client.downloadTempFile?.('https://cdn.example.com/v.gz')).resolves.toEqual(
+      new Uint8Array([1, 2, 3]),
+    );
+
+    expect(
+      formatUserFacingError(
+        new GameClientError({
+          kind: 'server',
+          code: 'HOLD_LIMIT_REACHED',
+          requestId: 'e1',
+          message: 'HOLD_LIMIT_REACHED',
+        }),
+      ),
+    ).toBe('当前留位已满（3/3）');
+    expect(
+      formatUserFacingError(
+        new GameClientError({
+          kind: 'server',
+          code: 'FRIEND_REQUEST_COOLDOWN',
+          requestId: 'e2',
+          message: 'FRIEND_REQUEST_COOLDOWN',
+        }),
+      ),
+    ).toBe('对方刚拒绝了你的申请，请稍后再试');
+  });
 });

@@ -25,6 +25,7 @@ import {
   loadNeighborsForCity,
   type NeighborLoaderClient,
   type NeighborMapEntry,
+  updateNeighborFriendStatus,
 } from './neighbor-loader';
 
 function makeTerrain(
@@ -268,5 +269,49 @@ describe('邻居加载编排（loadNeighborsForCity）', () => {
     expect(result).toEqual({ ok: false, entries: [] });
     // 仅初始 loading 列表触发过 1 次，过期后不再触发 ready 更新
     expect(onUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it('透传 playerId/friendStatus/friendCooldownDaysLeft 并支持 updateNeighborFriendStatus 乐观更新', async () => {
+    const north = makeNeighborOverview({
+      edge: 'N',
+      city: {
+        cityId: 'city-n',
+        name: '北岭城',
+        level: 3,
+        avatarId: 2,
+        protectedUntil: 1_700_259_200_000,
+        trunkLines: [],
+        playerId: 'player-n',
+        friendStatus: 'cooldown',
+        friendCooldownDaysLeft: 5,
+      },
+    });
+    const client: NeighborLoaderClient = {
+      getCityNeighbors: vi.fn(() =>
+        Promise.resolve({ serverTime: 1_700_000_000_000, neighbors: [north] }),
+      ),
+      downloadTerrain: vi.fn(() => Promise.resolve(validGzBytes)),
+      evictTerrainCache: vi.fn(),
+    };
+
+    const result = await loadNeighborsForCity({ client, cityId: 'city-self' });
+    expect(result.ok).toBe(true);
+    expect(result.entries[0]?.city).toMatchObject({
+      playerId: 'player-n',
+      friendStatus: 'cooldown',
+      friendCooldownDaysLeft: 5,
+    });
+
+    const updated = updateNeighborFriendStatus(result.entries, 'player-n', {
+      friendStatus: 'pending_sent',
+    });
+    expect(updated).not.toBe(result.entries);
+    expect(updated[0]?.city?.friendStatus).toBe('pending_sent');
+    expect(updated[0]?.city?.friendCooldownDaysLeft).toBeUndefined();
+
+    // 不存在的玩家不产生冗余拷贝
+    expect(updateNeighborFriendStatus(updated, 'player-other', { friendStatus: 'accepted' })).toBe(
+      updated,
+    );
   });
 });

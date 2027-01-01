@@ -4,6 +4,7 @@ import {
   buildViolatedCityDisplayName,
   type CityNameValidationResult,
   type EndedCitySummary,
+  type InviteOutcome,
   MAX_CITY_NAME_LENGTH,
   type NameStatus,
   type RecentOfferSummary,
@@ -80,10 +81,26 @@ export type LoadingReason =
 export type PrivacyDocumentKind = 'privacy' | 'terms';
 export type TerrainLoadStatus = 'loading' | 'ready' | 'error';
 
-/** 全局 N2 版本更新浮层状态（兼容小卡 optional / 协议或配置不兼容整屏 required）。 */
+/** A2 受邀建城态展示的邀请人公开信息（仅含系统动物头像与公开名，不含微信资料）。 */
+export interface InvitedByInfo {
+  readonly displayName: string;
+  readonly avatarId: number;
+  readonly inviteCode: string;
+}
+
+/** 携带邀请码冷启动或热切前台后的轻量一次性提示。 */
+export interface InviteNotice {
+  readonly kind: 'friend_requested' | 'already_friends' | 'cooldown';
+  readonly message: string;
+  readonly inviterDisplayName?: string;
+  readonly cooldownDaysLeft?: number;
+}
+
+/** 全局 N2 版本更新浮层与一次性邀请提示状态（兼容小卡 optional / 强制整屏 required）。 */
 export interface UpdateOverlayFields {
   readonly updateOverlay?: UpdateOverlayMode;
   readonly updateReason?: UpdateReason;
+  readonly inviteNotice?: InviteNotice | null;
 }
 
 export interface LoadingScreenState extends UpdateOverlayFields {
@@ -134,6 +151,8 @@ export interface NamingScreenState extends UpdateOverlayFields {
   readonly canSubmit: boolean;
   readonly submitting: boolean;
   readonly errorText: string | null;
+  readonly invitedBy?: InvitedByInfo;
+  readonly canBackToPreview: boolean;
 }
 
 /** S2 强制免费改名卡片目标队列（城市名优先于昵称）。 */
@@ -193,6 +212,7 @@ export interface CityScreenState extends UpdateOverlayFields {
   readonly clockNowMs?: number;
   readonly offlineCatchUp?: OfflineCatchUpUiState;
   readonly cityInteractionLocked?: boolean;
+  readonly replacedTakenNotice?: string | null;
 }
 
 export interface SessionConflictScreenState extends UpdateOverlayFields {
@@ -292,6 +312,44 @@ export function makeLoadingState(
   };
 }
 
+function buildCooldownInviteNotice(
+  name: string | undefined,
+  cooldownDaysLeft: number | undefined,
+): InviteNotice {
+  const days = Math.max(1, Math.ceil(cooldownDaysLeft ?? 1));
+  return {
+    kind: 'cooldown',
+    message: `还需等待 ${String(days)} 天后才能再次申请`,
+    ...(name ? { inviterDisplayName: name } : {}),
+    cooldownDaysLeft: days,
+  };
+}
+
+/** 将老玩家携带邀请码进入后的 inviteOutcome 映射为轻量一次性提示；无需提示的状态返回 null。 */
+export function buildInviteOutcomeNotice(outcome: InviteOutcome | undefined): InviteNotice | null {
+  if (!outcome) return null;
+  const name = outcome.inviterDisplayName?.trim() ?? undefined;
+  const inviterField = name ? { inviterDisplayName: name } : {};
+  switch (outcome.status) {
+    case 'friend_requested':
+      return {
+        kind: 'friend_requested',
+        message: name ? `已向${name}发送好友申请` : '已发送好友申请',
+        ...inviterField,
+      };
+    case 'already_friends':
+      return {
+        kind: 'already_friends',
+        message: name ? `你和${name}已经是好友了` : '你们已经是好友了',
+        ...inviterField,
+      };
+    case 'cooldown':
+      return buildCooldownInviteNotice(name, outcome.cooldownDaysLeft);
+    default:
+      return null;
+  }
+}
+
 /** 构造 A2 取名页状态，实时应用共享字素校验规则。 */
 export function buildNamingState(params: {
   slotId: string;
@@ -300,6 +358,8 @@ export function buildNamingState(params: {
   inputText: string;
   submitting?: boolean;
   errorText?: string | null;
+  invitedBy?: InvitedByInfo;
+  canBackToPreview?: boolean;
 }): NamingScreenState {
   const validation = validateCityName(params.inputText);
   const submitting = params.submitting ?? false;
@@ -323,6 +383,8 @@ export function buildNamingState(params: {
     canSubmit: validation.ok && !submitting,
     submitting,
     errorText,
+    ...(params.invitedBy ? { invitedBy: params.invitedBy } : {}),
+    canBackToPreview: params.canBackToPreview ?? !params.invitedBy,
   };
 }
 
