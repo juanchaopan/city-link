@@ -105,6 +105,7 @@ export interface RunStaleVerifiedAdGrantsTickOutcome {
 }
 
 interface AdOpsSnapshot {
+  adEnabled: boolean;
   adMode: AdMode;
   freeGrantEnabled: boolean;
   limits: Record<LimitedAdPurposeKey, number>;
@@ -156,24 +157,32 @@ function nextAdId(deps: TradeAdServiceDeps): string {
 async function loadAdOpsSnapshot(adOps?: TradeAdOpsPort): Promise<AdOpsSnapshot> {
   if (!adOps) {
     return {
+      adEnabled: true,
       adMode: 'fallback',
       freeGrantEnabled: true,
       limits: { ...DEFAULT_FREE_GRANT_LIMITS },
       disabledPurposes: [],
     };
   }
-  const [adMode, freeGrantEnabled, limits, disabledPurposes] = await Promise.all([
+  const [adEnabled, adMode, freeGrantEnabled, limits, disabledPurposes] = await Promise.all([
+    adOps.isAdEnabled(),
     adOps.getAdMode(),
     adOps.isAdFreeGrantEnabled(),
     adOps.getAdFreeGrantLimits(),
     adOps.getAdDisabledPurposes(),
   ]);
-  return { adMode, freeGrantEnabled, limits, disabledPurposes };
+  return { adEnabled, adMode, freeGrantEnabled, limits, disabledPurposes };
 }
 
 function assertActivePlayer(player: PlayerDoc): void {
   if (player.status !== 'active') {
     throw new AppError('ACCOUNT_RESTRICTED', '账号状态受限');
+  }
+}
+
+function assertVideoAdEnabled(purpose: AdGrantPurpose, adEnabled: boolean): void {
+  if (!adEnabled && purpose !== 'end_city') {
+    throw new AppError('AD_DISABLED', '激励视频功能暂时关闭');
   }
 }
 
@@ -294,6 +303,7 @@ export async function executeBeginAd(
   assertActivePlayer(input.player);
   const nowMs = input.nowMs ?? deps.now();
   const ops = await loadAdOpsSnapshot(deps.adOps);
+  assertVideoAdEnabled(input.purpose, ops.adEnabled);
   assertPurposeEnabled(input.purpose, ops.disabledPurposes);
 
   const resolved = await resolveAdTarget(deps, {
@@ -883,6 +893,7 @@ export async function executeCompleteAd(
   const nowMs = input.nowMs ?? deps.now();
   const grant = await loadOwnedActiveOrExecutedGrant(deps, input.player.id, input.adGrantId);
   const ops = await loadAdOpsSnapshot(deps.adOps);
+  assertVideoAdEnabled(grant.purpose, ops.adEnabled);
   const earlyResult = await handleEarlyCompleteAdState(deps, {
     player: input.player,
     grant,

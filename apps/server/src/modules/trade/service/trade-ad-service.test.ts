@@ -74,6 +74,7 @@ function makeSlotPreview(slotId = 'c_1_1_2', offerId = 'offer-2'): SlotPreviewRe
 
 interface AdTestRigOptions {
   nowMs?: number;
+  adEnabled?: boolean;
   adMode?: AdMode;
   freeGrantEnabled?: boolean;
   limits?: Partial<Record<LimitedAdPurposeKey, number>>;
@@ -167,6 +168,7 @@ function createRigCityInfo(options: AdTestRigOptions): TradeAdCityInfo {
 
 function createRigState(options: AdTestRigOptions) {
   return {
+    adEnabled: options.adEnabled ?? true,
     adMode: options.adMode ?? 'fallback',
     freeGrantEnabled: options.freeGrantEnabled ?? true,
     limits: { ...DEFAULT_FREE_GRANT_LIMITS, ...options.limits },
@@ -194,6 +196,7 @@ function createAdTestRig(options: AdTestRigOptions = {}) {
     Promise.resolve(cityId === cityInfo.id ? { ...cityInfo } : null),
   );
   const adOps: TradeAdOpsPort = {
+    isAdEnabled: () => Promise.resolve(state.adEnabled),
     getAdMode,
     isAdFreeGrantEnabled: () => Promise.resolve(state.freeGrantEnabled),
     getAdFreeGrantLimits: () => Promise.resolve({ ...state.limits }),
@@ -1141,5 +1144,47 @@ describe('激励视频业务服务（trade-ad-service）', () => {
     const speedups = await rig.trade.getConstructionAdSpeedups('p1_1');
     expect(speedups).toEqual({ 77: 1_800 });
     expect(speedups[1]).toBeUndefined();
+  });
+
+  it('ad_enabled=false 时拦截非 end_city 的 ad.begin 与 ad.complete，但放行 end_city 与独立的 ad.freeClaim', async () => {
+    const rig = createAdTestRig({ adEnabled: true, adMode: 'fallback', freeGrantEnabled: true });
+
+    // 先在开启时为 video_money 创建一条 pending grant
+    const pendingMoney = await rig.trade.beginAd({
+      player: rig.player,
+      purpose: 'video_money',
+    });
+
+    // 关闭激励视频总开关
+    rig.state.adEnabled = false;
+
+    // 1. 非 end_city 的 ad.begin 与 ad.complete 均返回 AD_DISABLED
+    await expect(
+      rig.trade.beginAd({ player: rig.player, purpose: 'video_money' }),
+    ).rejects.toMatchObject({ code: 'AD_DISABLED' });
+    await expect(
+      rig.trade.completeAd({ player: rig.player, adGrantId: pendingMoney.adGrantId }),
+    ).rejects.toMatchObject({ code: 'AD_DISABLED' });
+
+    // 2. ad_free_grant_enabled=true 时 ad.freeClaim 不受 ad_enabled 阻断
+    const freeRes = await rig.trade.freeClaimAd({
+      player: rig.player,
+      purpose: 'video_money',
+    });
+    expect(freeRes.purpose).toBe('video_money');
+    expect(freeRes.credit?.amount).toBeGreaterThan(0);
+
+    // 3. end_city 的 ad.begin 与 ad.complete 永不阻断（REQ-027 防死锁）
+    const endBegin = await rig.trade.beginAd({
+      player: rig.player,
+      purpose: 'end_city',
+    });
+    expect(endBegin.purpose).toBe('end_city');
+    const endComplete = await rig.trade.completeAd({
+      player: rig.player,
+      adGrantId: endBegin.adGrantId,
+    });
+    expect(endComplete.status).toBe('executed');
+    expect(endComplete.cityEndEnqueued).toBe(true);
   });
 });

@@ -263,6 +263,7 @@ const USER_FACING_SERVER_ERROR_MESSAGES: Readonly<Partial<Record<ErrorCode, stri
   NO_ADJACENT_FREE_SLOT: '当前城市周围没有可邀请的空位',
   FRIEND_REQUEST_COOLDOWN: '对方刚拒绝了你的申请，请稍后再试',
   FORBIDDEN: '当前没有权限执行该操作',
+  INVITE_DISABLED: '邀请功能暂时关闭',
 };
 
 /** 将结构化客户端错误映射为面向玩家的简体中文提示，绝不裸露英文错误码或 requestId。 */

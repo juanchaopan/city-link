@@ -757,4 +757,126 @@ describe('城市服务：取名校验、并发开新城事务、双设备会话�
     expect(d2Retry.city.cityId).toBe(d2.city.cityId);
     expect(d2Retry.playerCityCount).toBe(2);
   });
+
+  it('new_player_paused=true 仅拦截首城新玩家（city_count=0），不拦截结束旧城后重开新城的已有玩家', async () => {
+    const nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs });
+
+    // 老玩家先在未停新时建成第 1 座城，并先让新玩家预领到一个空位
+    const vet = await enterAgreeAndPreview(server, 'openid-vet-pause');
+    const vetFirstRes = await server.call(
+      {
+        action: 'city.create',
+        protocolVersion: PROTOCOL_VERSION,
+        slotId: vet.slotId,
+        name: '老城一号',
+      },
+      'openid-vet-pause',
+    );
+    expect(vetFirstRes.ok).toBe(true);
+    if (!vetFirstRes.ok) return;
+    const vetFirstCity = cityCreateResultSchema.parse(vetFirstRes.data);
+
+    const rookie = await enterAgreeAndPreview(server, 'openid-rookie-pause');
+
+    // 开启 new_player_paused=true
+    await server.app.ops.setOpsSwitch('new_player_paused', true);
+
+    // 1. 首城新玩家（city_count=0）调用 city.create 被拒 NEW_PLAYER_PAUSED
+    const rookieCreateRes = await server.call(
+      {
+        action: 'city.create',
+        protocolVersion: PROTOCOL_VERSION,
+        slotId: rookie.slotId,
+        name: '新人首城',
+      },
+      'openid-rookie-pause',
+    );
+    expect(rookieCreateRes).toMatchObject({ ok: false, code: 'NEW_PLAYER_PAUSED' });
+
+    // 2. 老玩家（city_count=1）结束旧城后在停新期间重开新城，选址与建城均不受影响
+    simulateCityEndedToHistory(
+      server,
+      { playerId: vet.playerId, cityId: vetFirstCity.city.cityId, slotId: vet.slotId },
+      nowMs + 100_000,
+    );
+    const vetSecondPreview = await server.call(
+      { action: 'slot.preview', protocolVersion: PROTOCOL_VERSION },
+      'openid-vet-pause',
+    );
+    expect(vetSecondPreview.ok).toBe(true);
+    if (!vetSecondPreview.ok) return;
+    const vetSecondSlotId = slotPreviewResultSchema.parse(vetSecondPreview.data).current.slotId;
+
+    const vetSecondCreate = await server.call(
+      {
+        action: 'city.create',
+        protocolVersion: PROTOCOL_VERSION,
+        slotId: vetSecondSlotId,
+        name: '老城二号',
+      },
+      'openid-vet-pause',
+    );
+    expect(vetSecondCreate.ok).toBe(true);
+    if (!vetSecondCreate.ok) return;
+    expect(cityCreateResultSchema.parse(vetSecondCreate.data).playerCityCount).toBe(2);
+  });
+
+  it('invite_enabled=false 时 city.create(inviteCode) 忽略邀请码且不消耗邀请留位', async () => {
+    const nowMs = 1_700_000_000_000;
+    const server = createMemoryServer({ now: () => nowMs });
+
+    // 邀请人建城并创建邀请
+    const inviter = await enterAgreeAndPreview(server, 'openid-inviter-off');
+    const inviterCityRes = await server.call(
+      {
+        action: 'city.create',
+        protocolVersion: PROTOCOL_VERSION,
+        slotId: inviter.slotId,
+        name: '邀请主城',
+      },
+      'openid-inviter-off',
+    );
+    expect(inviterCityRes.ok).toBe(true);
+
+    const inviteRes = await server.call(
+      { action: 'invite.create', protocolVersion: PROTOCOL_VERSION },
+      'openid-inviter-off',
+    );
+    expect(inviteRes.ok).toBe(true);
+    if (!inviteRes.ok) return;
+    const inviteCode = (inviteRes.data as { code: string }).code;
+    const targetSlotId = (inviteRes.data as { targetSlotId: string }).targetSlotId;
+
+    // 关闭邀请开关
+    await server.app.ops.setOpsSwitch('invite_enabled', false);
+
+    // 受邀人走普通选址，带着 inviteCode 建城：邀请码应被忽略，不消耗邀请也不占用邀请留位
+    const invitee = await enterAgreeAndPreview(server, 'openid-invitee-off');
+    const createOnInvitedSlot = await server.call(
+      {
+        action: 'city.create',
+        protocolVersion: PROTOCOL_VERSION,
+        slotId: targetSlotId,
+        name: '受邀城',
+        inviteCode,
+      },
+      'openid-invitee-off',
+    );
+    expect(createOnInvitedSlot.ok).toBe(false);
+
+    const createOnOwnSlot = await server.call(
+      {
+        action: 'city.create',
+        protocolVersion: PROTOCOL_VERSION,
+        slotId: invitee.slotId,
+        name: '普通新城',
+        inviteCode,
+      },
+      'openid-invitee-off',
+    );
+    expect(createOnOwnSlot.ok).toBe(true);
+    const invitationDoc = server.database.invitations.get(inviteCode);
+    expect(invitationDoc?.used_by).toBeNull();
+  });
 });

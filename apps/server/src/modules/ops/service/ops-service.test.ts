@@ -1,3 +1,4 @@
+import { MIN_PROTOCOL_VERSION, PROTOCOL_VERSION } from '@city-link/protocol';
 import { CONFIG_VERSION } from '@city-link/sim';
 import { describe, expect, it, vi } from 'vitest';
 import { createMemoryIdGenerator } from '../../../adapters/memory/id-generator';
@@ -575,5 +576,123 @@ describe('运营服务', () => {
     await switchRepo.setSwitch('tutorial_enabled', true, nowMs);
     ops.invalidateSwitchCache();
     expect(await ops.isTutorialEnabled()).toBe(true);
+  });
+
+  it('invite_enabled、ad_enabled 与 min_client_version 遵守 60 秒缓存、边界夹紧与快照读取', async () => {
+    const db = createMemoryDatabase();
+    const switchRepo = createMemoryOpsSwitchRepository(db);
+    const getSpy = vi.spyOn(switchRepo, 'getSwitch');
+    let nowMs = 100_000;
+    const ops = createOpsService({ now: () => nowMs, switchRepository: switchRepo });
+
+    expect(await ops.isInviteEnabled()).toBe(true);
+    expect(await ops.isAdEnabled()).toBe(true);
+    expect(await ops.getMinClientVersion()).toBeNull();
+    expect(getSpy).toHaveBeenCalledTimes(3);
+
+    await switchRepo.setSwitch('invite_enabled', false, nowMs);
+    await switchRepo.setSwitch('ad_enabled', false, nowMs);
+    await switchRepo.setSwitch('min_client_version', PROTOCOL_VERSION, nowMs);
+
+    // 60 秒缓存期内命中缓存
+    nowMs += 30_000;
+    expect(await ops.isInviteEnabled()).toBe(true);
+    expect(await ops.isAdEnabled()).toBe(true);
+    expect(await ops.getMinClientVersion()).toBeNull();
+    expect(getSpy).toHaveBeenCalledTimes(3);
+
+    // 超过 60 秒重新读取
+    nowMs += 31_000;
+    expect(await ops.isInviteEnabled()).toBe(false);
+    expect(await ops.isAdEnabled()).toBe(false);
+    expect(await ops.getMinClientVersion()).toBe(PROTOCOL_VERSION);
+    expect(getSpy).toHaveBeenCalledTimes(6);
+
+    // min_client_version 夹紧与清零
+    await switchRepo.setSwitch('min_client_version', 999, nowMs);
+    ops.invalidateSwitchCache();
+    expect(await ops.getMinClientVersion()).toBe(PROTOCOL_VERSION);
+
+    await switchRepo.setSwitch('min_client_version', 1, nowMs);
+    ops.invalidateSwitchCache();
+    expect(await ops.getMinClientVersion()).toBe(MIN_PROTOCOL_VERSION);
+
+    await switchRepo.setSwitch('min_client_version', 0, nowMs);
+    ops.invalidateSwitchCache();
+    expect(await ops.getMinClientVersion()).toBeNull();
+
+    const snapshot = await ops.getSwitchesSnapshot();
+    expect(snapshot).toMatchObject({
+      new_player_paused: false,
+      invite_enabled: false,
+      settlement_enabled: true,
+      ad_enabled: false,
+      tutorial_enabled: true,
+      min_client_version: null,
+    });
+    expect(Object.keys(snapshot)).toHaveLength(15);
+  });
+
+  it('setOpsSwitch 强校验开关值、仅失效当前键缓存，且 pause_border_deadlines 关闭时保留 pausedAt', async () => {
+    const db = createMemoryDatabase();
+    const switchRepo = createMemoryOpsSwitchRepository(db);
+    const getSpy = vi.spyOn(switchRepo, 'getSwitch');
+    let nowMs = 200_000;
+    const ops = createOpsService({ now: () => nowMs, switchRepository: switchRepo });
+
+    // 预热 invite_enabled 与 ad_enabled 缓存
+    expect(await ops.isInviteEnabled()).toBe(true);
+    expect(await ops.isAdEnabled()).toBe(true);
+    expect(getSpy).toHaveBeenCalledTimes(2);
+
+    // 仅更新 invite_enabled：立即失效 invite_enabled 缓存，但保留 ad_enabled 缓存
+    const updatedInvite = await ops.setOpsSwitch('invite_enabled', false);
+    expect(updatedInvite).toEqual({ key: 'invite_enabled', value: false, updatedAt: 200_000 });
+    expect(await ops.isInviteEnabled()).toBe(false);
+    expect(await ops.isAdEnabled()).toBe(true);
+    expect(getSpy).toHaveBeenCalledTimes(3);
+
+    // pause_border_deadlines: true 记录 pausedAt，false 保留 pausedAt 供 tick 补回期限
+    nowMs = 210_000;
+    const paused = await ops.setOpsSwitch('pause_border_deadlines', true);
+    expect(paused).toEqual({
+      key: 'pause_border_deadlines',
+      value: { active: true, pausedAt: 210_000 },
+      updatedAt: 210_000,
+    });
+    nowMs = 250_000;
+    const resumed = await ops.setOpsSwitch('pause_border_deadlines', false);
+    expect(resumed).toEqual({
+      key: 'pause_border_deadlines',
+      value: { active: false, pausedAt: 210_000 },
+      updatedAt: 250_000,
+    });
+    expect(await ops.getPauseBorderDeadlinesState()).toEqual({
+      active: false,
+      pausedAt: 210_000,
+    });
+
+    // ad_free_grant_limits 支持部分更新并保留其余默认值
+    const limitsRes = await ops.setOpsSwitch('ad_free_grant_limits', { video_money: 9 });
+    expect(limitsRes.value).toMatchObject({ video_money: 9, reroll_slot: 3 });
+
+    // 非法输入一律抛出 BAD_REQUEST 且不落库
+    await expect(ops.setOpsSwitch('invite_enabled', 'false')).rejects.toMatchObject({
+      code: 'BAD_REQUEST',
+    });
+    await expect(ops.setOpsSwitch('sync_interval_sec', 5)).rejects.toMatchObject({
+      code: 'BAD_REQUEST',
+    });
+    await expect(ops.setOpsSwitch('ad_disabled_purposes', ['end_city'])).rejects.toMatchObject({
+      code: 'BAD_REQUEST',
+    });
+    await expect(
+      ops.setOpsSwitch('min_client_version', PROTOCOL_VERSION + 1),
+    ).rejects.toMatchObject({
+      code: 'BAD_REQUEST',
+    });
+    await expect(ops.setOpsSwitch('unknown_key' as never, true)).rejects.toMatchObject({
+      code: 'BAD_REQUEST',
+    });
   });
 });

@@ -63,7 +63,8 @@ describe('云函数部署包', () => {
       encoding: 'utf8',
       env: { ...process.env, NODE_PATH: '', OPENID_HASH_SALT: 'unit-test-salt' },
     });
+    const lastLine = output.trim().split(/\r?\n/).at(-1) ?? '';
 
-    expect(JSON.parse(output)).toMatchObject({ ok: true, requestId: 'bundle' });
+    expect(JSON.parse(lastLine)).toMatchObject({ ok: true, requestId: 'bundle' });
   });
 });

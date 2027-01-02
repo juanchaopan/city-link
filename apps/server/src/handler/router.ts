@@ -199,13 +199,52 @@ function capCityNeighborsResponseSize(
   return trimmed;
 }
 
-function logError(action: string, { requestId }: Caller, error: unknown): void {
+function logError(action: string, { requestId }: Caller, openidHash: string, error: unknown): void {
   console.error(
     JSON.stringify({
       level: 'error',
       requestId,
       action,
+      openidHash,
       message: error instanceof Error ? error.message : String(error),
+    }),
+  );
+}
+
+const SAFE_LOG_ACTION_PATTERN = /^[a-zA-Z0-9._-]{1,48}$/;
+
+function extractRawAction(event: unknown): string {
+  if (typeof event !== 'object' || event === null) return '';
+  const action = (event as Record<string, unknown>).action;
+  return typeof action === 'string' ? action : '';
+}
+
+function toSafeLogAction(rawAction: string): string {
+  return SAFE_LOG_ACTION_PATTERN.test(rawAction) ? rawAction : 'unknown';
+}
+
+function resolveLogOpenidHash(caller: Caller, services: Services): string {
+  const trimmed = caller.openid.trim();
+  return trimmed.length > 0 ? services.identity.hashOpenid(trimmed) : '';
+}
+
+function logRpcRequest(params: {
+  requestId: string;
+  action: string;
+  openidHash: string;
+  response: GameResponse;
+  durationMs: number;
+}): void {
+  console.info(
+    JSON.stringify({
+      level: 'info',
+      event: 'rpc_request',
+      requestId: params.requestId,
+      action: params.action,
+      openidHash: params.openidHash,
+      ok: params.response.ok,
+      ...(params.response.ok ? {} : { code: params.response.code }),
+      durationMs: params.durationMs,
     }),
   );
 }
@@ -310,16 +349,18 @@ async function handleEnter(
   services: Services,
   maintenance: MaintenanceStatus,
 ): Promise<EnterResult> {
-  const [{ player, serverTime }, newPlayerPaused, syncIntervalSec, tutorialEnabled] =
+  const [{ player, serverTime }, newPlayerPaused, syncIntervalSec, tutorialEnabled, inviteEnabled] =
     await Promise.all([
       services.identity.resolveOrCreatePlayer(openid),
       services.ops.isNewPlayerPaused(),
       services.ops.getSyncIntervalSec(),
       services.ops.isTutorialEnabled(),
+      services.ops.isInviteEnabled(),
     ]);
+  const effectiveNewPlayerPaused = player.city_count === 0 && newPlayerPaused;
   const base = buildEnterBase(player, serverTime, {
     configVersion: services.ops.getConfigVersion(),
-    newPlayerPaused,
+    newPlayerPaused: effectiveNewPlayerPaused,
     syncIntervalSec,
     maintenance,
     tutorialEnabled,
@@ -328,12 +369,14 @@ async function handleEnter(
     const adRuntime = await services.trade.getAdRuntime({ playerId: player.id });
     return { ...base, state: 'account_restricted', adRuntime };
   }
-  const inviteFields = await resolveEnterInviteFields(
-    player,
-    request.inviteCode,
-    services.world,
-    newPlayerPaused,
-  );
+  const inviteFields = inviteEnabled
+    ? await resolveEnterInviteFields(
+        player,
+        request.inviteCode,
+        services.world,
+        effectiveNewPlayerPaused,
+      )
+    : {};
   if (request.hotInviteOnly === true && player.city_id !== null) {
     return { ...base, state: 'active_city', ...inviteFields };
   }
@@ -365,16 +408,21 @@ async function handleSlotAction(
     services.ops.isNewPlayerPaused(),
   ]);
   const player = await resolvePlayerForSlotAction(initialPlayer, services);
+  const effectiveNewPlayerPaused = player.city_count === 0 && newPlayerPaused;
   const previousCityName = await services.city.findLatestHistoryCityName(player.id);
   const result =
     request.action === 'slot.select'
       ? await services.world.selectSlot({
           player,
           slotId: request.slotId,
-          newPlayerPaused,
+          newPlayerPaused: effectiveNewPlayerPaused,
           previousCityName,
         })
-      : await services.world.previewSlot({ player, newPlayerPaused, previousCityName });
+      : await services.world.previewSlot({
+          player,
+          newPlayerPaused: effectiveNewPlayerPaused,
+          previousCityName,
+        });
   const [, adRuntime] = await Promise.all([
     services.city.markEndedCitiesSeen(player.id),
     services.trade.getAdRuntime({ playerId: player.id }),
@@ -693,6 +741,9 @@ async function handleSocialOrMapAction(
     case 'world.countryMap':
       return services.world.getCountryMap(player);
     case 'invite.create':
+      if (!(await services.ops.isInviteEnabled())) {
+        throw new AppError('INVITE_DISABLED', '邀请功能暂时关闭');
+      }
       return services.world.createInvite(player, { targetSlotId: request.targetSlotId });
     case 'friend.request':
       return services.world.requestFriend(player, request.targetPlayerId);
@@ -785,34 +836,72 @@ function exceedsSyncRequestLimit(event: unknown): boolean {
   }
 }
 
+async function checkProtocolAndOpsAccess(
+  event: unknown,
+  rawAction: string,
+  caller: Caller,
+  ops: OpsService,
+): Promise<ErrorCode | null> {
+  const envelope = requestEnvelopeSchema.safeParse(event);
+  if (!envelope.success) return 'BAD_REQUEST';
+  if (envelope.data.protocolVersion < MIN_PROTOCOL_VERSION) return 'CLIENT_OUTDATED';
+  if (!isSupportedProtocolVersion(envelope.data.protocolVersion)) return 'BAD_REQUEST';
+  if (rawAction.startsWith('ops.')) {
+    return caller.openid.trim().length > 0 ? 'FORBIDDEN' : 'UNAUTHORIZED';
+  }
+  if (rawAction !== 'ping') {
+    const minClientVersion = await ops.getMinClientVersion();
+    if (minClientVersion !== null && envelope.data.protocolVersion < minClientVersion) {
+      return 'CLIENT_OUTDATED';
+    }
+  }
+  return null;
+}
+
+async function routePlayerRequest(
+  event: unknown,
+  caller: Caller,
+  services: Services,
+  rateLimiter: RateLimiter,
+): Promise<{ action: string; response: GameResponse }> {
+  const rawAction = extractRawAction(event);
+  const safeAction = toSafeLogAction(rawAction);
+  const gateError = await checkProtocolAndOpsAccess(event, rawAction, caller, services.ops);
+  if (gateError) return { action: safeAction, response: failure(gateError, caller) };
+  if (exceedsSyncRequestLimit(event)) {
+    return { action: safeAction, response: failure('BAD_REQUEST', caller) };
+  }
+
+  const request = gameRequestSchema.safeParse(event);
+  if (!request.success) return { action: safeAction, response: failure('BAD_REQUEST', caller) };
+
+  const response = await dispatch(request.data, caller, services, rateLimiter);
+  return { action: request.data.action, response };
+}
+
 /** 校验请求、滑窗限流、维护拦截并路由到对应模块，映射领域错误并收敛未知异常为 INTERNAL + requestId。 */
 export function createRouter(services: Services): GameHandler {
   const rateLimiter = services.rateLimiter ?? createSlidingWindowRateLimiter();
 
   return async (event, caller) => {
-    const envelope = requestEnvelopeSchema.safeParse(event);
-    if (!envelope.success) return failure('BAD_REQUEST', caller);
-    if (envelope.data.protocolVersion < MIN_PROTOCOL_VERSION) {
-      return failure('CLIENT_OUTDATED', caller);
-    }
-    if (!isSupportedProtocolVersion(envelope.data.protocolVersion)) {
-      return failure('BAD_REQUEST', caller);
-    }
-    if (exceedsSyncRequestLimit(event)) {
-      return failure('BAD_REQUEST', caller);
-    }
-
-    const request = gameRequestSchema.safeParse(event);
-    if (!request.success) return failure('BAD_REQUEST', caller);
-
+    const startMs = services.ops.ping().serverTime;
+    const openidHash = resolveLogOpenidHash(caller, services);
+    let action = toSafeLogAction(extractRawAction(event));
+    let response: GameResponse;
     try {
-      return await dispatch(request.data, caller, services, rateLimiter);
+      const outcome = await routePlayerRequest(event, caller, services, rateLimiter);
+      action = outcome.action;
+      response = outcome.response;
     } catch (error) {
       if (isAppError(error)) {
-        return failure(error.code, caller);
+        response = failure(error.code, caller);
+      } else {
+        logError(action, caller, openidHash, error);
+        response = failure('INTERNAL', caller);
       }
-      logError(request.data.action, caller, error);
-      return failure('INTERNAL', caller);
     }
+    const durationMs = Math.max(0, services.ops.ping().serverTime - startMs);
+    logRpcRequest({ requestId: caller.requestId, action, openidHash, response, durationMs });
+    return response;
   };
 }

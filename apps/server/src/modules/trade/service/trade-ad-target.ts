@@ -56,6 +56,7 @@ export interface TradeAdWorldPort {
 
 /** `trade` 访问 `ops` 广告开关与任务入队的窄端口接口。 */
 export interface TradeAdOpsPort {
+  isAdEnabled(): Promise<boolean>;
   getAdMode(): Promise<AdMode>;
   isAdFreeGrantEnabled(): Promise<boolean>;
   getAdFreeGrantLimits(): Promise<Record<LimitedAdPurposeKey, number>>;

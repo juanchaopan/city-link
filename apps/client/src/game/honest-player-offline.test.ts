@@ -342,7 +342,7 @@ describe('诚实玩家随机序列加入离线段（两端核对）', () => {
       expect(res.sawOfflineClaim).toBe(true);
       expect(res.clientMoney).toBe(res.serverMoney);
       expect(res.clientXpTotal).toBe(res.serverXpTotal);
-      expect(PROTOCOL_VERSION).toBe(16);
+      expect(PROTOCOL_VERSION).toBe(17);
     },
     30_000,
   );

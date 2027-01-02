@@ -57,14 +57,17 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
       }
     },
     isNewPlayerPaused: () => Promise.resolve(false),
+    isInviteEnabled: () => Promise.resolve(true),
     isTutorialEnabled: () => Promise.resolve(true),
     getSyncIntervalSec: () => Promise.resolve(120),
     getRateLimitPerMin: () => Promise.resolve(60),
     getMaintenanceStatus: () => Promise.resolve({ active: false }),
+    getMinClientVersion: () => Promise.resolve(null),
     getPauseBorderDeadlinesState: () => Promise.resolve({ active: false, pausedAt: null }),
     isBorderDeadlinesPaused: () => Promise.resolve(false),
     isSettlementEnabled: () => Promise.resolve(true),
     getSettlementCycleSec: () => Promise.resolve(1440),
+    isAdEnabled: () => Promise.resolve(true),
     getAdMode: () => Promise.resolve('fallback'),
     isAdFreeGrantEnabled: () => Promise.resolve(true),
     getAdFreeGrantLimits: () =>
@@ -77,6 +80,8 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
         double_level_reward: 2,
       }),
     getAdDisabledPurposes: () => Promise.resolve([]),
+    getSwitchesSnapshot: vi.fn(),
+    setOpsSwitch: vi.fn(),
     invalidateSwitchCache: () => undefined,
     enqueueJob: vi.fn(),
     enqueueCityEndJob: vi.fn(),
@@ -104,7 +109,13 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
   };
 
   const identity: IdentityService = {
-    hashOpenid: (openid) => `hash_${openid}`,
+    hashOpenid: (openid) => {
+      let acc = 0x811c_9dc5;
+      for (let i = 0; i < openid.length; i += 1) {
+        acc = Math.imul(acc ^ openid.charCodeAt(i), 0x0100_0193) >>> 0;
+      }
+      return acc.toString(16).padStart(8, '0').repeat(8);
+    },
     resolveOrCreatePlayer: () => Promise.resolve({ player: samplePlayer, serverTime: 42 }),
     findPlayerByOpenid: () => Promise.resolve(samplePlayer),
     requireExistingPlayer: () => Promise.resolve(samplePlayer),
@@ -1378,16 +1389,19 @@ describe('入口路由与滑窗限流、维护模式', () => {
       });
     const handle = createRouter(services);
 
-    // v14 客户端低于 MIN_PROTOCOL_VERSION（15），直接返回 CLIENT_OUTDATED
-    const enterV14 = await handle({ action: 'enter', protocolVersion: 14 }, caller);
-    expect(enterV14).toEqual({
+    // 低于 MIN_PROTOCOL_VERSION 的客户端直接返回 CLIENT_OUTDATED
+    const enterOutdated = await handle(
+      { action: 'enter', protocolVersion: MIN_PROTOCOL_VERSION - 1 },
+      caller,
+    );
+    expect(enterOutdated).toEqual({
       ok: false,
       code: 'CLIENT_OUTDATED',
       requestId: caller.requestId,
     });
 
-    // v15 / v16 客户端：完整保留 violated 状态
-    for (const protocolVersion of [15, 16] as const) {
+    // 兼容窗口内（MIN_PROTOCOL_VERSION / PROTOCOL_VERSION）客户端：完整保留 violated 状态
+    for (const protocolVersion of [MIN_PROTOCOL_VERSION, PROTOCOL_VERSION] as const) {
       const enterRes = await handle({ action: 'enter', protocolVersion }, caller);
       expect(enterRes).toMatchObject({
         ok: true,
@@ -1831,5 +1845,154 @@ describe('入口路由与滑窗限流、维护模式', () => {
     const resumed = sessionResumeResultSchema.parse(resumeRes.data);
     expect(resumed.guideConnectDone).toBe(true);
     expect(resumed.tutorialEnabled).toBe(false);
+  });
+
+  it('invite_enabled=false 时 invite.create 返回 INVITE_DISABLED，enter(inviteCode) 放行且省略邀请结果', async () => {
+    const services = createStubServices();
+    vi.spyOn(services.ops, 'isInviteEnabled').mockResolvedValue(false);
+    const createInviteSpy = vi.spyOn(services.world, 'createInvite');
+    const evalInviteSpy = vi.spyOn(services.world, 'evaluateInviteOnEnter');
+    const handle = createRouter(services);
+
+    const inviteRes = await handle(
+      { action: 'invite.create', protocolVersion: PROTOCOL_VERSION },
+      caller,
+    );
+    expect(inviteRes).toEqual({
+      ok: false,
+      code: 'INVITE_DISABLED',
+      requestId: 'request-1',
+    });
+    expect(createInviteSpy).not.toHaveBeenCalled();
+
+    const enterRes = await handle(
+      { action: 'enter', protocolVersion: PROTOCOL_VERSION, inviteCode: 'AbCdEf123456' },
+      caller,
+    );
+    expect(enterRes.ok).toBe(true);
+    if (!enterRes.ok) return;
+    const enterData = enterResultSchema.parse(enterRes.data);
+    expect(enterData.state).toBe('new');
+    expect(enterData.inviteOutcome).toBeUndefined();
+    expect(enterData.invitedSlot).toBeUndefined();
+    expect(evalInviteSpy).not.toHaveBeenCalled();
+  });
+
+  it('min_client_version 覆写生效时拒绝低于覆写版本的客户端，允许当前版本', async () => {
+    const services = createStubServices();
+    vi.spyOn(services.ops, 'getMinClientVersion').mockResolvedValue(PROTOCOL_VERSION);
+    const handle = createRouter(services);
+
+    const outdated = await handle(
+      { action: 'enter', protocolVersion: MIN_PROTOCOL_VERSION },
+      caller,
+    );
+    expect(outdated).toEqual({
+      ok: false,
+      code: 'CLIENT_OUTDATED',
+      requestId: 'request-1',
+    });
+
+    const current = await handle({ action: 'enter', protocolVersion: PROTOCOL_VERSION }, caller);
+    expect(current).toMatchObject({
+      ok: true,
+      requestId: 'request-1',
+    });
+  });
+
+  it('玩家调用 ops.* 管理动作返回 FORBIDDEN，无 openid 调用 ops.* 返回 UNAUTHORIZED', async () => {
+    const handle = createRouter(createStubServices());
+
+    const playerCall = await handle(
+      { action: 'ops.getStatus', protocolVersion: PROTOCOL_VERSION },
+      caller,
+    );
+    expect(playerCall).toEqual({
+      ok: false,
+      code: 'FORBIDDEN',
+      requestId: 'request-1',
+    });
+
+    const anonCall = await handle(
+      { action: 'ops.getStatus', protocolVersion: PROTOCOL_VERSION },
+      { openid: '', requestId: 'request-anon' },
+    );
+    expect(anonCall).toEqual({
+      ok: false,
+      code: 'UNAUTHORIZED',
+      requestId: 'request-anon',
+    });
+  });
+
+  it('每个请求输出一条结构化 rpc_request 日志：携带 openidHash、durationMs 且绝不包含原始 openid', async () => {
+    const services = createStubServices();
+    let clock = 1_000;
+    services.ops.ping = () => {
+      clock += 5;
+      return { serverTime: clock };
+    };
+    const expectedHash = services.identity.hashOpenid(caller.openid);
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const handle = createRouter(services);
+
+    try {
+      const okRes = await handle({ action: 'enter', protocolVersion: PROTOCOL_VERSION }, caller);
+      expect(okRes.ok).toBe(true);
+      expect(infoSpy).toHaveBeenCalledTimes(1);
+      const okRaw = String(infoSpy.mock.calls[0]?.[0] ?? '');
+      expect(okRaw).not.toContain(caller.openid);
+      expect(JSON.parse(okRaw)).toEqual({
+        level: 'info',
+        event: 'rpc_request',
+        requestId: caller.requestId,
+        action: 'enter',
+        openidHash: expectedHash,
+        ok: true,
+        durationMs: 10,
+      });
+
+      const forbiddenRes = await handle(
+        { action: 'ops.getStatus', protocolVersion: PROTOCOL_VERSION },
+        caller,
+      );
+      expect(forbiddenRes.ok).toBe(false);
+      const errLogRaw = String(infoSpy.mock.calls[1]?.[0] ?? '');
+      expect(errLogRaw).not.toContain(caller.openid);
+      expect(JSON.parse(errLogRaw)).toEqual({
+        level: 'info',
+        event: 'rpc_request',
+        requestId: caller.requestId,
+        action: 'ops.getStatus',
+        openidHash: expectedHash,
+        ok: false,
+        code: 'FORBIDDEN',
+        durationMs: 5,
+      });
+
+      vi.spyOn(services.identity, 'resolveOrCreatePlayer').mockRejectedValueOnce(
+        new Error('db timeout'),
+      );
+      const internalRes = await handle(
+        { action: 'enter', protocolVersion: PROTOCOL_VERSION },
+        caller,
+      );
+      expect(internalRes).toEqual({ ok: false, code: 'INTERNAL', requestId: caller.requestId });
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      const fatalRaw = String(errorSpy.mock.calls[0]?.[0] ?? '');
+      expect(fatalRaw).not.toContain(caller.openid);
+      const internalRpcRaw = String(infoSpy.mock.calls[2]?.[0] ?? '');
+      expect(internalRpcRaw).not.toContain(caller.openid);
+      expect(JSON.parse(internalRpcRaw)).toMatchObject({
+        event: 'rpc_request',
+        action: 'enter',
+        openidHash: expectedHash,
+        ok: false,
+        code: 'INTERNAL',
+      });
+    } finally {
+      infoSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
   });
 });

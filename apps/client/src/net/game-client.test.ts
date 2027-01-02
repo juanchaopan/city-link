@@ -1681,9 +1681,19 @@ describe('游戏接口客户端', () => {
         }),
       ),
     ).toBe('对方刚拒绝了你的申请，请稍后再试');
+    expect(
+      formatUserFacingError(
+        new GameClientError({
+          kind: 'server',
+          code: 'INVITE_DISABLED',
+          requestId: 'e3',
+          message: 'INVITE_DISABLED',
+        }),
+      ),
+    ).toBe('邀请功能暂时关闭');
   });
 
-  it('completeConnectGuide 发送 protocolVersion=16 的 account.completeConnectGuide 并校验响应', async () => {
+  it('completeConnectGuide 发送当前协议版本的 account.completeConnectGuide 并校验响应', async () => {
     const callGame = vi.fn(() =>
       Promise.resolve({
         ok: true,

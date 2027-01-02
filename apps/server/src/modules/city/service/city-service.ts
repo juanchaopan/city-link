@@ -650,6 +650,15 @@ async function executeStandardCityCreate(
   });
 }
 
+async function resolveActiveInviteForCreate(
+  deps: Pick<CityServiceDependencies, 'ops' | 'world' | 'identity' | 'now'>,
+  player: PlayerDoc,
+  inviteCode: string | undefined,
+): Promise<ResolvedCreateInvite | null> {
+  if (!inviteCode || !(await deps.ops.isInviteEnabled())) return null;
+  return resolveValidInvitationForCreate(deps, player, inviteCode, deps.now());
+}
+
 async function executeCreateCity(
   deps: CityServiceDependencies,
   { player, openid, slotId, name, inviteCode }: CreateCityInput,
@@ -663,16 +672,11 @@ async function executeCreateCity(
   if (player.city_id !== null) {
     return enterExistingPlayerCity(deps, player);
   }
-  if (await deps.ops.isNewPlayerPaused()) {
+  if (player.city_count === 0 && (await deps.ops.isNewPlayerPaused())) {
     throw new AppError('NEW_PLAYER_PAUSED', '新玩家暂缓进入');
   }
 
-  const resolvedInvite = await resolveValidInvitationForCreate(
-    deps,
-    player,
-    inviteCode,
-    deps.now(),
-  );
+  const resolvedInvite = await resolveActiveInviteForCreate(deps, player, inviteCode);
   if (resolvedInvite?.invitation.target_slot_id === slotId) {
     const moderated = await moderateCityName(deps.identity, player, openid, validation.normalized);
     if (resolvedInvite.valid) {
