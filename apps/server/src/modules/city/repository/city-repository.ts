@@ -560,6 +560,17 @@ export interface SyncAuditDelta {
   nowMs: number;
 }
 
+/** 按更新时间窗分页扫描 sync_audit 统计同步次数的入参。 */
+export interface ListSyncAuditsInTimeRangeInput {
+  startMs: number;
+  endMs: number;
+  limit: number;
+  afterId?: string;
+}
+
+/** 成本估算所需的轻量同步审计摘要。 */
+export type SyncAuditCostRef = Pick<SyncAuditDoc, 'id' | 'city_id' | 'checks'>;
+
 /** city 模块数据访问接口。 */
 export interface CityRepository {
   createCityTransaction(input: CreateCityTxInput): Promise<CreateCityTxResult>;
@@ -654,4 +665,6 @@ export interface CityRepository {
   listBorderPairsByRegion(regionId: string): Promise<BorderPairDoc[]>;
   incrementCityTollPending(cityId: string, deltaAmount: number, gameDate: number): Promise<void>;
   countActiveCitiesWithForeignGateway(regionIds: readonly string[]): Promise<number>;
+  listSyncAuditsInTimeRange(input: ListSyncAuditsInTimeRangeInput): Promise<SyncAuditCostRef[]>;
+  listOnlineRegionIds(regionIds: readonly string[], nowMs: number): Promise<string[]>;
 }

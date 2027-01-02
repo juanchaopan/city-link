@@ -82,6 +82,13 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     getAdDisabledPurposes: () => Promise.resolve([]),
     getSwitchesSnapshot: vi.fn(),
     setOpsSwitch: vi.fn(),
+    getAdminStatus: vi.fn(),
+    setBudgetConfig: vi.fn(),
+    setFreeEnvConfig: vi.fn(),
+    acknowledgeAlerts: vi.fn(),
+    retryFailedJob: vi.fn(),
+    runManualCostCheck: vi.fn(),
+    runDailyCostMonitor: vi.fn(),
     invalidateSwitchCache: () => undefined,
     enqueueJob: vi.fn(),
     enqueueCityEndJob: vi.fn(),
@@ -141,6 +148,8 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     deletePlayerById: vi.fn(() => Promise.resolve()),
     listInactivePlayers: vi.fn(() => Promise.resolve([])),
     listPlayersWithCityId: vi.fn(() => Promise.resolve([])),
+    listHumanPlayersOnlineInRange: vi.fn(() => Promise.resolve([])),
+    listHumanPlayersWithActiveCity: vi.fn(() => Promise.resolve([])),
     reconcilePlayerCityId: vi.fn(() => Promise.resolve(false)),
   };
 
@@ -346,6 +355,8 @@ function createStubServices(overrides: Partial<Services> = {}): Services {
     listBorderPairsByRegion: vi.fn(() => Promise.resolve([])),
     incrementCityTollPending: vi.fn(() => Promise.resolve()),
     countActiveCitiesWithForeignGateway: vi.fn(() => Promise.resolve(0)),
+    listSyncAuditsInTimeRange: vi.fn(() => Promise.resolve([])),
+    listOnlineRegionIds: vi.fn(() => Promise.resolve([])),
     getCityAdInfo: vi.fn(() => Promise.resolve(null)),
     hasActiveConstruction: vi.fn(() => Promise.resolve(true)),
   };

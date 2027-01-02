@@ -328,4 +328,43 @@ describe('云开发 identity 仓储', () => {
     expect(fake.table('player').get('p_restricted')?.status).toBe('restricted');
     expect(fake.table('job_queue').has('account_delete_p_restricted')).toBe(false);
   });
+
+  it('listHumanPlayersOnlineInRange 与 listHumanPlayersWithActiveCity 严格过滤 kind=human 并支持游标分页', async () => {
+    const repo = createCloudbaseIdentityRepository();
+    await repo.createPlayerWithOpenid('h1', {
+      ...makeSamplePlayer('p_h1'),
+      kind: 'human',
+      last_online_at: 1_500,
+      city_id: 'p_h1_1',
+    });
+    await repo.createPlayerWithOpenid('h2', {
+      ...makeSamplePlayer('p_h2'),
+      kind: 'human',
+      last_online_at: 1_800,
+      city_id: null,
+    });
+    await repo.createPlayerWithOpenid('b1', {
+      ...makeSamplePlayer('p_b1'),
+      kind: 'bot',
+      last_online_at: 1_600,
+      city_id: 'p_b1_1',
+    });
+
+    const page1 = await repo.listHumanPlayersOnlineInRange({
+      startMs: 1_000,
+      endMs: 2_000,
+      limit: 1,
+    });
+    expect(page1).toEqual([{ id: 'p_h1', city_id: 'p_h1_1' }]);
+    const page2 = await repo.listHumanPlayersOnlineInRange({
+      startMs: 1_000,
+      endMs: 2_000,
+      limit: 1,
+      afterId: 'p_h1',
+    });
+    expect(page2).toEqual([{ id: 'p_h2', city_id: null }]);
+
+    const activeHumans = await repo.listHumanPlayersWithActiveCity(10);
+    expect(activeHumans).toEqual([{ id: 'p_h1', city_id: 'p_h1_1' }]);
+  });
 });

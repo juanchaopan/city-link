@@ -26,12 +26,13 @@ import { createMemoryVerifiedStorage } from './adapters/memory/verified-storage'
 import { createMemoryWorldRepository } from './adapters/memory/world-repository';
 import { createGameApp, type AppDependencies, type GameApp } from './app';
 import type { AdCallbackHandler } from './handler/ad-callback';
+import type { AdminHttpResponse } from './handler/admin-router';
 import {
   hydrateInitialCountry,
   wrapTerrainStorageForLazyHydration,
   wrapWorldRepositoryForLazyHydration,
 } from './memory-initial-region';
-import type { TickOptions, TickResult } from './modules/ops';
+import type { AlertNotifier, TickOptions, TickResult } from './modules/ops';
 import { makeOrderedPairId } from './modules/shared';
 
 const LOCAL_OPENID = 'local-player';
@@ -40,6 +41,8 @@ export interface MemoryServerOptions {
   now?: () => number;
   pregenerateInitialRegion?: boolean;
   conflictRetryDelayMs?: number;
+  adminHmacSecret?: string;
+  alertNotifier?: AlertNotifier;
   createAdCallback?: AppDependencies['createAdCallback'];
 }
 
@@ -53,6 +56,8 @@ export interface SeedLegacyStubInput {
 
 export interface MemoryServer {
   call: (request: unknown, openid?: string) => Promise<GameResponse>;
+  callAdmin: (request: unknown, openid?: string) => Promise<GameResponse>;
+  handleAdminHttp: (event: unknown, openid?: string) => Promise<AdminHttpResponse>;
   handleAdCallback: AdCallbackHandler;
   readTerrainFile: (fileId: string) => Promise<Uint8Array | null>;
   uploadCloudFile: (cloudPath: string, bytes: Uint8Array) => Promise<string>;
@@ -100,6 +105,8 @@ function createMemoryAppWithAdapters(
     now: () => number;
     pregenerate: boolean;
     conflictRetryDelayMs?: number;
+    adminHmacSecret?: string;
+    alertNotifier?: AlertNotifier;
     createAdCallback?: AppDependencies['createAdCallback'];
   },
 ) {
@@ -131,6 +138,9 @@ function createMemoryAppWithAdapters(
     mailRepository: createMemoryMailRepository(db),
     notifyQuotaRepository: createMemoryNotifyQuotaRepository(db),
     subscribeSender,
+    alertNotifier: options.alertNotifier,
+    getAdminHmacSecret:
+      options.adminHmacSecret !== undefined ? () => options.adminHmacSecret ?? '' : undefined,
     openidCipher: createMemoryOpenidCipher(),
     conflictRetryDelayMs: options.conflictRetryDelayMs,
     createAdCallback: options.createAdCallback,
@@ -150,6 +160,8 @@ export function createMemoryServer(options: MemoryServerOptions = {}): MemorySer
       now,
       pregenerate,
       conflictRetryDelayMs: options.conflictRetryDelayMs,
+      adminHmacSecret: options.adminHmacSecret,
+      alertNotifier: options.alertNotifier,
       createAdCallback: options.createAdCallback,
     });
   let requestCount = 0;
@@ -158,6 +170,17 @@ export function createMemoryServer(options: MemoryServerOptions = {}): MemorySer
     call(request, openid = LOCAL_OPENID) {
       requestCount += 1;
       return app.handle(request, { openid, requestId: `local-${String(requestCount)}` });
+    },
+    callAdmin(request, openid = '') {
+      requestCount += 1;
+      return app.handleAdmin(request, { openid, requestId: `local-admin-${String(requestCount)}` });
+    },
+    handleAdminHttp(event, openid = '') {
+      requestCount += 1;
+      return app.handleAdminHttp(event, {
+        openid,
+        requestId: `local-admin-http-${String(requestCount)}`,
+      });
     },
     handleAdCallback: (event) => app.handleAdCallback(event),
     readTerrainFile: (fileId) => terrainStorage.getTerrainFile(fileId),

@@ -1,3 +1,4 @@
+import { createCloudbaseAlertNotifier } from './adapters/cloudbase/alert-notifier';
 import { currentCallContext, type CloudCallContext } from './adapters/cloudbase/caller';
 import { createCloudbaseCityRepository } from './adapters/cloudbase/city-repository';
 import { createCloudbaseContentModerator } from './adapters/cloudbase/content-moderator';
@@ -21,6 +22,7 @@ import { createCloudbaseVerifiedStorage } from './adapters/cloudbase/verified-st
 import { createCloudbaseWorldRepository } from './adapters/cloudbase/world-repository';
 import { createGameApp } from './app';
 import { createAdCallbackHandler, isAdCallbackHttpEvent } from './handler/ad-callback';
+import { isAdminDirectEvent, isAdminHttpEvent } from './handler/admin-router';
 
 const DEFAULT_TICK_BUDGET_MS = 1_800;
 const DEFAULT_OPEN_REGION_BATCH_SIZE = 1;
@@ -61,6 +63,8 @@ const app = createGameApp({
   mailRepository: createCloudbaseMailRepository(),
   notifyQuotaRepository: createCloudbaseNotifyQuotaRepository(),
   subscribeSender: createCloudbaseWeChatSubscribeSender(),
+  alertNotifier: createCloudbaseAlertNotifier(),
+  getAdminHmacSecret: () => process.env.ADMIN_HMAC_SECRET ?? '',
   openidCipher: createCloudbaseOpenidCipher(),
   createAdCallback: (deps) => createAdCallbackHandler(deps),
 });
@@ -87,13 +91,19 @@ async function runTickSafely(requestId: string) {
   }
 }
 
-/** 云函数入口：无 openid 时分发定时触发器（tick）与 HTTP 激励广告回调，其余走客户端 RPC。 */
+/** 云函数入口：无 openid 时分发定时触发器（tick）、HMAC 管理通道与 HTTP 激励广告回调，其余走客户端 RPC。 */
 export const main = async (event: unknown, context: CloudContext) => {
   const requestId = context.request_id ?? 'unknown';
   const callContext = currentCallContext();
   if (callContext.openid.trim().length === 0) {
     if (isTimerTriggerEvent(event, callContext)) {
       return runTickSafely(requestId);
+    }
+    if (isAdminHttpEvent(event)) {
+      return app.handleAdminHttp(event, { openid: callContext.openid, requestId });
+    }
+    if (isAdminDirectEvent(event)) {
+      return app.handleAdmin(event, { openid: callContext.openid, requestId });
     }
     if (isAdCallbackHttpEvent(event)) {
       return app.handleAdCallback(event);

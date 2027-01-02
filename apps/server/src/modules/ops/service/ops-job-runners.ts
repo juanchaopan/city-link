@@ -27,7 +27,8 @@ export type DailyMaintenancePhase =
   | 'expired_records'
   | 'foreign_market'
   | 'cleanup'
-  | 'reconcile';
+  | 'reconcile'
+  | 'cost_monitor';
 
 export type DailyMaintenanceSubStage =
   | 'mail'
@@ -90,6 +91,7 @@ const VALID_DAILY_MAINT_PHASES = new Set<string>([
   'foreign_market',
   'cleanup',
   'reconcile',
+  'cost_monitor',
 ]);
 
 const VALID_DAILY_MAINT_SUBSTAGES = new Set<string>([
@@ -155,6 +157,7 @@ export interface JobRunnerContext {
   owner: string;
   budgetDeadlineMs: number;
   onJobError: (job: JobDoc, error: unknown) => Promise<void>;
+  onJobComplete?: (job: JobDoc) => Promise<void>;
 }
 
 /** 运行单次 `account_delete` 分段任务；未完时持久化阶段游标交由下次 tick 续跑。 */
@@ -177,6 +180,7 @@ export async function executeAccountDeleteJobStep(
     });
     if (outcome.completed) {
       await ctx.jobRepo.completeJob(job.id, ctx.owner, ctx.now());
+      if (ctx.onJobComplete) await ctx.onJobComplete(job);
       return true;
     }
     await ctx.jobRepo.rescheduleJob(job.id, ctx.owner, {
@@ -233,6 +237,7 @@ export async function executeDailyMaintenanceJobStep(
 
     if (completed) {
       await ctx.jobRepo.completeJob(job.id, ctx.owner, ctx.now());
+      if (ctx.onJobComplete) await ctx.onJobComplete(job);
       return true;
     }
     await ctx.jobRepo.rescheduleJob(job.id, ctx.owner, {

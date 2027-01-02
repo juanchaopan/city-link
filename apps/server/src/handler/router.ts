@@ -20,7 +20,7 @@ import {
 import type { CityService } from '../modules/city';
 import type { IdentityService, PlayerDoc } from '../modules/identity';
 import type { OpsService } from '../modules/ops';
-import { AppError, isAppError } from '../modules/shared';
+import { AppError, isAppError, utf8ByteLength } from '../modules/shared';
 import type { TradeService } from '../modules/trade';
 import type { WorldService } from '../modules/world';
 import { createSlidingWindowRateLimiter, type RateLimiter } from './rate-limiter';
@@ -50,24 +50,6 @@ function failure(code: ErrorCode, { requestId }: Caller, maintenanceUntil?: stri
 
 function success(data: unknown, { requestId }: Caller): GameResponse {
   return { ok: true, data, requestId };
-}
-
-function utf8ByteLength(str: string): number {
-  let bytes = 0;
-  for (let i = 0; i < str.length; i += 1) {
-    const code = str.charCodeAt(i);
-    if (code <= 0x7f) {
-      bytes += 1;
-    } else if (code <= 0x7ff) {
-      bytes += 2;
-    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
-      bytes += 4;
-      i += 1;
-    } else {
-      bytes += 3;
-    }
-  }
-  return bytes;
 }
 
 /** city.list 单次回包软上限（256 KB，远低于云函数 1 MB 硬上限且不超过 MAX_SYNC_RESPONSE_BYTES）。 */

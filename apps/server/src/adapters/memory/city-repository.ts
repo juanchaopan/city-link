@@ -22,6 +22,7 @@ import {
   type CitySummaryDoc,
   type CreateCityTxInput,
   type CreateCityTxResult,
+  type ListSyncAuditsInTimeRangeInput,
   type MailDoc,
   type RegisterCityVisitTxInput,
   type RegisterCityVisitTxResult,
@@ -30,6 +31,7 @@ import {
   type ResolveLineHeadMailSpec,
   type RunningPortRef,
   type StampCitySyncInput,
+  type SyncAuditCostRef,
   type SyncAuditDelta,
   type SystemBorderPairMutationTxInput,
   type SystemBorderPairMutationTxResult,
@@ -1133,6 +1135,39 @@ function countActiveCitiesWithForeignGatewayInMemory(
   return count;
 }
 
+function listSyncAuditsInTimeRangeInMemory(
+  db: MemoryDatabase,
+  input: ListSyncAuditsInTimeRangeInput,
+): SyncAuditCostRef[] {
+  const maxLimit = Math.max(1, Math.trunc(input.limit));
+  return Array.from(db.syncAudits.values())
+    .filter(
+      (doc) =>
+        doc.updated_at >= input.startMs &&
+        doc.updated_at < input.endMs &&
+        (input.afterId === undefined || doc.id > input.afterId),
+    )
+    .sort(compareByIdAsc)
+    .slice(0, maxLimit)
+    .map((doc) => ({ id: doc.id, city_id: doc.city_id, checks: doc.checks }));
+}
+
+function listOnlineRegionIdsInMemory(
+  db: MemoryDatabase,
+  regionIds: readonly string[],
+  nowMs: number,
+): string[] {
+  if (regionIds.length === 0) return [];
+  const targetSet = new Set(regionIds);
+  const online = new Set<string>();
+  for (const summary of db.citySummaries.values()) {
+    if (targetSet.has(summary.region_id) && !summary.ended && summary.online_until > nowMs) {
+      online.add(summary.region_id);
+    }
+  }
+  return Array.from(online);
+}
+
 function buildMemoryCitySettlementRepoMethods(
   db: MemoryDatabase,
 ): Pick<
@@ -1141,6 +1176,8 @@ function buildMemoryCitySettlementRepoMethods(
   | 'listBorderPairsByRegion'
   | 'incrementCityTollPending'
   | 'countActiveCitiesWithForeignGateway'
+  | 'listSyncAuditsInTimeRange'
+  | 'listOnlineRegionIds'
 > {
   return {
     listCitySummariesByRegion: (regionId) =>
@@ -1153,6 +1190,10 @@ function buildMemoryCitySettlementRepoMethods(
     },
     countActiveCitiesWithForeignGateway: (regionIds) =>
       Promise.resolve(countActiveCitiesWithForeignGatewayInMemory(db, regionIds)),
+    listSyncAuditsInTimeRange: (input) =>
+      Promise.resolve(listSyncAuditsInTimeRangeInMemory(db, input)),
+    listOnlineRegionIds: (regionIds, nowMs) =>
+      Promise.resolve(listOnlineRegionIdsInMemory(db, regionIds, nowMs)),
   };
 }
 

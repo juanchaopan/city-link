@@ -1,7 +1,9 @@
 import type {
   BeginAccountDeleteTxInput,
   BeginAccountDeleteTxResult,
+  HumanPlayerCostRef,
   IdentityRepository,
+  ListHumanPlayersOnlineInRangeInput,
   ListInactivePlayersInput,
   NewPlayerRecord,
   PlayerDoc,
@@ -236,6 +238,46 @@ async function listPlayersWithCityIdInCloudbase(
   return res.data.map(toPlayerDoc);
 }
 
+async function listHumanPlayersOnlineInRangeInCloudbase(
+  db: CloudbaseDatabase,
+  input: ListHumanPlayersOnlineInRangeInput,
+): Promise<HumanPlayerCostRef[]> {
+  const _ = db.command;
+  const maxLimit = Math.max(1, Math.min(CLOUDBASE_MAX_LIMIT, Math.trunc(input.limit)));
+  const where: Record<string, unknown> = {
+    kind: 'human',
+    last_online_at: _.and([_.gte(input.startMs), _.lt(input.endMs)]),
+  };
+  if (input.afterId !== undefined) where._id = _.gt(input.afterId);
+  const res = await db
+    .collection(PLAYER_COLLECTION)
+    .where(where)
+    .field({ _id: true, city_id: true })
+    .orderBy('_id', 'asc')
+    .limit(maxLimit)
+    .get<{ _id: string; city_id: string | null }>();
+  return res.data.map((doc) => ({ id: doc._id, city_id: doc.city_id ?? null }));
+}
+
+async function listHumanPlayersWithActiveCityInCloudbase(
+  db: CloudbaseDatabase,
+  limit: number,
+  afterId?: string,
+): Promise<HumanPlayerCostRef[]> {
+  const _ = db.command;
+  const maxLimit = Math.max(1, Math.min(CLOUDBASE_MAX_LIMIT, Math.trunc(limit)));
+  const where: Record<string, unknown> = { kind: 'human', city_id: _.neq(null) };
+  if (afterId !== undefined) where._id = _.gt(afterId);
+  const res = await db
+    .collection(PLAYER_COLLECTION)
+    .where(where)
+    .field({ _id: true, city_id: true })
+    .orderBy('_id', 'asc')
+    .limit(maxLimit)
+    .get<{ _id: string; city_id: string | null }>();
+  return res.data.map((doc) => ({ id: doc._id, city_id: doc.city_id ?? null }));
+}
+
 async function reconcilePlayerCityIdInCloudbase(
   db: CloudbaseDatabase,
   playerId: string,
@@ -258,6 +300,8 @@ function buildCloudbaseIdentityLifecycleMethods(): Pick<
   | 'deletePlayerById'
   | 'listInactivePlayers'
   | 'listPlayersWithCityId'
+  | 'listHumanPlayersOnlineInRange'
+  | 'listHumanPlayersWithActiveCity'
   | 'reconcilePlayerCityId'
 > {
   return {
@@ -285,6 +329,10 @@ function buildCloudbaseIdentityLifecycleMethods(): Pick<
     listInactivePlayers: (input) => listInactivePlayersInCloudbase(getDatabase(), input),
     listPlayersWithCityId: (limit, afterId) =>
       listPlayersWithCityIdInCloudbase(getDatabase(), limit, afterId),
+    listHumanPlayersOnlineInRange: (input) =>
+      listHumanPlayersOnlineInRangeInCloudbase(getDatabase(), input),
+    listHumanPlayersWithActiveCity: (limit, afterId) =>
+      listHumanPlayersWithActiveCityInCloudbase(getDatabase(), limit, afterId),
     reconcilePlayerCityId: (playerId, expectedCityId, nextCityId) =>
       reconcilePlayerCityIdInCloudbase(getDatabase(), playerId, expectedCityId, nextCityId),
   };

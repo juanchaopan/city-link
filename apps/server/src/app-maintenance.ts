@@ -35,6 +35,7 @@ const PHASE_ORDER: readonly DailyMaintenancePhase[] = [
   'foreign_market',
   'cleanup',
   'reconcile',
+  'cost_monitor',
 ];
 
 function paused(cursor: DailyMaintenanceCursor): DailyMaintenanceOutcome {
@@ -526,6 +527,17 @@ interface MaintenanceStageEntry {
   ) => Promise<DailyMaintenanceOutcome | null>;
 }
 
+async function runCostMonitorPhase(
+  deps: DailyMaintenanceOrchestratorDeps,
+  input: DailyMaintenanceInput,
+): Promise<DailyMaintenanceOutcome | null> {
+  if (deps.now() >= input.budgetDeadlineMs) {
+    return paused({ phase: 'cost_monitor' });
+  }
+  await deps.ops.runDailyCostMonitor({ nowMs: input.nowMs });
+  return null;
+}
+
 const MAINTENANCE_STAGE_TABLE: readonly MaintenanceStageEntry[] = [
   {
     minPhase: 'inactive_cities',
@@ -552,9 +564,14 @@ const MAINTENANCE_STAGE_TABLE: readonly MaintenanceStageEntry[] = [
     maxPhase: 'reconcile',
     run: (deps, input, c) => runReconcilePhase(deps, input.budgetDeadlineMs, c),
   },
+  {
+    minPhase: 'cost_monitor',
+    maxPhase: 'cost_monitor',
+    run: (deps, input) => runCostMonitorPhase(deps, input),
+  },
 ];
 
-/** 每日 04:00 维护全阶段分段编排：停城 → 清 180 天历史 → 清理过期记录 → 外国市场与结算清理 → 对账。 */
+/** 每日 04:00 维护全阶段分段编排：停城 → 清 180 天历史 → 清理过期记录 → 外国市场与结算清理 → 对账 → 每日成本保护。 */
 export async function runDailyMaintenanceJob(
   deps: DailyMaintenanceOrchestratorDeps,
   input: DailyMaintenanceInput,

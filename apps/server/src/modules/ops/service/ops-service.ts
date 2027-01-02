@@ -6,6 +6,12 @@ import type {
   MaintenanceStatus,
   NotifySubscribeResult,
   NotifyTemplate,
+  OpsAckAlertsResult,
+  OpsGetStatusResult,
+  OpsRetryJobResult,
+  OpsRunCostCheckResult,
+  OpsSetBudgetResult,
+  OpsSetFreeEnvResult,
   OpsSetSwitchResult,
   OpsSwitchesSnapshot,
   OpsSwitchKey,
@@ -22,6 +28,7 @@ import {
   type OpenidCipher,
 } from '../../shared';
 import type {
+  AlertNotifier,
   CreateMailResult,
   JobDoc,
   JobKind,
@@ -33,6 +40,32 @@ import type {
   ResolveMailFilterOptions,
   WeChatSubscribeSender,
 } from '../repository/ops-repository';
+import {
+  executeGetAdminStatus,
+  executeRetryFailedJob,
+  executeRunManualCostCheck,
+  runSettlementDelayCheck,
+  type OpsAdminDeps,
+  type OverdueRegionRef,
+  type OverdueRegionsAlertLoader,
+} from './ops-admin';
+import {
+  acknowledgeAlerts,
+  readAlertConfig,
+  resolveAlertById,
+  upsertAlert,
+  type OpsAlertsDeps,
+} from './ops-alerts';
+import {
+  evaluateDailyCostAndFreeEnv,
+  executeSetBudgetConfig,
+  executeSetFreeEnvConfig,
+  type DailyHumanCostMetrics,
+  type DailyHumanCostMetricsLoader,
+  type EvaluateDailyCostResult,
+  type SetBudgetInput,
+  type SetFreeEnvInput,
+} from './ops-cost-monitor';
 import {
   executeAccountDeleteJobStep,
   executeDailyMaintenanceJobStep,
@@ -61,6 +94,8 @@ export type {
   AccountDeleteJobInput,
   AccountDeleteJobOutcome,
   AccountDeletePhase,
+  DailyHumanCostMetrics,
+  DailyHumanCostMetricsLoader,
   DailyMaintenanceCursor,
   DailyMaintenanceInput,
   DailyMaintenanceOutcome,
@@ -69,6 +104,11 @@ export type {
   DailyMaintenanceTradeCursor,
   DailyMaintenanceTradeInput,
   DailyMaintenanceTradeOutcome,
+  EvaluateDailyCostResult,
+  OverdueRegionRef,
+  OverdueRegionsAlertLoader,
+  SetBudgetInput,
+  SetFreeEnvInput,
 };
 import {
   executeHourlyNotifications,
@@ -166,6 +206,7 @@ export interface TickHandlers {
   runCityEnd?: (cityId: string, endReason: string, budgetDeadlineMs?: number) => Promise<boolean>;
   runAccountDelete?: (input: AccountDeleteJobInput) => Promise<AccountDeleteJobOutcome>;
   loadHourlyNotificationWork?: (nowMs: number) => Promise<HourlyNotificationWork>;
+  loadOverdueRegionsForAlert?: OverdueRegionsAlertLoader;
 }
 
 export interface TickOptions {
@@ -196,10 +237,13 @@ export interface OpsServiceDependencies {
   mailRepository?: MailRepository;
   notifyQuotaRepository?: NotifyQuotaRepository;
   subscribeSender?: WeChatSubscribeSender;
+  alertNotifier?: AlertNotifier;
   openidCipher?: OpenidCipher;
   generateId?: IdGenerator;
   getPlayerMailVersion?: (cityId: string | null) => Promise<number>;
   bumpPlayerMailVersion?: (cityId: string | null) => Promise<number>;
+  loadDailyHumanCostMetrics?: DailyHumanCostMetricsLoader;
+  loadOverdueRegionsForAlert?: OverdueRegionsAlertLoader;
 }
 
 export interface OpsService {
@@ -224,6 +268,19 @@ export interface OpsService {
   getAdDisabledPurposes(): Promise<AdGrantPurpose[]>;
   getSwitchesSnapshot(): Promise<OpsSwitchesSnapshot>;
   setOpsSwitch(key: OpsSwitchKey, value: unknown): Promise<OpsSetSwitchResult>;
+  getAdminStatus(): Promise<OpsGetStatusResult>;
+  setBudgetConfig(input: SetBudgetInput): Promise<OpsSetBudgetResult>;
+  setFreeEnvConfig(input: SetFreeEnvInput): Promise<OpsSetFreeEnvResult>;
+  acknowledgeAlerts(input: {
+    alertIds?: readonly string[];
+    all?: true;
+  }): Promise<OpsAckAlertsResult>;
+  retryFailedJob(jobId: string): Promise<OpsRetryJobResult>;
+  runManualCostCheck(input?: {
+    beijingDate?: string;
+    force?: boolean;
+  }): Promise<OpsRunCostCheckResult>;
+  runDailyCostMonitor(input?: { nowMs?: number }): Promise<EvaluateDailyCostResult>;
   invalidateSwitchCache(): void;
   enqueueJob(kind: JobKind, key: string, payload?: Record<string, unknown>): Promise<JobDoc>;
   enqueueCityEndJob(cityId: string, endReason: string): Promise<JobDoc>;
@@ -263,6 +320,7 @@ interface TickContext {
   now: () => number;
   handlers: TickHandlers;
   enqueueJob: OpsService['enqueueJob'];
+  alertDeps: OpsAlertsDeps;
   owner: string;
   batchSize: number;
   budgetDeadlineMs: number;
@@ -303,6 +361,45 @@ function logJobFailure(
   );
 }
 
+async function maybeEmitJobFailureAlert(
+  alertDeps: OpsAlertsDeps,
+  job: JobDoc,
+  retries: number,
+  state: 'pending' | 'failed',
+): Promise<void> {
+  if (!alertDeps.switchRepository) return;
+  try {
+    const config = await readAlertConfig(alertDeps.switchRepository);
+    if (state !== 'failed' && retries < config.jobRetryWarnThreshold) return;
+    const severity = state === 'failed' ? 'critical' : 'warn';
+    const message =
+      state === 'failed'
+        ? `后台任务 ${job.id}（${job.kind}）重试 ${String(retries)} 次后失败，请排查后执行 ops.retryJob`
+        : `后台任务 ${job.id}（${job.kind}）已连续失败重试 ${String(retries)} 次`;
+    await upsertAlert(alertDeps, {
+      id: `job_failure:${job.id}`,
+      kind: 'job_failure',
+      severity,
+      message,
+      metrics: { jobId: job.id, kind: job.kind, key: job.key, retries, state },
+    });
+  } catch (alertErr) {
+    logTickStageError('job_failure_alert', alertErr);
+  }
+}
+
+async function resolveJobFailureAlertIfRetried(
+  alertDeps: OpsAlertsDeps,
+  job: JobDoc,
+): Promise<void> {
+  if (job.retries <= 0 || !alertDeps.switchRepository) return;
+  try {
+    await resolveAlertById(alertDeps, `job_failure:${job.id}`);
+  } catch (alertErr) {
+    logTickStageError('job_failure_alert_resolve', alertErr);
+  }
+}
+
 async function handleJobError(ctx: TickContext, job: JobDoc, error: unknown): Promise<void> {
   const retries = job.retries + 1;
   const state = retries >= MAX_JOB_RETRIES ? 'failed' : 'pending';
@@ -311,6 +408,7 @@ async function handleJobError(ctx: TickContext, job: JobDoc, error: unknown): Pr
     state === 'pending' ? nowMs + JOB_RETRY_BACKOFF_BASE_MS * 2 ** (retries - 1) : 0;
   logJobFailure(job, retries, state, error);
   await ctx.jobRepo.failJob(job.id, ctx.owner, { retries, state, leaseUntil, updatedAt: nowMs });
+  await maybeEmitJobFailureAlert(ctx.alertDeps, job, retries, state);
 }
 
 function parseCountrySeq(job: JobDoc): number {
@@ -327,6 +425,7 @@ async function runSingleMoveInJob(ctx: TickContext, job: JobDoc): Promise<boolea
   try {
     await ctx.handlers.runCityMoveIn(job.key);
     await ctx.jobRepo.completeJob(job.id, ctx.owner, ctx.now());
+    await resolveJobFailureAlertIfRetried(ctx.alertDeps, job);
     return true;
   } catch (error) {
     await handleJobError(ctx, job, error);
@@ -343,6 +442,7 @@ async function runSinglePrepareCountryJob(ctx: TickContext, job: JobDoc): Promis
       });
     }
     await ctx.jobRepo.completeJob(job.id, ctx.owner, ctx.now());
+    await resolveJobFailureAlertIfRetried(ctx.alertDeps, job);
   } catch (error) {
     await handleJobError(ctx, job, error);
   }
@@ -356,6 +456,7 @@ async function runSingleOpenRegionJob(
     const outcome = await ctx.handlers.runOpenRegionBatch(job.key, ctx.batchSize);
     if (outcome.completed) {
       await ctx.jobRepo.completeJob(job.id, ctx.owner, ctx.now());
+      await resolveJobFailureAlertIfRetried(ctx.alertDeps, job);
       return { generatedSlots: outcome.generatedCount, openedRegions: 1 };
     }
     await ctx.jobRepo.rescheduleJob(job.id, ctx.owner, {
@@ -382,6 +483,7 @@ async function runSingleCityEndJob(ctx: TickContext, job: JobDoc): Promise<boole
     const completed = await ctx.handlers.runCityEnd(job.key, endReason, ctx.budgetDeadlineMs);
     if (completed) {
       await ctx.jobRepo.completeJob(job.id, ctx.owner, ctx.now());
+      await resolveJobFailureAlertIfRetried(ctx.alertDeps, job);
       return true;
     }
     await ctx.jobRepo.rescheduleJob(job.id, ctx.owner, {
@@ -403,6 +505,7 @@ function toJobRunnerCtx(ctx: TickContext) {
     owner: ctx.owner,
     budgetDeadlineMs: ctx.budgetDeadlineMs,
     onJobError: (job: JobDoc, error: unknown) => handleJobError(ctx, job, error),
+    onJobComplete: (job: JobDoc) => resolveJobFailureAlertIfRetried(ctx.alertDeps, job),
   };
 }
 
@@ -704,8 +807,27 @@ interface RunTickInternalDeps {
   isSettlementEnabledAt: (nowMs: number) => Promise<boolean>;
   getSettlementCycleSecAt: (nowMs: number) => Promise<number>;
   notifyDeps: OpsNotifyDeps;
+  adminDeps: OpsAdminDeps;
   generateId: IdGenerator;
   enqueueJob: OpsService['enqueueJob'];
+}
+
+async function runSettlementDelayCheckStage(params: {
+  adminDeps: OpsAdminDeps;
+  handlers: TickHandlers;
+  now: () => number;
+  budgetDeadlineMs: number;
+}): Promise<void> {
+  const currentMs = params.now();
+  if (currentMs >= params.budgetDeadlineMs) return;
+  try {
+    await runSettlementDelayCheck(params.adminDeps, {
+      nowMs: currentMs,
+      loader: params.handlers.loadOverdueRegionsForAlert,
+    });
+  } catch (error) {
+    logTickStageError('settlement_delay_check', error);
+  }
 }
 
 async function runTickJobQueueStage(
@@ -733,6 +855,7 @@ async function runTickJobQueueStage(
       now: deps.now,
       handlers,
       enqueueJob: deps.enqueueJob,
+      alertDeps: deps.adminDeps,
       owner: deps.generateId(),
       batchSize: params.batchSize,
       budgetDeadlineMs: params.startMs + params.budgetMs,
@@ -743,16 +866,12 @@ async function runTickJobQueueStage(
   );
 }
 
-async function runTickWithDeps(
+async function runTickPreJobStages(
   deps: RunTickInternalDeps,
-  options: TickOptions,
   handlers: TickHandlers,
-): Promise<TickResult> {
-  const startMs = deps.now();
-  const budgetMs = Math.max(1, options.budgetMs ?? DEFAULT_TICK_BUDGET_MS);
-  const budgetDeadlineMs = startMs + budgetMs;
-  const batchSize = Math.max(1, options.openRegionBatchSize ?? DEFAULT_OPEN_REGION_BATCH_SIZE);
-
+  startMs: number,
+  budgetDeadlineMs: number,
+) {
   const processedDeadlines = await runBorderDeadlinesStage({
     switchRepository: deps.switchRepository,
     switchCache: deps.switchCache,
@@ -777,6 +896,20 @@ async function runTickWithDeps(
     now: deps.now,
     budgetDeadlineMs,
   });
+  return { processedDeadlines, settledRegions, aggregatedCountries, executedAdGrants };
+}
+
+async function runTickWithDeps(
+  deps: RunTickInternalDeps,
+  options: TickOptions,
+  handlers: TickHandlers,
+): Promise<TickResult> {
+  const startMs = deps.now();
+  const budgetMs = Math.max(1, options.budgetMs ?? DEFAULT_TICK_BUDGET_MS);
+  const budgetDeadlineMs = startMs + budgetMs;
+  const batchSize = Math.max(1, options.openRegionBatchSize ?? DEFAULT_OPEN_REGION_BATCH_SIZE);
+
+  const preJob = await runTickPreJobStages(deps, handlers, startMs, budgetDeadlineMs);
   await maybeEnqueueDailyMaintenance({
     handlers,
     jobRepository: deps.jobRepository,
@@ -790,13 +923,16 @@ async function runTickWithDeps(
     now: deps.now,
     budgetDeadlineMs,
   });
+  await runSettlementDelayCheckStage({
+    adminDeps: deps.adminDeps,
+    handlers,
+    now: deps.now,
+    budgetDeadlineMs,
+  });
 
   return {
     ...jobCounters,
-    processedDeadlines,
-    settledRegions,
-    aggregatedCountries,
-    executedAdGrants,
+    ...preJob,
     ...notifyCounters,
     elapsedMs: deps.now() - startMs,
   };
@@ -886,6 +1022,50 @@ function buildOpsMailAndQuotaMethods(
   };
 }
 
+function buildOpsAdminMethods(
+  adminDeps: OpsAdminDeps,
+): Pick<
+  OpsService,
+  | 'getAdminStatus'
+  | 'setBudgetConfig'
+  | 'setFreeEnvConfig'
+  | 'acknowledgeAlerts'
+  | 'retryFailedJob'
+  | 'runManualCostCheck'
+  | 'runDailyCostMonitor'
+> {
+  return {
+    getAdminStatus: () => executeGetAdminStatus(adminDeps),
+    setBudgetConfig: (input) => executeSetBudgetConfig(adminDeps, input),
+    setFreeEnvConfig: (input) => executeSetFreeEnvConfig(adminDeps, input),
+    acknowledgeAlerts: (input) => acknowledgeAlerts(adminDeps, input),
+    retryFailedJob: (jobId) => executeRetryFailedJob(adminDeps, jobId),
+    runManualCostCheck: (input) => executeRunManualCostCheck(adminDeps, input),
+    runDailyCostMonitor: (input) => evaluateDailyCostAndFreeEnv(adminDeps, input),
+  };
+}
+
+function buildAdminDeps(
+  deps: OpsServiceDependencies,
+  switchReaders: ReturnType<typeof buildSwitchReaders>,
+): OpsAdminDeps {
+  return {
+    switchRepository: deps.switchRepository,
+    alertNotifier: deps.alertNotifier,
+    now: deps.now,
+    jobRepository: deps.jobRepository,
+    getSyncIntervalSec: switchReaders.getSyncIntervalSec,
+    getSettlementCycleSec: switchReaders.getSettlementCycleSec,
+    isSettlementEnabledAt: switchReaders.isSettlementEnabledAt,
+    getSettlementCycleSecAt: switchReaders.getSettlementCycleSecAt,
+    getSwitchesSnapshot: switchReaders.getSwitchesSnapshot,
+    setOpsSwitch: switchReaders.setOpsSwitch,
+    loadDailyHumanCostMetrics: deps.loadDailyHumanCostMetrics,
+    loadOverdueRegionsForAlert: deps.loadOverdueRegionsForAlert,
+    lastSettlementCheckInstanceRef: { value: null },
+  };
+}
+
 /** 运营模块服务：时间探测、配置版本校验、带 60 秒实例缓存的开关与定时任务接力。 */
 export function createOpsService(deps: OpsServiceDependencies): OpsService {
   const { now, jobRepository, switchRepository, mailRepository } = deps;
@@ -908,7 +1088,21 @@ export function createOpsService(deps: OpsServiceDependencies): OpsService {
     bumpPlayerMailVersion: mailDeps.bumpPlayerMailVersion,
     now,
   };
+  const adminDeps = buildAdminDeps(deps, switchReaders);
   const jobMethods = buildOpsJobMethods(jobRepository, now);
+  const tickDeps: RunTickInternalDeps = {
+    now,
+    jobRepository,
+    switchRepository,
+    switchCache,
+    lastEnqueuedDailyMaintDate,
+    isSettlementEnabledAt: switchReaders.isSettlementEnabledAt,
+    getSettlementCycleSecAt: switchReaders.getSettlementCycleSecAt,
+    notifyDeps,
+    adminDeps,
+    generateId,
+    enqueueJob: jobMethods.enqueueJob,
+  };
 
   return {
     ping: () => ({ serverTime: now() }),
@@ -919,24 +1113,9 @@ export function createOpsService(deps: OpsServiceDependencies): OpsService {
       }
     },
     ...switchReaders,
+    ...buildOpsAdminMethods(adminDeps),
     ...jobMethods,
-    runTick: (options, handlers) =>
-      runTickWithDeps(
-        {
-          now,
-          jobRepository,
-          switchRepository,
-          switchCache,
-          lastEnqueuedDailyMaintDate,
-          isSettlementEnabledAt: switchReaders.isSettlementEnabledAt,
-          getSettlementCycleSecAt: switchReaders.getSettlementCycleSecAt,
-          notifyDeps,
-          generateId,
-          enqueueJob: jobMethods.enqueueJob,
-        },
-        options,
-        handlers,
-      ),
+    runTick: (options, handlers) => runTickWithDeps(tickDeps, options, handlers),
     ...buildOpsMailAndQuotaMethods(deps, mailDeps, notifyDeps),
   };
 }

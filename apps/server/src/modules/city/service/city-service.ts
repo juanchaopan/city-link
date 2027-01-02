@@ -44,6 +44,8 @@ import type {
   CityDoc,
   CityRepository,
   CitySummaryDoc,
+  ListSyncAuditsInTimeRangeInput,
+  SyncAuditCostRef,
   VerifiedDataStorage,
 } from '../repository/city-repository';
 import { buildActiveCityBootstrap, buildCreateCityTxInput } from './city-bootstrap';
@@ -202,6 +204,8 @@ export interface CityService {
   listBorderPairsByRegion(regionId: string): Promise<BorderPairDoc[]>;
   incrementCityTollPending(cityId: string, deltaAmount: number, gameDate: number): Promise<void>;
   countActiveCitiesWithForeignGateway(regionIds: readonly string[]): Promise<number>;
+  listSyncAuditsInTimeRange(input: ListSyncAuditsInTimeRangeInput): Promise<SyncAuditCostRef[]>;
+  listOnlineRegionIds(regionIds: readonly string[], nowMs: number): Promise<string[]>;
   getCityAdInfo(cityId: string): Promise<TradeAdCityInfo | null>;
   hasActiveConstruction(cityId: string, constructionId: number): Promise<boolean>;
 }
@@ -1234,6 +1238,9 @@ export function createCityService(deps: CityServiceDependencies): CityService {
       deps.repository.incrementCityTollPending(cityId, deltaAmount, gameDate),
     countActiveCitiesWithForeignGateway: (regionIds) =>
       deps.repository.countActiveCitiesWithForeignGateway(regionIds),
+    listSyncAuditsInTimeRange: (input) => deps.repository.listSyncAuditsInTimeRange(input),
+    listOnlineRegionIds: (regionIds, nowMs) =>
+      deps.repository.listOnlineRegionIds(regionIds, nowMs),
     getCityAdInfo: (cityId) => resolveCityAdInfo(deps, cityId),
     hasActiveConstruction: (cityId, constructionId) =>
       checkActiveConstructionForAd(deps.repository, cityId, constructionId),

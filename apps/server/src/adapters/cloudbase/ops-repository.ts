@@ -24,6 +24,7 @@ import {
   normalizeMailCategory,
   normalizeMailKind,
 } from '../../modules/shared';
+import { summarizeJobDocs } from '../ops-job-summary-shared';
 import { cloud } from './cloud';
 import {
   CLOUDBASE_MAX_LIMIT,
@@ -162,6 +163,53 @@ async function acquireJobInCloudbase(
   return null;
 }
 
+async function getJobSummaryInCloudbase() {
+  const db = getDatabase();
+  const res = await db
+    .collection('job_queue')
+    .where({ state: db.command.in(['pending', 'running', 'failed']) })
+    .field({
+      _id: true,
+      kind: true,
+      key: true,
+      state: true,
+      retries: true,
+      step: true,
+      updated_at: true,
+    })
+    .orderBy('updated_at', 'desc')
+    .limit(CLOUDBASE_MAX_LIMIT)
+    .get<StoredDoc<JobDoc>>();
+  return summarizeJobDocs(res.data.map(fromStoredDoc));
+}
+
+async function retryFailedJobInCloudbase(
+  jobId: string,
+  nowMs: number,
+): Promise<'retried' | 'not_found' | 'not_failed'> {
+  const db = getDatabase();
+  return runWithTxRetries(() =>
+    db.runTransaction(async (tx) => {
+      const current = await getDocOrNull<StoredDoc<JobDoc>>(tx.collection('job_queue').doc(jobId));
+      if (!current) return 'not_found' as const;
+      if (current.state !== 'failed') return 'not_failed' as const;
+      await tx
+        .collection('job_queue')
+        .doc(jobId)
+        .update({
+          data: {
+            state: 'pending',
+            retries: 0,
+            lease_until: 0,
+            owner: null,
+            updated_at: nowMs,
+          },
+        });
+      return 'retried' as const;
+    }),
+  );
+}
+
 /** 微信云数据库版 job_queue 仓储。 */
 export function createCloudbaseJobQueueRepository(): JobQueueRepository {
   return {
@@ -208,6 +256,8 @@ export function createCloudbaseJobQueueRepository(): JobQueueRepository {
           },
         });
     },
+    getJobSummary: getJobSummaryInCloudbase,
+    retryFailedJob: retryFailedJobInCloudbase,
   };
 }
 
