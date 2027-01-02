@@ -788,8 +788,8 @@ export async function evaluateDailyCostAndFreeEnv(
   const nowMs = options.nowMs ?? deps.now();
   const todayDate = formatBeijingDate(nowMs);
   const targetDate = options.beijingDate ?? previousBeijingDate(nowMs);
-  if (targetDate > todayDate) {
-    throw new AppError('BAD_REQUEST', '估算日期不能晚于当前北京时间日期');
+  if (targetDate >= todayDate) {
+    throw new AppError('BAD_REQUEST', '仅支持估算已完结的北京时间自然日');
   }
 
   const calendarMonth = todayDate.slice(0, 7);

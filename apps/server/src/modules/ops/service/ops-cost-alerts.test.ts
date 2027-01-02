@@ -623,7 +623,7 @@ describe('运营成本估算、预算保护、免费环境与告警监控', () =
     errorSpy.mockRestore();
   });
 
-  it('runCostCheck 拒绝未来日期，且回溯过去月份或旧日期不倒退 lastEvaluatedDate、不重新锁回维护者手动解锁的 new_player_paused', async () => {
+  it('runCostCheck 拒绝当日与未来日期，且回溯过去月份或旧日期不倒退 lastEvaluatedDate、不重新锁回维护者手动解锁的 new_player_paused', async () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     const db = createMemoryDatabase();
@@ -642,10 +642,14 @@ describe('运营成本估算、预算保护、免费环境与告警监控', () =
         }),
     });
 
-    // 1. 未来日期 -> BAD_REQUEST
+    // 1. 当日（未完结）与未来日期 -> BAD_REQUEST，且不推进 lastEvaluatedDate
+    await expect(ops.runManualCostCheck({ beijingDate: '2027-01-15' })).rejects.toMatchObject({
+      code: 'BAD_REQUEST',
+    });
     await expect(ops.runManualCostCheck({ beijingDate: '2027-01-16' })).rejects.toMatchObject({
       code: 'BAD_REQUEST',
     });
+    expect((await ops.getAdminStatus()).cost.lastEvaluatedDate).toBeNull();
 
     // 2. 正常评估 2027-01-14 触发自动停新，随后维护者手动解锁 new_player_paused = false
     const jan14 = await ops.runDailyCostMonitor();
@@ -653,6 +657,14 @@ describe('运营成本估算、预算保护、免费环境与告警监控', () =
     expect(await ops.isNewPlayerPaused()).toBe(true);
     await ops.setOpsSwitch('new_player_paused', false);
     expect(await ops.isNewPlayerPaused()).toBe(false);
+
+    // 2b. 再次强制请求当日日期仍被拒绝，且 lastEvaluatedDate 保持 2027-01-14
+    await expect(
+      ops.runManualCostCheck({ beijingDate: '2027-01-15', force: true }),
+    ).rejects.toMatchObject({
+      code: 'BAD_REQUEST',
+    });
+    expect((await ops.getAdminStatus()).cost.lastEvaluatedDate).toBe('2027-01-14');
 
     // 3. 回溯估算上月 2026-12-31（无论是否 force）-> lastEvaluatedDate 保持 2027-01-14 且不重新锁回停新
     const dec31 = await ops.runManualCostCheck({ beijingDate: '2026-12-31', force: true });

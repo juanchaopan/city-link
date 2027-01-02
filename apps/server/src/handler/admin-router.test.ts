@@ -232,7 +232,19 @@ describe('无 openid HMAC 管理通道与鉴权路由', () => {
       expect(JSON.parse(res.body)).toMatchObject({ ok: false, code: 'BAD_REQUEST' });
     }
 
-    // 6. ops.runCostCheck 传入晚于当前北京时间的未来日期 -> BAD_REQUEST
+    // 6. ops.runCostCheck 传入当日（未完结）或未来北京时间日期 -> BAD_REQUEST，且不推进 lastEvaluatedDate
+    const todayCheck = await server.callAdmin(
+      signAdminRequest(
+        {
+          action: 'ops.runCostCheck',
+          protocolVersion: PROTOCOL_VERSION,
+          beijingDate: '2027-01-15',
+        },
+        { secret: SECRET, timestamp: nowMs, nonce: 'nonce_today_001' },
+      ),
+    );
+    expect(todayCheck).toMatchObject({ ok: false, code: 'BAD_REQUEST' });
+
     const futureCheck = await server.callAdmin(
       signAdminRequest(
         {
@@ -244,6 +256,7 @@ describe('无 openid HMAC 管理通道与鉴权路由', () => {
       ),
     );
     expect(futureCheck).toMatchObject({ ok: false, code: 'BAD_REQUEST' });
+    expect((await server.app.ops.getAdminStatus()).cost.lastEvaluatedDate).toBeNull();
 
     infoSpy.mockRestore();
     warnSpy.mockRestore();
