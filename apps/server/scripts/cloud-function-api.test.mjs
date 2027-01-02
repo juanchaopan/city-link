@@ -130,6 +130,7 @@ describe('miniprogram-ci 里用到的接口', () => {
       scfGetFunctionInfo: cloudApi.scfGetFunctionInfo,
       scfCreateFunction: cloudApi.scfCreateFunction,
       scfBatchCreateTrigger: cloudApi.scfBatchCreateTrigger,
+      scfInvokeFunction: cloudApi.scfInvokeFunction,
     };
 
     for (const [name, value] of Object.entries(used)) {
@@ -276,6 +277,115 @@ describe('修改云函数', () => {
     expect(JSON.parse(input.Triggers)).toEqual([
       { TriggerName: 'tick', Type: 'timer', TriggerDesc: '0 * * * * * *' },
     ]);
+  });
+});
+
+describe('调用云函数', () => {
+  it('同步直调云函数并解析 RetMsg 中的 JSON 响应', async () => {
+    const payload = { protocolVersion: 17, action: 'ops.getStatus' };
+    const expected = { ok: true, data: { serverTime: 1_700_000_000_000 }, requestId: 'req-1' };
+    const { request, calls } = createFakeRequest({
+      Invoke: {
+        Result: {
+          FunctionRequestId: 'fn-req-1',
+          InvokeResult: 0,
+          RetMsg: JSON.stringify(expected),
+          ErrMsg: '',
+        },
+      },
+    });
+    const api = await createCloudFunctionApi({ request, env: ENV, functionName: 'game' });
+
+    const actual = await api.invokeFunction(payload);
+
+    expect(actual).toEqual(expected);
+    expect(calls.at(-1)).toMatchObject({
+      action: 'Invoke',
+      region: 'ap-shanghai',
+      input: {
+        Namespace: ENV,
+        FunctionName: 'game',
+        InvocationType: 'RequestResponse',
+        ClientContext: JSON.stringify(payload),
+      },
+    });
+  });
+
+  it('云函数返回非零 InvokeResult 时报错', async () => {
+    const { request } = createFakeRequest({
+      Invoke: {
+        Result: {
+          FunctionRequestId: 'fn-req-2',
+          InvokeResult: 1,
+          RetMsg: '',
+          ErrMsg: `boom ${SECRET}`,
+        },
+      },
+    });
+    const api = await createCloudFunctionApi({ request, env: ENV, functionName: 'game' });
+
+    const error = await api.invokeFunction({ action: 'ops.getStatus' }).catch((reason) => reason);
+
+    expect(error).toBeInstanceOf(Error);
+    expect(error.message).toContain('InvokeResult=1');
+    expect(error.message).not.toContain(SECRET);
+  });
+
+  it('响应缺少 RetMsg 或 RetMsg 不是合法 JSON 时报错且不泄露原文', async () => {
+    const { request: missingReq } = createFakeRequest({
+      Invoke: { Result: { FunctionRequestId: 'fn-req-3', InvokeResult: 0 } },
+    });
+    const missingApi = await createCloudFunctionApi({
+      request: missingReq,
+      env: ENV,
+      functionName: 'game',
+    });
+    await expect(missingApi.invokeFunction({ action: 'ops.getStatus' })).rejects.toThrow('RetMsg');
+
+    const { request: badJsonReq } = createFakeRequest({
+      Invoke: {
+        Result: { FunctionRequestId: 'fn-req-4', InvokeResult: 0, RetMsg: `not-json-${SECRET}` },
+      },
+    });
+    const badJsonApi = await createCloudFunctionApi({
+      request: badJsonReq,
+      env: ENV,
+      functionName: 'game',
+    });
+    const error = await badJsonApi
+      .invokeFunction({ action: 'ops.getStatus' })
+      .catch((reason) => reason);
+
+    expect(error).toBeInstanceOf(Error);
+    expect(error.message).toContain('RetMsg');
+    expect(error.message).not.toContain(SECRET);
+  });
+
+  it('外层响应结构不对时拦截且不泄露敏感内容', async () => {
+    const { request } = createFakeRequest();
+    const api = await createCloudFunctionApi({
+      request: (input) =>
+        input.identity.action === 'Invoke' ? Promise.resolve(SECRET) : request(input),
+      env: ENV,
+      functionName: 'game',
+    });
+
+    const error = await api.invokeFunction({ action: 'ops.getStatus' }).catch((reason) => reason);
+
+    expect(error).toBeInstanceOf(Error);
+    expect(error.message).toContain('Invoke');
+    expect(error.message).not.toContain(SECRET);
+  });
+
+  it('腾讯云返回错误时保留错误码', async () => {
+    const { request } = createFakeRequest({
+      Invoke: { Error: { Code: 'ResourceNotFound.Function', Message: 'not found' } },
+    });
+    const api = await createCloudFunctionApi({ request, env: ENV, functionName: 'game' });
+
+    await expect(api.invokeFunction({ action: 'ops.getStatus' })).rejects.toMatchObject({
+      code: 'ResourceNotFound.Function',
+    });
   });
 });
 
