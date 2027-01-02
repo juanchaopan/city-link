@@ -286,15 +286,48 @@ describe('运营服务', () => {
     });
     expect(db.jobs.get('daily_maint_20261227')?.state).toBe('done');
 
-    // settlement_enabled=false 时跳过 runRegionSettlementsTick
+    // settlement_enabled=false 时同时跳过 runRegionSettlementsTick 与 runNationalAggregationTick
     order.length = 0;
     await switchRepo.setSwitch('settlement_enabled', false, nowMs);
     ops.invalidateSwitchCache();
     nowMs += 60_000;
     const res2 = await ops.runTick({ budgetMs: 5_000 }, handlers);
-    expect(order).toEqual(['border', 'national']);
+    expect(order).toEqual(['border']);
     expect(res2.settledRegions).toBe(0);
+    expect(res2.aggregatedCountries).toBe(0);
     expect(res2.executedDailyMaintenance).toBe(0);
+  });
+
+  it('settlement_enabled=false 时 tick 同时跳过地区结算与国家汇总（0 次调用）', async () => {
+    const db = createMemoryDatabase();
+    const switchRepo = createMemoryOpsSwitchRepository(db);
+    const nowMs = Date.UTC(2027, 0, 5, 10, 0, 0);
+    await switchRepo.setSwitch('settlement_enabled', false, nowMs);
+    const ops = createOpsService({ now: () => nowMs, switchRepository: switchRepo });
+
+    const settleSpy = vi.fn(() =>
+      Promise.resolve({ settledRegions: 3, skippedRegions: 0, copiedRegions: 0 }),
+    );
+    const nationalSpy = vi.fn(() => Promise.resolve({ aggregatedCountries: 2 }));
+    const res = await ops.runTick(
+      { budgetMs: 5_000 },
+      {
+        ensureInitialCountry: () =>
+          Promise.resolve({ firstRegionId: 'c_1_1', needsOpenRegion: false }),
+        runCityMoveIn: () => Promise.resolve(),
+        runPrepareCountry: () =>
+          Promise.resolve({ firstRegionId: 'c_2_1', needsOpenRegion: false }),
+        runOpenRegionBatch: () =>
+          Promise.resolve({ completed: true, generatedCount: 0, remainingCount: 0 }),
+        runRegionSettlementsTick: settleSpy,
+        runNationalAggregationTick: nationalSpy,
+      },
+    );
+
+    expect(settleSpy).not.toHaveBeenCalled();
+    expect(nationalSpy).not.toHaveBeenCalled();
+    expect(res.settledRegions).toBe(0);
+    expect(res.aggregatedCountries).toBe(0);
   });
 
   it('C10/C12/C13: 每日维护分段续跑不消耗 retries、预算耗尽直接短路结算/汇总、单阶段抛错不阻断后续阶段', async () => {

@@ -912,4 +912,77 @@ describe('运营成本估算、预算保护、免费环境与告警监控', () =
       activeRegions: expectedMetrics.activeRegions,
     });
   });
+
+  it('月初首日（02-01 04:05 CST）评估上月尾日（01-31）超限时仅记录快照并平滑结转到新月，不误触发 new_player_paused 或瞬态旧月成本告警', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const notified: OpsAlertItem[] = [];
+    const db = createMemoryDatabase();
+    const switchRepo = createMemoryOpsSwitchRepository(db);
+    // 1. 2027-01-31 04:05 CST（评估 2027-01-30）：单日费用 9,600 分（48,000 DAU -> dauFen=8160, cdnFen=1440）
+    let nowMs = Date.UTC(2027, 0, 30, 20, 5, 0);
+    let currentDau = 48_000;
+    const ops = createOpsService({
+      now: () => nowMs,
+      switchRepository: switchRepo,
+      alertNotifier: {
+        notify: (alert) => {
+          notified.push(alert);
+          return Promise.resolve();
+        },
+      },
+      loadDailyHumanCostMetrics: () =>
+        Promise.resolve({
+          humanDau: currentDau,
+          humanActiveCities: 0,
+          humanSyncCount: 1, // 显式非 0 避免按 DAU 推算同步费，精确控制费用
+          activeRegions: 0,
+        }),
+    });
+
+    const jan30Run = await ops.runDailyCostMonitor();
+    expect(jan30Run.snapshot?.beijingDate).toBe('2027-01-30');
+    expect(jan30Run.cost.month).toBe('2027-01');
+    expect(jan30Run.cost.monthToDateFen).toBe(9_601);
+    expect(await ops.isNewPlayerPaused()).toBe(false);
+    notified.length = 0;
+
+    // 2. 2027-02-01 04:05 CST（默认评估 2027-01-31）：单日费用 >= 500 分（3,000 DAU -> 601 分），累加若留在 1 月会超过 10,000 分
+    nowMs = Date.UTC(2027, 0, 31, 20, 5, 0);
+    currentDau = 3_000;
+    const feb1Run = await ops.runDailyCostMonitor();
+
+    // 2027-01-31 快照已记录
+    expect(feb1Run.evaluated).toBe(true);
+    expect(feb1Run.snapshot).toMatchObject({
+      beijingDate: '2027-01-31',
+      humanDau: 3_000,
+    });
+    expect(feb1Run.snapshot?.dailyTotalFen).toBeGreaterThanOrEqual(500);
+
+    // 预算与监控状态平滑结转到 2027-02 且月累计归零
+    expect(feb1Run.budget.currentMonth).toBe('2027-02');
+    expect(feb1Run.cost.month).toBe('2027-02');
+    expect(feb1Run.cost.monthToDateFen).toBe(0);
+    expect(feb1Run.cost.daysEvaluated).toBe(0);
+    expect(feb1Run.cost.lastEvaluatedDate).toBe('2027-01-31');
+
+    // new_player_paused 保持 false，未被旧月尾日锁死新月
+    expect(await ops.isNewPlayerPaused()).toBe(false);
+
+    // 不返回、不推送任何 2027-01 的 cost_limit_exceeded / cost_near_limit 告警
+    const badAlertIds = new Set(['cost_limit_exceeded:2027-01', 'cost_near_limit:2027-01']);
+    expect(feb1Run.triggeredAlerts.some((a) => badAlertIds.has(a.id))).toBe(false);
+    expect(notified.some((a) => badAlertIds.has(a.id))).toBe(false);
+
+    // 未录入 1 月广告收入时正确发出 ad_revenue_missing:2027-01，且旧月 cost_near_limit:2027-01 已清除
+    expect(feb1Run.triggeredAlerts.some((a) => a.id === 'ad_revenue_missing:2027-01')).toBe(true);
+    expect(notified.some((a) => a.id === 'ad_revenue_missing:2027-01')).toBe(true);
+    const status = await ops.getAdminStatus();
+    expect(status.activeAlerts.some((a) => badAlertIds.has(a.id))).toBe(false);
+    expect(status.activeAlerts.some((a) => a.id === 'ad_revenue_missing:2027-01')).toBe(true);
+
+    warnSpy.mockRestore();
+    errorSpy.mockRestore();
+  });
 });

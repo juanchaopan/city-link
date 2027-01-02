@@ -703,32 +703,60 @@ export async function evaluateFreeEnvExpiry(
   return freeEnv;
 }
 
+function shouldApplyCostThresholds(params: {
+  targetMonth: string;
+  calendarMonth: string;
+  stateMonth: string;
+  snapshotDate: string;
+  previousLastEvaluatedDate: string | null;
+  force: boolean;
+}): boolean {
+  if (params.targetMonth !== params.calendarMonth || params.targetMonth !== params.stateMonth) {
+    return false;
+  }
+  return (
+    params.force ||
+    params.previousLastEvaluatedDate === null ||
+    params.snapshotDate >= params.previousLastEvaluatedDate
+  );
+}
+
+interface SingleDayCostEvaluationParams {
+  budget: OpsBudgetConfig;
+  targetDate: string;
+  calendarMonth: string;
+  force: boolean;
+  nowMs: number;
+  triggeredAlerts: OpsAlertItem[];
+  precomputedMetrics?: DailyHumanCostMetrics;
+}
+
+const ZERO_HUMAN_COST_METRICS: DailyHumanCostMetrics = {
+  humanDau: 0,
+  humanActiveCities: 0,
+  humanSyncCount: 0,
+  activeRegions: 0,
+};
+
+function resolveDailyMetrics(
+  deps: OpsCostMonitorDeps,
+  targetDate: string,
+  precomputedMetrics?: DailyHumanCostMetrics,
+): Promise<DailyHumanCostMetrics> {
+  if (precomputedMetrics) return Promise.resolve(precomputedMetrics);
+  if (!deps.loadDailyHumanCostMetrics) return Promise.resolve(ZERO_HUMAN_COST_METRICS);
+  const { dayStartMs, dayEndMs } = beijingDateRangeMs(targetDate);
+  return deps.loadDailyHumanCostMetrics({ beijingDate: targetDate, dayStartMs, dayEndMs });
+}
+
 async function runSingleDayCostEvaluation(
   deps: OpsCostMonitorDeps,
-  params: {
-    budget: OpsBudgetConfig;
-    targetDate: string;
-    force: boolean;
-    nowMs: number;
-    triggeredAlerts: OpsAlertItem[];
-    precomputedMetrics?: DailyHumanCostMetrics;
-  },
+  params: SingleDayCostEvaluationParams,
 ): Promise<{ snapshot: OpsDailyCostSnapshot; state: CostMonitorStateDoc }> {
-  const { dayStartMs, dayEndMs } = beijingDateRangeMs(params.targetDate);
-  const metricsPromise = params.precomputedMetrics
-    ? Promise.resolve(params.precomputedMetrics)
-    : deps.loadDailyHumanCostMetrics
-      ? deps.loadDailyHumanCostMetrics({ beijingDate: params.targetDate, dayStartMs, dayEndMs })
-      : Promise.resolve({
-          humanDau: 0,
-          humanActiveCities: 0,
-          humanSyncCount: 0,
-          activeRegions: 0,
-        });
   const [syncIntervalSec, settlementCycleSec, metrics] = await Promise.all([
     deps.getSyncIntervalSec(),
     deps.getSettlementCycleSec(),
-    metricsPromise,
+    resolveDailyMetrics(deps, params.targetDate, params.precomputedMetrics),
   ]);
   const snapshot = computeDailyCostSnapshot({
     beijingDate: params.targetDate,
@@ -751,12 +779,14 @@ async function runSingleDayCostEvaluation(
       };
     },
   );
-  const targetMonth = params.targetDate.slice(0, 7);
-  const shouldApplyThresholds =
-    targetMonth === updatedState.month &&
-    (params.force ||
-      previousLastEvaluatedDate === null ||
-      snapshot.beijingDate >= previousLastEvaluatedDate);
+  const shouldApplyThresholds = shouldApplyCostThresholds({
+    targetMonth: params.targetDate.slice(0, 7),
+    calendarMonth: params.calendarMonth,
+    stateMonth: updatedState.month,
+    snapshotDate: snapshot.beijingDate,
+    previousLastEvaluatedDate,
+    force: params.force,
+  });
   const finalState = shouldApplyThresholds
     ? await applyCostThresholds(deps, params.budget, updatedState, params.triggeredAlerts)
     : updatedState;
@@ -808,6 +838,7 @@ export async function evaluateDailyCostAndFreeEnv(
     const evalOut = await runSingleDayCostEvaluation(deps, {
       budget: current.budget,
       targetDate,
+      calendarMonth,
       force: options.force === true,
       nowMs,
       triggeredAlerts,

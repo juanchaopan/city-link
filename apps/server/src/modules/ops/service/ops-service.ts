@@ -736,6 +736,7 @@ async function runRegionSettlementsStage(params: {
 
 async function runNationalAggregationStage(params: {
   handlers: TickHandlers;
+  isSettlementEnabledAt: (nowMs: number) => Promise<boolean>;
   now: () => number;
   budgetDeadlineMs: number;
 }): Promise<number> {
@@ -744,6 +745,8 @@ async function runNationalAggregationStage(params: {
     return 0;
   }
   try {
+    const settlementEnabled = await params.isSettlementEnabledAt(currentMs);
+    if (!settlementEnabled) return 0;
     const outcome = await params.handlers.runNationalAggregationTick({
       nowMs: currentMs,
       budgetDeadlineMs: params.budgetDeadlineMs,
@@ -891,6 +894,7 @@ async function runTickPreJobStages(
   });
   const aggregatedCountries = await runNationalAggregationStage({
     handlers,
+    isSettlementEnabledAt: deps.isSettlementEnabledAt,
     now: deps.now,
     budgetDeadlineMs,
   });
