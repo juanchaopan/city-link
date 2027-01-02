@@ -155,6 +155,26 @@ describe('云开发 identity 仓储', () => {
     expect(queries).toEqual([{ _id: { $in: ['player-a', 'player-b', 'missing'] } }]);
   });
 
+  it('findPlayersByIds 超过 100 个 ID 时按 100 条分片查询且不截断结果', async () => {
+    const repo = createCloudbaseIdentityRepository();
+    const ids: string[] = [];
+    for (let i = 0; i < 205; i += 1) {
+      const id = `player_chunk_${String(i).padStart(3, '0')}`;
+      ids.push(id);
+      fake.table('player').set(id, { ...makeSamplePlayer(id), _id: id });
+    }
+
+    const batchSizes: number[] = [];
+    fake.onCall = ({ where }) => {
+      const inList = (where?._id as { $in?: unknown[] } | undefined)?.$in;
+      if (Array.isArray(inList)) batchSizes.push(inList.length);
+    };
+
+    const found = await repo.findPlayersByIds([...ids, ids[0] ?? '']);
+    expect(found).toHaveLength(205);
+    expect(batchSizes).toEqual([100, 100, 5]);
+  });
+
   it('findPlayerById 与 findPlayerByOpenidHash 兼容缺失 levels_rewarded 与 guide_connect_done 的旧文档', async () => {
     const repo = createCloudbaseIdentityRepository();
     const legacy = makeSamplePlayer('player-legacy');
@@ -327,5 +347,44 @@ describe('云开发 identity 仓储', () => {
     });
     expect(fake.table('player').get('p_restricted')?.status).toBe('restricted');
     expect(fake.table('job_queue').has('account_delete_p_restricted')).toBe(false);
+  });
+
+  it('listHumanPlayersOnlineInRange 与 listHumanPlayersWithActiveCity 严格过滤 kind=human 并支持游标分页', async () => {
+    const repo = createCloudbaseIdentityRepository();
+    await repo.createPlayerWithOpenid('h1', {
+      ...makeSamplePlayer('p_h1'),
+      kind: 'human',
+      last_online_at: 1_500,
+      city_id: 'p_h1_1',
+    });
+    await repo.createPlayerWithOpenid('h2', {
+      ...makeSamplePlayer('p_h2'),
+      kind: 'human',
+      last_online_at: 1_800,
+      city_id: null,
+    });
+    await repo.createPlayerWithOpenid('b1', {
+      ...makeSamplePlayer('p_b1'),
+      kind: 'bot',
+      last_online_at: 1_600,
+      city_id: 'p_b1_1',
+    });
+
+    const page1 = await repo.listHumanPlayersOnlineInRange({
+      startMs: 1_000,
+      endMs: 2_000,
+      limit: 1,
+    });
+    expect(page1).toEqual([{ id: 'p_h1', city_id: 'p_h1_1' }]);
+    const page2 = await repo.listHumanPlayersOnlineInRange({
+      startMs: 1_000,
+      endMs: 2_000,
+      limit: 1,
+      afterId: 'p_h1',
+    });
+    expect(page2).toEqual([{ id: 'p_h2', city_id: null }]);
+
+    const activeHumans = await repo.listHumanPlayersWithActiveCity(10);
+    expect(activeHumans).toEqual([{ id: 'p_h1', city_id: 'p_h1_1' }]);
   });
 });

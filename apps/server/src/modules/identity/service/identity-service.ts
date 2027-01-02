@@ -10,7 +10,9 @@ import {
 import { AppError, beijingCalendarDay, type IdGenerator } from '../../shared';
 import type {
   ContentModerator,
+  HumanPlayerCostRef,
   IdentityRepository,
+  ListHumanPlayersOnlineInRangeInput,
   ListInactivePlayersInput,
   ModerationOutcome,
   OpenidHasher,
@@ -60,6 +62,10 @@ export interface IdentityService {
   deletePlayerById(playerId: string): Promise<void>;
   listInactivePlayers(input: ListInactivePlayersInput): Promise<PlayerDoc[]>;
   listPlayersWithCityId(limit: number, afterId?: string): Promise<PlayerDoc[]>;
+  listHumanPlayersOnlineInRange(
+    input: ListHumanPlayersOnlineInRangeInput,
+  ): Promise<HumanPlayerCostRef[]>;
+  listHumanPlayersWithActiveCity(limit: number, afterId?: string): Promise<HumanPlayerCostRef[]>;
   reconcilePlayerCityId(
     playerId: string,
     expectedCityId: string | null,
@@ -247,6 +253,8 @@ function buildIdentityMaintenanceMethods(
   | 'deletePlayerById'
   | 'listInactivePlayers'
   | 'listPlayersWithCityId'
+  | 'listHumanPlayersOnlineInRange'
+  | 'listHumanPlayersWithActiveCity'
   | 'reconcilePlayerCityId'
 > {
   return {
@@ -258,6 +266,9 @@ function buildIdentityMaintenanceMethods(
     deletePlayerById: (playerId) => repository.deletePlayerById(playerId),
     listInactivePlayers: (input) => repository.listInactivePlayers(input),
     listPlayersWithCityId: (limit, afterId) => repository.listPlayersWithCityId(limit, afterId),
+    listHumanPlayersOnlineInRange: (input) => repository.listHumanPlayersOnlineInRange(input),
+    listHumanPlayersWithActiveCity: (limit, afterId) =>
+      repository.listHumanPlayersWithActiveCity(limit, afterId),
     reconcilePlayerCityId: (playerId, expectedCityId, nextCityId) =>
       repository.reconcilePlayerCityId(playerId, expectedCityId, nextCityId),
   };

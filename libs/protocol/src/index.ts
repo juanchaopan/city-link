@@ -14,13 +14,16 @@ import {
   edgeDirectionSchema,
   errorCodeSchema,
   friendRelationStatusSchema,
+  isSupportedProtocolVersion,
   legacyStubKindSchema,
   maintenanceStatusSchema,
   MAX_REQUEST_STRING_LENGTH,
   MAX_VISIT_FILE_LENGTH,
+  MIN_PROTOCOL_VERSION,
   nameStatusSchema,
   nonNegIntSchema,
   pendingCreditSchema,
+  PROTOCOL_VERSION,
   requestEnvelopeSchema,
   requestIdSchema,
   RETRYABLE_ERRORS,
@@ -89,11 +92,14 @@ export {
   edgeDirectionSchema,
   errorCodeSchema,
   friendRelationStatusSchema,
+  isSupportedProtocolVersion,
   legacyStubKindSchema,
   maintenanceStatusSchema,
   MAX_VISIT_FILE_LENGTH,
+  MIN_PROTOCOL_VERSION,
   nameStatusSchema,
   pendingCreditSchema,
+  PROTOCOL_VERSION,
   requestEnvelopeSchema,
   RETRYABLE_ERRORS,
   sha256HexSchema,
@@ -321,6 +327,78 @@ export {
 } from './offline';
 
 export {
+  adminAuthSchema,
+  beijingDateSchema,
+  OPS_BUDGET_FLOOR_CAP_FEN,
+  OPS_MAX_ACK_ALERT_IDS,
+  opsAckAlertsRequestSchema,
+  opsAckAlertsResultSchema,
+  opsAdminRequestSchema,
+  opsAlertItemSchema,
+  opsAlertKindSchema,
+  opsAlertSeveritySchema,
+  opsBudgetConfigSchema,
+  opsCostSummarySchema,
+  opsDailyCostSnapshotSchema,
+  opsFailedJobItemSchema,
+  opsFreeEnvConfigSchema,
+  opsFreeEnvPlanSchema,
+  opsFreeGrantLimitsInputSchema,
+  opsGetStatusRequestSchema,
+  opsGetStatusResultSchema,
+  opsJobSummarySchema,
+  opsPauseBorderDeadlinesValueSchema,
+  opsRetryJobRequestSchema,
+  opsRetryJobResultSchema,
+  opsRunCostCheckRequestSchema,
+  opsRunCostCheckResultSchema,
+  opsSetBudgetRequestSchema,
+  opsSetBudgetResultSchema,
+  opsSetFreeEnvRequestSchema,
+  opsSetFreeEnvResultSchema,
+  opsSetSwitchRequestSchema,
+  opsSetSwitchResultSchema,
+  opsSettlementHealthSchema,
+  opsSwitchesSnapshotSchema,
+  opsSwitchKeySchema,
+  safeParseOpsSwitchValue,
+  yearMonthSchema,
+  type AdminAuth,
+  type BeijingDate,
+  type OpsAckAlertsRequest,
+  type OpsAckAlertsResult,
+  type OpsAdminRequest,
+  type OpsAlertItem,
+  type OpsAlertKind,
+  type OpsAlertSeverity,
+  type OpsBudgetConfig,
+  type OpsCostSummary,
+  type OpsDailyCostSnapshot,
+  type OpsFailedJobItem,
+  type OpsFreeEnvConfig,
+  type OpsFreeEnvPlan,
+  type OpsFreeGrantLimitsInput,
+  type OpsGetStatusRequest,
+  type OpsGetStatusResult,
+  type OpsJobSummary,
+  type OpsPauseBorderDeadlinesValue,
+  type OpsRetryJobRequest,
+  type OpsRetryJobResult,
+  type OpsRunCostCheckRequest,
+  type OpsRunCostCheckResult,
+  type OpsSetBudgetRequest,
+  type OpsSetBudgetResult,
+  type OpsSetFreeEnvRequest,
+  type OpsSetFreeEnvResult,
+  type OpsSetSwitchRequest,
+  type OpsSetSwitchResult,
+  type OpsSettlementHealth,
+  type OpsSwitchesSnapshot,
+  type OpsSwitchKey,
+  type YearMonth,
+} from './ops';
+
+export {
   cityVisitRequestSchema,
   cityVisitResultSchema,
   countryMapGatewaySchema,
@@ -498,17 +576,6 @@ export {
   type ZonePatch,
   type ZoneType,
 } from './sync';
-
-/** 当前协议版本。服务端兼容当前和上一版，更旧的客户端要提示更新。 */
-export const PROTOCOL_VERSION = 16;
-export const MIN_PROTOCOL_VERSION = 15;
-
-/** 判断请求协议版本是否位于服务端兼容窗口 [MIN_PROTOCOL_VERSION, PROTOCOL_VERSION] 内。 */
-export function isSupportedProtocolVersion(version: number): boolean {
-  return (
-    Number.isInteger(version) && version >= MIN_PROTOCOL_VERSION && version <= PROTOCOL_VERSION
-  );
-}
 
 /** 当前生效的隐私保护指引版本，条款更新时递增。 */
 export const REQUIRED_PRIVACY_VERSION = 1;

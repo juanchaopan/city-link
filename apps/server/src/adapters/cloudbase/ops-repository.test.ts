@@ -106,6 +106,28 @@ describe('云开发 ops 仓储', () => {
     });
     expect(reopened.state).toBe('pending');
     expect(reopened.payload).toEqual({ cityId: 'c2', endReason: 'bankrupt' });
+
+    // getJobSummary 与 retryFailedJob 契约校验
+    await repo.enqueueJob({
+      ...sampleJob('city_move_in_fail_1'),
+      state: 'failed',
+      retries: 5,
+      updated_at: 80_000,
+    });
+    const summary = await repo.getJobSummary();
+    expect(summary).toMatchObject({ pendingCount: 1, failedCount: 1 });
+    expect(summary.failedJobs[0]).toMatchObject({ id: 'city_move_in_fail_1', retries: 5 });
+
+    expect(await repo.retryFailedJob('missing_job', 90_000)).toBe('not_found');
+    expect(await repo.retryFailedJob('city_end_c2', 90_000)).toBe('not_failed');
+    expect(await repo.retryFailedJob('city_move_in_fail_1', 90_000)).toBe('retried');
+    expect(jobs.get('city_move_in_fail_1')).toMatchObject({
+      state: 'pending',
+      retries: 0,
+      lease_until: 0,
+      owner: null,
+      updated_at: 90_000,
+    });
   });
 
   it('ops_switch 读写与 CAS 条件更新开关文档', async () => {

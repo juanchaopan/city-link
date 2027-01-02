@@ -17,10 +17,12 @@ export {
   beijingCalendarDay,
   deriveCitySeed,
   deriveCountrySeed,
+  formatBeijingDate,
   formatBeijingDateAndHour,
   generateInviteCodeFromBytes,
   isAppError,
   isCityEndedOrEnding,
+  isPlainRecord,
   makeOrderedPairId,
   readWebCryptoRandomBytes,
   type IdGenerator,
@@ -44,3 +46,13 @@ export {
 export { isOfflineClaimOpen } from './offline-claim-helpers';
 export { normalizeCityEndReason, resolvePublicNickname } from './public-display';
 export type { OpenidCipher } from './openid-crypto';
+export {
+  buildAdminSigningString,
+  canonicalJsonStringify,
+  constantTimeEqualHex,
+  hmacSha256Hex,
+  sha256Hex,
+  signAdminRequest,
+  utf8ByteLength,
+  type SignAdminRequestOptions,
+} from './hmac';

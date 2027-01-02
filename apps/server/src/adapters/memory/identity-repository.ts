@@ -1,7 +1,9 @@
 import type {
   BeginAccountDeleteTxInput,
   BeginAccountDeleteTxResult,
+  HumanPlayerCostRef,
   IdentityRepository,
+  ListHumanPlayersOnlineInRangeInput,
   ListInactivePlayersInput,
   PlayerDoc,
   UpdatePlayerProfileInput,
@@ -123,6 +125,39 @@ function listPlayersWithCityIdInMemory(
     .map(normalizePlayer);
 }
 
+function listHumanPlayersOnlineInRangeInMemory(
+  db: MemoryDatabase,
+  input: ListHumanPlayersOnlineInRangeInput,
+): HumanPlayerCostRef[] {
+  const maxLimit = Math.max(1, Math.trunc(input.limit));
+  return Array.from(db.players.values())
+    .filter(
+      (p) =>
+        p.kind === 'human' &&
+        p.last_online_at >= input.startMs &&
+        p.last_online_at < input.endMs &&
+        (input.afterId === undefined || p.id > input.afterId),
+    )
+    .sort(compareByIdAsc)
+    .slice(0, maxLimit)
+    .map((p) => ({ id: p.id, city_id: p.city_id }));
+}
+
+function listHumanPlayersWithActiveCityInMemory(
+  db: MemoryDatabase,
+  limit: number,
+  afterId?: string,
+): HumanPlayerCostRef[] {
+  const maxLimit = Math.max(1, Math.trunc(limit));
+  return Array.from(db.players.values())
+    .filter(
+      (p) => p.kind === 'human' && p.city_id !== null && (afterId === undefined || p.id > afterId),
+    )
+    .sort(compareByIdAsc)
+    .slice(0, maxLimit)
+    .map((p) => ({ id: p.id, city_id: p.city_id }));
+}
+
 function reconcilePlayerCityIdInMemory(
   db: MemoryDatabase,
   playerId: string,
@@ -147,6 +182,8 @@ function buildMemoryIdentityLifecycleMethods(
   | 'deletePlayerById'
   | 'listInactivePlayers'
   | 'listPlayersWithCityId'
+  | 'listHumanPlayersOnlineInRange'
+  | 'listHumanPlayersWithActiveCity'
   | 'reconcilePlayerCityId'
 > {
   return {
@@ -174,6 +211,10 @@ function buildMemoryIdentityLifecycleMethods(
     listInactivePlayers: (input) => Promise.resolve(listInactivePlayersInMemory(db, input)),
     listPlayersWithCityId: (limit, afterId) =>
       Promise.resolve(listPlayersWithCityIdInMemory(db, limit, afterId)),
+    listHumanPlayersOnlineInRange: (input) =>
+      Promise.resolve(listHumanPlayersOnlineInRangeInMemory(db, input)),
+    listHumanPlayersWithActiveCity: (limit, afterId) =>
+      Promise.resolve(listHumanPlayersWithActiveCityInMemory(db, limit, afterId)),
     reconcilePlayerCityId: (playerId, expectedCityId, nextCityId) =>
       Promise.resolve(reconcilePlayerCityIdInMemory(db, playerId, expectedCityId, nextCityId)),
   };

@@ -1,4 +1,4 @@
-import type { NotifyTemplate } from '@city-link/protocol';
+import type { NotifyTemplate, OpsAlertItem, OpsJobSummary } from '@city-link/protocol';
 import type { ResolveMailFilterOptions, ServerMailDoc } from '../../shared';
 
 export type { ResolveMailFilterOptions };
@@ -126,6 +126,13 @@ export interface JobQueueRepository {
       updatedAt: number;
     },
   ): Promise<void>;
+  getJobSummary(): Promise<OpsJobSummary>;
+  retryFailedJob(jobId: string, nowMs: number): Promise<'retried' | 'not_found' | 'not_failed'>;
+}
+
+/** 运营告警外部通知端口（未配置或发送失败时不得抛错阻断主流程）。 */
+export interface AlertNotifier {
+  notify(alert: OpsAlertItem): Promise<void>;
 }
 
 /** ops_switch 仓储接口。 */

@@ -1,7 +1,9 @@
 import type {
   BeginAccountDeleteTxInput,
   BeginAccountDeleteTxResult,
+  HumanPlayerCostRef,
   IdentityRepository,
+  ListHumanPlayersOnlineInRangeInput,
   ListInactivePlayersInput,
   NewPlayerRecord,
   PlayerDoc,
@@ -9,6 +11,7 @@ import type {
 } from '../../modules/identity/repository/identity-repository';
 import {
   CLOUDBASE_MAX_LIMIT,
+  findDocsByIds,
   getDatabase,
   getDocOrNull,
   isCollectionNotExistError,
@@ -27,27 +30,37 @@ interface PlayerOpenidRecord {
   player_id: string;
 }
 
-interface StoredPlayerRecord extends Omit<
+type RawPlayerFields = Omit<
   NewPlayerRecord,
   'privacy_version' | 'privacy_agreed_at' | 'levels_rewarded' | 'guide_connect_done'
-> {
-  _id: string;
+> & {
   privacy_version?: number;
   privacy_agreed_at?: number | null;
   levels_rewarded?: number[];
   guide_connect_done?: boolean;
+};
+
+interface StoredPlayerRecord extends RawPlayerFields {
+  _id: string;
+}
+
+interface RawPlayerDoc extends RawPlayerFields {
+  id: string;
+}
+
+function normalizePlayerDoc(doc: RawPlayerDoc): PlayerDoc {
+  return {
+    ...doc,
+    privacy_version: doc.privacy_version ?? 0,
+    privacy_agreed_at: doc.privacy_agreed_at ?? null,
+    levels_rewarded: Array.isArray(doc.levels_rewarded) ? [...doc.levels_rewarded] : [],
+    guide_connect_done: Boolean(doc.guide_connect_done),
+  };
 }
 
 function toPlayerDoc(record: StoredPlayerRecord): PlayerDoc {
   const { _id, ...fields } = record;
-  return {
-    id: _id,
-    ...fields,
-    privacy_version: fields.privacy_version ?? 0,
-    privacy_agreed_at: fields.privacy_agreed_at ?? null,
-    levels_rewarded: Array.isArray(fields.levels_rewarded) ? [...fields.levels_rewarded] : [],
-    guide_connect_done: Boolean(fields.guide_connect_done),
-  };
+  return normalizePlayerDoc({ id: _id, ...fields });
 }
 
 async function findPlayerByHash(openidHash: string): Promise<PlayerDoc | null> {
@@ -236,6 +249,46 @@ async function listPlayersWithCityIdInCloudbase(
   return res.data.map(toPlayerDoc);
 }
 
+async function listHumanPlayersOnlineInRangeInCloudbase(
+  db: CloudbaseDatabase,
+  input: ListHumanPlayersOnlineInRangeInput,
+): Promise<HumanPlayerCostRef[]> {
+  const _ = db.command;
+  const maxLimit = Math.max(1, Math.min(CLOUDBASE_MAX_LIMIT, Math.trunc(input.limit)));
+  const where: Record<string, unknown> = {
+    kind: 'human',
+    last_online_at: _.and([_.gte(input.startMs), _.lt(input.endMs)]),
+  };
+  if (input.afterId !== undefined) where._id = _.gt(input.afterId);
+  const res = await db
+    .collection(PLAYER_COLLECTION)
+    .where(where)
+    .field({ _id: true, city_id: true })
+    .orderBy('_id', 'asc')
+    .limit(maxLimit)
+    .get<{ _id: string; city_id: string | null }>();
+  return res.data.map((doc) => ({ id: doc._id, city_id: doc.city_id ?? null }));
+}
+
+async function listHumanPlayersWithActiveCityInCloudbase(
+  db: CloudbaseDatabase,
+  limit: number,
+  afterId?: string,
+): Promise<HumanPlayerCostRef[]> {
+  const _ = db.command;
+  const maxLimit = Math.max(1, Math.min(CLOUDBASE_MAX_LIMIT, Math.trunc(limit)));
+  const where: Record<string, unknown> = { kind: 'human', city_id: _.neq(null) };
+  if (afterId !== undefined) where._id = _.gt(afterId);
+  const res = await db
+    .collection(PLAYER_COLLECTION)
+    .where(where)
+    .field({ _id: true, city_id: true })
+    .orderBy('_id', 'asc')
+    .limit(maxLimit)
+    .get<{ _id: string; city_id: string | null }>();
+  return res.data.map((doc) => ({ id: doc._id, city_id: doc.city_id ?? null }));
+}
+
 async function reconcilePlayerCityIdInCloudbase(
   db: CloudbaseDatabase,
   playerId: string,
@@ -258,6 +311,8 @@ function buildCloudbaseIdentityLifecycleMethods(): Pick<
   | 'deletePlayerById'
   | 'listInactivePlayers'
   | 'listPlayersWithCityId'
+  | 'listHumanPlayersOnlineInRange'
+  | 'listHumanPlayersWithActiveCity'
   | 'reconcilePlayerCityId'
 > {
   return {
@@ -285,6 +340,10 @@ function buildCloudbaseIdentityLifecycleMethods(): Pick<
     listInactivePlayers: (input) => listInactivePlayersInCloudbase(getDatabase(), input),
     listPlayersWithCityId: (limit, afterId) =>
       listPlayersWithCityIdInCloudbase(getDatabase(), limit, afterId),
+    listHumanPlayersOnlineInRange: (input) =>
+      listHumanPlayersOnlineInRangeInCloudbase(getDatabase(), input),
+    listHumanPlayersWithActiveCity: (limit, afterId) =>
+      listHumanPlayersWithActiveCityInCloudbase(getDatabase(), limit, afterId),
     reconcilePlayerCityId: (playerId, expectedCityId, nextCityId) =>
       reconcilePlayerCityIdInCloudbase(getDatabase(), playerId, expectedCityId, nextCityId),
   };
@@ -303,15 +362,8 @@ export function createCloudbaseIdentityRepository(): IdentityRepository {
       return result.data[0] ? toPlayerDoc(result.data[0]) : null;
     },
     async findPlayersByIds(playerIds) {
-      if (playerIds.length === 0) return [];
-      const uniqueIds = Array.from(new Set(playerIds));
-      const db = getDatabase();
-      const result = await db
-        .collection(PLAYER_COLLECTION)
-        .where({ _id: db.command.in(uniqueIds) })
-        .limit(CLOUDBASE_MAX_LIMIT)
-        .get<StoredPlayerRecord>();
-      return result.data.map(toPlayerDoc);
+      const docs = await findDocsByIds<RawPlayerDoc>(getDatabase(), PLAYER_COLLECTION, playerIds);
+      return docs.map(normalizePlayerDoc);
     },
     createPlayerWithOpenid: createPlayerTx,
     async updateLastOnlineAt(playerId, lastOnlineAt) {

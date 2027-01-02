@@ -1,12 +1,14 @@
 import { createHash } from 'node:crypto';
-import { enterResultSchema, PROTOCOL_VERSION } from '@city-link/protocol';
+import { enterResultSchema, opsGetStatusResultSchema, PROTOCOL_VERSION } from '@city-link/protocol';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { signAdminRequest } from './modules/shared';
 import { FakeCloudDatabase } from './testing/fake-cloud-database';
 
 // 入口模块在加载时读取环境变量，所以要在它之前设好。
 const wxContext = vi.hoisted(() => {
   process.env.OPENID_HASH_SALT = 'unit-test-salt';
   process.env.AD_CALLBACK_TOKEN = 'index-test-ad-token';
+  process.env.ADMIN_HMAC_SECRET = 'index-test-admin-hmac-secret-012345';
   process.env.TICK_BUDGET_MS = '500';
   process.env.OPEN_REGION_BATCH_SIZE = '1';
   return { OPENID: 'player-openid', SOURCE: 'wx_client' };
@@ -117,5 +119,40 @@ describe('云函数入口', () => {
     wxContext.SOURCE = 'wx_client';
     const spoofed = await main(httpEvent, { request_id: 'http-spoof' });
     expect(spoofed).toEqual({ ok: false, code: 'BAD_REQUEST', requestId: 'http-spoof' });
+  });
+
+  it('无 OPENID 时分发 HMAC 直调与 HTTP POST /ops 管理通道，带 OPENID 时一律返回 FORBIDDEN', async () => {
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const nowMs = Date.now();
+    const secret = process.env.ADMIN_HMAC_SECRET ?? '';
+
+    const directReq = signAdminRequest(
+      { action: 'ops.getStatus', protocolVersion: PROTOCOL_VERSION },
+      { secret, timestamp: nowMs, nonce: 'idx_direct_0001' },
+    );
+    wxContext.OPENID = '';
+    wxContext.SOURCE = 'wx_devtools';
+    const directRes = await main(directReq, { request_id: 'admin-direct-1' });
+    expect(directRes).toMatchObject({ ok: true, requestId: 'admin-direct-1' });
+    if ('ok' in directRes && directRes.ok) {
+      expect(opsGetStatusResultSchema.parse(directRes.data).budget.currentCapFen).toBe(10_000);
+    }
+
+    const httpReq = signAdminRequest(
+      { action: 'ops.getStatus', protocolVersion: PROTOCOL_VERSION },
+      { secret, timestamp: nowMs, nonce: 'idx_http_0001' },
+    );
+    const httpRes = await main(
+      { httpMethod: 'POST', path: '/ops', body: JSON.stringify(httpReq) },
+      { request_id: 'admin-http-1' },
+    );
+    expect(httpRes).toMatchObject({ statusCode: 200 });
+
+    // 带玩家 OPENID 尝试请求 ops.* 绝不进入管理通道
+    wxContext.OPENID = 'player-openid';
+    wxContext.SOURCE = 'wx_client';
+    const blocked = await main(directReq, { request_id: 'admin-blocked-1' });
+    expect(blocked).toEqual({ ok: false, code: 'FORBIDDEN', requestId: 'admin-blocked-1' });
+    infoSpy.mockRestore();
   });
 });

@@ -63,6 +63,7 @@ export interface WorldPlayerContext {
   status: 'active' | 'restricted' | 'deleting';
   privacy_version: number;
   city_id: string | null;
+  city_count?: number;
 }
 
 export interface PreviewSlotInput {
@@ -242,7 +243,7 @@ function assertCanPreview(player: WorldPlayerContext, newPlayerPaused: boolean):
   if (player.city_id !== null) {
     throw new AppError('SYNC_CONFLICT', '当前已有在用城市');
   }
-  if (newPlayerPaused) {
+  if (newPlayerPaused && (player.city_count ?? 0) === 0) {
     throw new AppError('NEW_PLAYER_PAUSED', '新玩家暂缓进入');
   }
 }

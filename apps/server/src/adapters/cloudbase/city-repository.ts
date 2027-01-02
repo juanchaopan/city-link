@@ -14,7 +14,9 @@ import type {
   CitySnapshotDoc,
   CreateCityTxInput,
   CreateCityTxResult,
+  ListSyncAuditsInTimeRangeInput,
   MailDoc,
+  SyncAuditCostRef,
   UpgradeCityLevelTxInput,
   UpgradeCityLevelTxResult,
 } from '../../modules/city/repository/city-repository';
@@ -749,6 +751,47 @@ function buildCloudbaseCityBorderRepoMethods(): Pick<
   };
 }
 
+async function listSyncAuditsInTimeRangeInCloudbase(
+  db: CloudbaseDatabase,
+  input: ListSyncAuditsInTimeRangeInput,
+): Promise<SyncAuditCostRef[]> {
+  const _ = db.command;
+  const maxLimit = Math.max(1, Math.min(CLOUDBASE_MAX_LIMIT, Math.trunc(input.limit)));
+  const where: Record<string, unknown> = {
+    updated_at: _.and([_.gte(input.startMs), _.lt(input.endMs)]),
+  };
+  if (input.afterId !== undefined) where._id = _.gt(input.afterId);
+  const res = await db
+    .collection('sync_audit')
+    .where(where)
+    .field({ _id: true, city_id: true, checks: true })
+    .orderBy('_id', 'asc')
+    .limit(maxLimit)
+    .get<{ _id: string; city_id: string; checks: number }>();
+  return res.data.map((doc) => ({ id: doc._id, city_id: doc.city_id, checks: doc.checks }));
+}
+
+async function listOnlineRegionIdsInCloudbase(
+  db: CloudbaseDatabase,
+  regionIds: readonly string[],
+  nowMs: number,
+): Promise<string[]> {
+  const uniqueIds = Array.from(new Set(regionIds));
+  if (uniqueIds.length === 0) return [];
+  const _ = db.command;
+  const res = await db
+    .collection('city_summary')
+    .where({
+      region_id: _.in(uniqueIds),
+      ended: false,
+      online_until: _.gt(nowMs),
+    })
+    .field({ region_id: true })
+    .limit(CLOUDBASE_MAX_LIMIT)
+    .get<{ region_id: string }>();
+  return Array.from(new Set(res.data.map((doc) => doc.region_id)));
+}
+
 /** 微信云数据库版 city 仓储：开新城、盖章同步、升级条件更新、边界接口与城市结束全部使用 doc() 事务。 */
 export function createCloudbaseCityRepository(): CityRepository {
   return {
@@ -801,5 +844,9 @@ export function createCloudbaseCityRepository(): CityRepository {
       incrementCityTollPendingInCloudbase(getDatabase(), cityId, deltaAmount, gameDate),
     countActiveCitiesWithForeignGateway: (regionIds) =>
       countActiveCitiesWithForeignGatewayInCloudbase(getDatabase(), regionIds),
+    listSyncAuditsInTimeRange: (input) =>
+      listSyncAuditsInTimeRangeInCloudbase(getDatabase(), input),
+    listOnlineRegionIds: (regionIds, nowMs) =>
+      listOnlineRegionIdsInCloudbase(getDatabase(), regionIds, nowMs),
   };
 }

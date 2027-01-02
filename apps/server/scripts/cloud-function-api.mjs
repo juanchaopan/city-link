@@ -97,6 +97,41 @@ async function readFunction(target, options) {
   }
 }
 
+function parseInvokeResult(responseBody) {
+  const { Result: result } = JSON.parse(responseBody).Response;
+  if (!result || typeof result !== 'object') {
+    throw new Error('云接口 Invoke 的响应里没有 Result 对象');
+  }
+  if (typeof result.InvokeResult === 'number' && result.InvokeResult !== 0) {
+    throw new Error(`云函数执行失败（InvokeResult=${result.InvokeResult}）`);
+  }
+  if (typeof result.RetMsg !== 'string') {
+    throw new Error('云接口 Invoke 的响应里没有 RetMsg 字符串');
+  }
+  try {
+    return JSON.parse(result.RetMsg);
+  } catch {
+    throw new Error('云函数返回的 RetMsg 不是合法 JSON');
+  }
+}
+
+async function invokeFunction(target, options, payload) {
+  let responseBody;
+  const recordingRequest = async (input) => {
+    responseBody = await options.request(input);
+    return responseBody;
+  };
+  await cloudApi.scfInvokeFunction(
+    {
+      ...target,
+      invocationType: 'RequestResponse',
+      clientContext: JSON.stringify(payload),
+    },
+    { ...options, request: recordingRequest },
+  );
+  return parseInvokeResult(responseBody);
+}
+
 /**
  * 用 request 访问云环境 env 里名为 functionName 的函数。
  * request 接收 miniprogram-ci 的请求对象，返回云接口响应的 JSON 字符串。
@@ -112,6 +147,9 @@ export async function createCloudFunctionApi({ request, env, functionName }) {
   return {
     /** 读取函数的设置和触发器。函数不存在时返回 null，其他错误原样抛出。 */
     readFunction: () => readFunction(target, options),
+
+    /** 同步直调云函数并解析返回的 JSON 结果（仅返回解析后的业务对象，不透出原始响应）。 */
+    invokeFunction: (payload) => invokeFunction(target, options, payload),
 
     /** 新建函数。除了 Node 版本、超时和环境变量，其余参数和 miniprogram-ci 自动新建时一致。 */
     async createFunction({ runtime, timeout, variables }) {

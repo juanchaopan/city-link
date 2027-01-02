@@ -19,6 +19,7 @@ import {
   normalizeMailCategory,
   normalizeMailKind,
 } from '../../modules/shared';
+import { summarizeJobDocs } from '../ops-job-summary-shared';
 import {
   cloneRecord,
   createMemoryDatabase,
@@ -74,6 +75,22 @@ function enqueueJobInMemory(db: MemoryDatabase, job: JobDoc): JobDoc {
   return cloneRecord(stored);
 }
 
+function retryFailedJobInMemory(
+  db: MemoryDatabase,
+  jobId: string,
+  nowMs: number,
+): 'retried' | 'not_found' | 'not_failed' {
+  const job = db.jobs.get(jobId);
+  if (!job) return 'not_found';
+  if (job.state !== 'failed') return 'not_failed';
+  job.state = 'pending';
+  job.retries = 0;
+  job.lease_until = 0;
+  job.owner = null;
+  job.updated_at = nowMs;
+  return 'retried';
+}
+
 /** 内存版 job_queue 仓储，按 id 幂等入队并支持租约过期接管。 */
 export function createMemoryJobQueueRepository(
   db: MemoryDatabase = createMemoryDatabase(),
@@ -82,7 +99,6 @@ export function createMemoryJobQueueRepository(
     enqueueJob: (job) => Promise.resolve(enqueueJobInMemory(db, job)),
     acquireNextJob: (kind, owner, leaseUntil, nowMs, excludeIds) =>
       Promise.resolve(acquireJobInMemory(db, { kind, owner, leaseUntil, nowMs, excludeIds })),
-
     completeJob(jobId, owner, nowMs) {
       const job = db.jobs.get(jobId);
       if (job?.owner === owner) {
@@ -92,7 +108,6 @@ export function createMemoryJobQueueRepository(
       }
       return Promise.resolve();
     },
-
     completePendingJob(jobId, nowMs) {
       const job = db.jobs.get(jobId);
       if (job?.state === 'pending') {
@@ -102,7 +117,6 @@ export function createMemoryJobQueueRepository(
       }
       return Promise.resolve();
     },
-
     rescheduleJob(jobId, owner, update) {
       const job = db.jobs.get(jobId);
       if (job?.owner === owner) {
@@ -115,7 +129,6 @@ export function createMemoryJobQueueRepository(
       }
       return Promise.resolve();
     },
-
     failJob(jobId, owner, update) {
       const job = db.jobs.get(jobId);
       if (job?.owner === owner) {
@@ -127,6 +140,8 @@ export function createMemoryJobQueueRepository(
       }
       return Promise.resolve();
     },
+    getJobSummary: () => Promise.resolve(summarizeJobDocs(Array.from(db.jobs.values()))),
+    retryFailedJob: (jobId, nowMs) => Promise.resolve(retryFailedJobInMemory(db, jobId, nowMs)),
   };
 }
 

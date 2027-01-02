@@ -3,6 +3,17 @@ import { z } from 'zod';
 // 微信禁止动态生成代码，zod 默认用 new Function 加速校验，在小游戏里会直接报错。
 z.config({ jitless: true });
 
+/** 当前协议版本。服务端兼容当前和上一版，更旧的客户端要提示更新。 */
+export const PROTOCOL_VERSION = 17;
+export const MIN_PROTOCOL_VERSION = 16;
+
+/** 判断请求协议版本是否位于服务端兼容窗口 [MIN_PROTOCOL_VERSION, PROTOCOL_VERSION] 内。 */
+export function isSupportedProtocolVersion(version: number): boolean {
+  return (
+    Number.isInteger(version) && version >= MIN_PROTOCOL_VERSION && version <= PROTOCOL_VERSION
+  );
+}
+
 /** 请求体中标识与城市名等字符串字段的统一最大长度上限。 */
 export const MAX_REQUEST_STRING_LENGTH = 128;
 
@@ -56,6 +67,7 @@ export const errorCodeSchema = z.enum([
   'NO_ADJACENT_FREE_SLOT',
   'FRIEND_REQUEST_COOLDOWN',
   'FORBIDDEN',
+  'INVITE_DISABLED',
 ]);
 export type ErrorCode = z.infer<typeof errorCodeSchema>;
 

@@ -73,6 +73,17 @@ export interface ListInactivePlayersInput {
   afterId?: string;
 }
 
+/** 按时间窗分页统计真实人类活跃玩家（排除机器人）的入参。 */
+export interface ListHumanPlayersOnlineInRangeInput {
+  startMs: number;
+  endMs: number;
+  limit: number;
+  afterId?: string;
+}
+
+/** 成本估算所需的轻量玩家摘要。 */
+export type HumanPlayerCostRef = Pick<PlayerDoc, 'id' | 'city_id'>;
+
 /** identity 模块的数据访问接口。 */
 export interface IdentityRepository {
   findPlayerByOpenidHash(openidHash: string): Promise<PlayerDoc | null>;
@@ -91,6 +102,10 @@ export interface IdentityRepository {
   deletePlayerById(playerId: string): Promise<void>;
   listInactivePlayers(input: ListInactivePlayersInput): Promise<PlayerDoc[]>;
   listPlayersWithCityId(limit: number, afterId?: string): Promise<PlayerDoc[]>;
+  listHumanPlayersOnlineInRange(
+    input: ListHumanPlayersOnlineInRangeInput,
+  ): Promise<HumanPlayerCostRef[]>;
+  listHumanPlayersWithActiveCity(limit: number, afterId?: string): Promise<HumanPlayerCostRef[]>;
   reconcilePlayerCityId(
     playerId: string,
     expectedCityId: string | null,

@@ -4,7 +4,14 @@ import {
   type AccountDeleteOrchestratorDeps,
 } from './app-account-delete';
 import { runDailyMaintenanceJob } from './app-maintenance';
+import { collectDailyHumanCostMetrics, collectOverdueRegionsForAlert } from './app-ops-collectors';
 import type { AdCallbackHandler } from './handler/ad-callback';
+import { createAdminAuthVerifier } from './handler/admin-auth';
+import {
+  createAdminRouter,
+  type AdminHandler,
+  type AdminHttpHandler,
+} from './handler/admin-router';
 import type { RateLimiter } from './handler/rate-limiter';
 import { createRouter, type GameHandler } from './handler/router';
 import {
@@ -22,6 +29,7 @@ import {
 } from './modules/identity';
 import {
   createOpsService,
+  type AlertNotifier,
   type JobQueueRepository,
   type MailRepository,
   type NotifyQuotaRepository,
@@ -64,6 +72,8 @@ export interface AppDependencies {
   mailRepository?: MailRepository;
   notifyQuotaRepository?: NotifyQuotaRepository;
   subscribeSender?: WeChatSubscribeSender;
+  alertNotifier?: AlertNotifier;
+  getAdminHmacSecret?: () => string;
   openidCipher?: OpenidCipher;
   rateLimiter?: RateLimiter;
   conflictRetryDelayMs?: number;
@@ -72,6 +82,8 @@ export interface AppDependencies {
 
 export interface GameApp {
   handle: GameHandler;
+  handleAdmin: AdminHandler;
+  handleAdminHttp: AdminHttpHandler;
   handleAdCallback: AdCallbackHandler;
   runTick: (options?: TickOptions) => Promise<TickResult>;
   ops: OpsService;
@@ -136,7 +148,12 @@ const unconfiguredAdCallback: AdCallbackHandler = () =>
     body: 'forbidden',
   });
 
-function buildOpsService(deps: AppDependencies, getCity: () => CityService | null): OpsService {
+function buildOpsService(
+  deps: AppDependencies,
+  getCity: () => CityService | null,
+  getIdentity: () => IdentityService | null,
+  getWorld: () => WorldService | null,
+): OpsService {
   return createOpsService({
     now: deps.now,
     jobRepository: deps.jobRepository,
@@ -144,11 +161,31 @@ function buildOpsService(deps: AppDependencies, getCity: () => CityService | nul
     mailRepository: deps.mailRepository,
     notifyQuotaRepository: deps.notifyQuotaRepository,
     subscribeSender: deps.subscribeSender,
+    alertNotifier: deps.alertNotifier,
     openidCipher: deps.openidCipher,
     generateId: deps.generateId,
     getPlayerMailVersion: (cityId) => getCity()?.getPlayerMailVersion(cityId) ?? Promise.resolve(0),
     bumpPlayerMailVersion: (cityId) =>
       getCity()?.bumpPlayerMailVersion(cityId) ?? Promise.resolve(0),
+    loadDailyHumanCostMetrics: (input) => {
+      const identity = getIdentity();
+      const city = getCity();
+      if (!identity || !city) {
+        return Promise.resolve({
+          humanDau: 0,
+          humanActiveCities: 0,
+          humanSyncCount: 0,
+          activeRegions: 0,
+        });
+      }
+      return collectDailyHumanCostMetrics({ identity, city }, input);
+    },
+    loadOverdueRegionsForAlert: (input) => {
+      const world = getWorld();
+      const city = getCity();
+      if (!world || !city) return Promise.resolve([]);
+      return collectOverdueRegionsForAlert({ world, city }, input);
+    },
   });
 }
 
@@ -201,8 +238,16 @@ function buildDomainServices(
   getCity: () => CityService | null,
   getOrchestrator: () => AccountDeleteOrchestratorDeps | null,
 ) {
-  const ops = buildOpsService(deps, getCity);
+  let identityRef: IdentityService | null = null;
+  let worldRef: WorldService | null = null;
+  const ops = buildOpsService(
+    deps,
+    getCity,
+    () => identityRef,
+    () => worldRef,
+  );
   const identity = buildIdentityService(deps, getCity, getOrchestrator);
+  identityRef = identity;
   const terrain = createTerrainService(deps.terrainStorage);
   const world = createWorldService({
     repository: deps.worldRepository,
@@ -214,6 +259,7 @@ function buildDomainServices(
       getCity()?.getNeighborCitySummaries(cityIds) ?? Promise.resolve(new Map()),
     socialPorts: buildWorldSocialPorts(identity, ops, getCity),
   });
+  worldRef = world;
   const trade = createTradeService({
     repository: deps.tradeRepository,
     now: deps.now,
@@ -259,6 +305,13 @@ export function createGameApp(deps: AppDependencies): GameApp {
     now: deps.now,
   };
   orchestratorRef = orchestratorDeps;
+  const adminRouter = createAdminRouter({
+    ops: services.ops,
+    verifier: createAdminAuthVerifier({
+      getSecret: deps.getAdminHmacSecret ?? (() => ''),
+    }),
+    now: deps.now,
+  });
   return {
     handle: createRouter({
       ops: services.ops,
@@ -268,6 +321,8 @@ export function createGameApp(deps: AppDependencies): GameApp {
       trade: services.trade,
       rateLimiter: deps.rateLimiter,
     }),
+    handleAdmin: adminRouter.handleAdmin,
+    handleAdminHttp: adminRouter.handleAdminHttp,
     handleAdCallback: deps.createAdCallback
       ? deps.createAdCallback({ trade: services.trade, now: deps.now })
       : unconfiguredAdCallback,

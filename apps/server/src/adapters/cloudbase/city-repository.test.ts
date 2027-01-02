@@ -1196,4 +1196,43 @@ describe('云开发 city 仓储', () => {
     const byRegion = await repo.listCitiesByRegion('c_1_1');
     expect(byRegion.map((c) => c.id).sort()).toEqual(['p1_1', 'p2_1']);
   });
+
+  it('listSyncAuditsInTimeRange 与 listOnlineRegionIds 批量契约', async () => {
+    const repo = createCloudbaseCityRepository();
+    seed('sync_audit', 'c1_1', { city_id: 'c1', checks: 12, updated_at: 1_500 });
+    seed('sync_audit', 'c2_1', { city_id: 'c2', checks: 8, updated_at: 1_900 });
+    seed('sync_audit', 'c3_1', { city_id: 'c3', checks: 99, updated_at: 2_500 });
+
+    const page1 = await repo.listSyncAuditsInTimeRange({ startMs: 1_000, endMs: 2_000, limit: 1 });
+    expect(page1).toEqual([{ id: 'c1_1', city_id: 'c1', checks: 12 }]);
+    const page2 = await repo.listSyncAuditsInTimeRange({
+      startMs: 1_000,
+      endMs: 2_000,
+      limit: 1,
+      afterId: 'c1_1',
+    });
+    expect(page2).toEqual([{ id: 'c2_1', city_id: 'c2', checks: 8 }]);
+
+    seed('city_summary', 'cs_1', {
+      city_id: 'cs_1',
+      region_id: 'c_1_1',
+      ended: false,
+      online_until: 5_000,
+    });
+    seed('city_summary', 'cs_2', {
+      city_id: 'cs_2',
+      region_id: 'c_1_2',
+      ended: true,
+      online_until: 9_000,
+    });
+    seed('city_summary', 'cs_3', {
+      city_id: 'cs_3',
+      region_id: 'c_1_3',
+      ended: false,
+      online_until: 2_000,
+    });
+
+    expect(await repo.listOnlineRegionIds([], 3_000)).toEqual([]);
+    expect(await repo.listOnlineRegionIds(['c_1_1', 'c_1_2', 'c_1_3'], 3_000)).toEqual(['c_1_1']);
+  });
 });
