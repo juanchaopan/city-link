@@ -6,13 +6,14 @@
 
 ## 目录
 
-| 目录            | 内容                                       |
-| --------------- | ------------------------------------------ |
-| `apps/client`   | 小游戏客户端，PixiJS，构建出网页版和微信版 |
-| `apps/server`   | `game` 云函数，微信云开发                  |
-| `libs/protocol` | 接口定义和协议版本                         |
-| `libs/sim`      | 两端共用的规则                             |
-| `libs/terrain`  | 地形和河网生成                             |
+| 目录            | 内容                                                       |
+| --------------- | ---------------------------------------------------------- |
+| `apps/client`   | 小游戏客户端，PixiJS，构建出网页版和微信版                 |
+| `apps/server`   | `game` 云函数，微信云开发                                  |
+| `libs/protocol` | 接口定义和协议版本                                         |
+| `libs/sim`      | 两端共用的规则                                             |
+| `libs/terrain`  | 地形和河网生成                                             |
+| `tools/ops`     | 运营工具，经 HMAC 管理通道查看费用估算、告警与调整运营开关 |
 
 ## 环境要求
 
@@ -127,3 +128,41 @@ $env:MINIPROGRAM_PRIVATE_KEY_PATH = '<代码上传密钥的路径>'; task deploy
 3. 在控制台给 `game` 设置环境变量 `TICK_BUDGET_MS=40000` 和 `OPEN_REGION_BATCH_SIZE=4`，保留原有的环境变量。
 
 升级后要回滚到 `config.json` 还是 3 秒的旧版本时，先在控制台删掉 `TICK_BUDGET_MS` 和 `OPEN_REGION_BATCH_SIZE`（默认值适合 3 秒），保留其他环境变量，再把超时改回 3 秒，然后部署旧版本。
+
+## 运营管理与成本保护（tools/ops）
+
+`tools/ops/cli.mjs` 通过无 `openid` 的 HMAC-SHA256 管理通道读写线上运营开关、预算与告警，也支持 `--memory` 本地内存后端演练。留存与渠道来源直接在微信小游戏后台查看，不在服务端或 CLI 另存。
+
+### 环境变量
+
+| 环境变量                | 配置位置     | 必填     | 说明                                                                                       |
+| ----------------------- | ------------ | -------- | ------------------------------------------------------------------------------------------ |
+| `ADMIN_HMAC_SECRET`     | 云函数与本机 | 远端必填 | HMAC-SHA256 管理通道共享密钥（建议 ≥ 16 字节）；未配置时管理通道一律拒绝                   |
+| `OPS_ALERT_WEBHOOK_URL` | 云函数       | 可选     | 告警推送 Webhook URL（企业微信/飞书等 JSON 文本入口，500 ms 超时，失败不阻塞 `tick`）      |
+| `OPS_ENDPOINT_URL`      | 本机         | 可选     | 云开发 HTTP 访问服务 `/ops` 地址；未设置时默认用 `MINIPROGRAM_PRIVATE_KEY_PATH` 直调云函数 |
+
+### 常用命令
+
+```bash
+# 查看运营总览（运营开关、本月估算费用与预算、免费环境到期、活动告警与失败任务）
+node tools/ops/cli.mjs status
+
+# 调整运营开关（60 秒内全实例生效，当前实例立即刷新）
+node tools/ops/cli.mjs set-switch invite_enabled false
+
+# 录入上月广告收入或手动覆盖月度上限（单位：元，下限 100 元）
+node tools/ops/cli.mjs set-budget --month 2026-12 --ad-revenue 260.50
+node tools/ops/cli.mjs set-budget --manual-cap 300
+
+# 配置免费环境到期日提醒或标记已转为付费环境
+node tools/ops/cli.mjs set-free-env --plan free --expires 2027-01-15 --remind-days 7
+node tools/ops/cli.mjs set-free-env --plan paid
+
+# 确认告警、手动执行成本与延迟巡检、重跑失败的后台任务
+node tools/ops/cli.mjs ack-alerts --all
+node tools/ops/cli.mjs run-cost-check --date 2026-12-31
+node tools/ops/cli.mjs retry-job --job-id daily_maint_20270101
+
+# 使用本地内存后端演练（无需云环境与密钥）
+node tools/ops/cli.mjs status --memory
+```
