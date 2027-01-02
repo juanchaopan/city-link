@@ -386,13 +386,17 @@ interface BudgetRolloverCasResult {
 async function syncRolloverAlerts(
   deps: OpsCostMonitorDeps,
   rollover: BudgetRolloverCasResult,
+  oldStateMonth: string,
   targetMonth: string,
   triggeredAlerts: OpsAlertItem[],
 ): Promise<void> {
   const resolveIds: string[] = [];
-  if (rollover.oldMonth !== targetMonth) {
-    resolveIds.push(`cost_near_limit:${rollover.oldMonth}`);
-    resolveIds.push(`cost_limit_exceeded:${rollover.oldMonth}`);
+  const expiredMonths = new Set<string>([rollover.oldMonth, oldStateMonth]);
+  for (const month of expiredMonths) {
+    if (month !== targetMonth) {
+      resolveIds.push(`cost_near_limit:${month}`);
+      resolveIds.push(`cost_limit_exceeded:${month}`);
+    }
   }
   if (rollover.resolvedPrevMonth) {
     resolveIds.push(`ad_revenue_missing:${rollover.resolvedPrevMonth}`);
@@ -454,6 +458,55 @@ function computeBudgetRolloverStep(
   };
 }
 
+async function ensureInitialBudgetConfig(
+  deps: OpsCostMonitorDeps,
+  anchorMonth: string,
+): Promise<OpsBudgetConfig> {
+  return mutateSwitchDocCas(
+    deps.switchRepository,
+    COST_BUDGET_CONFIG_KEY,
+    deps.now,
+    (raw, nowMs) => {
+      if (isPlainRecord(raw)) {
+        const parsed = parseBudgetConfig(raw, nowMs);
+        return { nextValue: parsed, result: parsed, changed: false };
+      }
+      const initial: OpsBudgetConfig = {
+        ...defaultBudgetConfig(nowMs),
+        currentMonth: anchorMonth,
+      };
+      return { nextValue: initial, result: initial, changed: true };
+    },
+  );
+}
+
+async function loadOrInitBudgetAndState(
+  deps: OpsCostMonitorDeps,
+  calendarMonth: string,
+  nowMs: number,
+): Promise<{ budget: OpsBudgetConfig; state: CostMonitorStateDoc }> {
+  if (!deps.switchRepository) {
+    const budget = defaultBudgetConfig(nowMs);
+    return { budget, state: defaultMonitorState(budget.currentMonth) };
+  }
+  const [rawBudgetDoc, rawStateDoc] = await Promise.all([
+    deps.switchRepository.getSwitch(COST_BUDGET_CONFIG_KEY),
+    deps.switchRepository.getSwitch(COST_MONITOR_STATE_KEY),
+  ]);
+  const persistedStateMonth = isPlainRecord(rawStateDoc?.value)
+    ? readYearMonthOrFallback(rawStateDoc.value.month, calendarMonth)
+    : null;
+  const anchorMonth =
+    persistedStateMonth !== null && persistedStateMonth < calendarMonth
+      ? persistedStateMonth
+      : calendarMonth;
+  const budget = isPlainRecord(rawBudgetDoc?.value)
+    ? parseBudgetConfig(rawBudgetDoc.value, nowMs)
+    : await ensureInitialBudgetConfig(deps, anchorMonth);
+  const state = parseMonitorState(rawStateDoc?.value, budget.currentMonth);
+  return { budget, state };
+}
+
 async function rolloverBudgetAndStateToMonth(
   deps: OpsCostMonitorDeps,
   targetMonth: string,
@@ -466,29 +519,41 @@ async function rolloverBudgetAndStateToMonth(
     (raw, nowMs) => computeBudgetRolloverStep(raw, targetMonth, nowMs),
   );
 
-  const state = await mutateSwitchDocCas(
-    deps.switchRepository,
-    COST_MONITOR_STATE_KEY,
-    deps.now,
-    (raw) => {
-      const current = parseMonitorState(raw, targetMonth);
-      if (current.month === targetMonth) {
-        return { nextValue: current, result: current, changed: false };
-      }
-      const next: CostMonitorStateDoc = {
-        ...current,
-        month: targetMonth,
-        monthToDateFen: 0,
-        projectedMonthlyFen: 0,
-        daysEvaluated: 0,
-        autoPausedMonth: null,
+  const stateOutcome = await mutateSwitchDocCas<{
+    state: CostMonitorStateDoc;
+    oldStateMonth: string;
+  }>(deps.switchRepository, COST_MONITOR_STATE_KEY, deps.now, (raw) => {
+    const current = parseMonitorState(raw, targetMonth);
+    if (current.month === targetMonth) {
+      return {
+        nextValue: current,
+        result: { state: current, oldStateMonth: current.month },
+        changed: false,
       };
-      return { nextValue: next, result: next, changed: true };
-    },
-  );
+    }
+    const next: CostMonitorStateDoc = {
+      ...current,
+      month: targetMonth,
+      monthToDateFen: 0,
+      projectedMonthlyFen: 0,
+      daysEvaluated: 0,
+      autoPausedMonth: null,
+    };
+    return {
+      nextValue: next,
+      result: { state: next, oldStateMonth: current.month },
+      changed: true,
+    };
+  });
 
-  await syncRolloverAlerts(deps, rollover, targetMonth, triggeredAlerts);
-  return { budget: rollover.budget, state };
+  await syncRolloverAlerts(
+    deps,
+    rollover,
+    stateOutcome.oldStateMonth,
+    targetMonth,
+    triggeredAlerts,
+  );
+  return { budget: rollover.budget, state: stateOutcome.state };
 }
 
 function upsertSnapshotAndRecomputeMonth(
@@ -507,13 +572,17 @@ function upsertSnapshotAndRecomputeMonth(
   const daysInMonth = daysInMonthOf(state.month);
   const projectedMonthlyFen =
     daysEvaluated > 0 ? ceilDiv(monthToDateFen * daysInMonth, daysEvaluated) : 0;
+  const lastEvaluatedDate =
+    state.lastEvaluatedDate === null || snapshot.beijingDate > state.lastEvaluatedDate
+      ? snapshot.beijingDate
+      : state.lastEvaluatedDate;
 
   return {
     ...state,
     monthToDateFen,
     projectedMonthlyFen,
     daysEvaluated,
-    lastEvaluatedDate: snapshot.beijingDate,
+    lastEvaluatedDate,
     dailySnapshots: nextSnapshots,
   };
 }
@@ -636,89 +705,128 @@ export async function evaluateFreeEnvExpiry(
 
 async function runSingleDayCostEvaluation(
   deps: OpsCostMonitorDeps,
-  budget: OpsBudgetConfig,
-  targetDate: string,
-  nowMs: number,
-  triggeredAlerts: OpsAlertItem[],
+  params: {
+    budget: OpsBudgetConfig;
+    targetDate: string;
+    force: boolean;
+    nowMs: number;
+    triggeredAlerts: OpsAlertItem[];
+    precomputedMetrics?: DailyHumanCostMetrics;
+  },
 ): Promise<{ snapshot: OpsDailyCostSnapshot; state: CostMonitorStateDoc }> {
-  const { dayStartMs, dayEndMs } = beijingDateRangeMs(targetDate);
-  const [syncIntervalSec, settlementCycleSec, metrics] = await Promise.all([
-    deps.getSyncIntervalSec(),
-    deps.getSettlementCycleSec(),
-    deps.loadDailyHumanCostMetrics
-      ? deps.loadDailyHumanCostMetrics({ beijingDate: targetDate, dayStartMs, dayEndMs })
+  const { dayStartMs, dayEndMs } = beijingDateRangeMs(params.targetDate);
+  const metricsPromise = params.precomputedMetrics
+    ? Promise.resolve(params.precomputedMetrics)
+    : deps.loadDailyHumanCostMetrics
+      ? deps.loadDailyHumanCostMetrics({ beijingDate: params.targetDate, dayStartMs, dayEndMs })
       : Promise.resolve({
           humanDau: 0,
           humanActiveCities: 0,
           humanSyncCount: 0,
           activeRegions: 0,
-        }),
+        });
+  const [syncIntervalSec, settlementCycleSec, metrics] = await Promise.all([
+    deps.getSyncIntervalSec(),
+    deps.getSettlementCycleSec(),
+    metricsPromise,
   ]);
   const snapshot = computeDailyCostSnapshot({
-    beijingDate: targetDate,
+    beijingDate: params.targetDate,
     metrics,
     syncIntervalSec,
     settlementCycleSec,
-    evaluatedAt: nowMs,
+    evaluatedAt: params.nowMs,
   });
-  let state = await mutateSwitchDocCas(
+  const { state: updatedState, previousLastEvaluatedDate } = await mutateSwitchDocCas(
     deps.switchRepository,
     COST_MONITOR_STATE_KEY,
     deps.now,
     (raw) => {
-      const current = parseMonitorState(raw, budget.currentMonth);
+      const current = parseMonitorState(raw, params.budget.currentMonth);
       const updated = upsertSnapshotAndRecomputeMonth(current, snapshot);
-      return { nextValue: updated, result: updated, changed: true };
+      return {
+        nextValue: updated,
+        result: { state: updated, previousLastEvaluatedDate: current.lastEvaluatedDate },
+        changed: true,
+      };
     },
   );
-  state = await applyCostThresholds(deps, budget, state, triggeredAlerts);
-  return { snapshot, state };
+  const targetMonth = params.targetDate.slice(0, 7);
+  const shouldApplyThresholds =
+    targetMonth === updatedState.month &&
+    (params.force ||
+      previousLastEvaluatedDate === null ||
+      snapshot.beijingDate >= previousLastEvaluatedDate);
+  const finalState = shouldApplyThresholds
+    ? await applyCostThresholds(deps, params.budget, updatedState, params.triggeredAlerts)
+    : updatedState;
+  return { snapshot, state: finalState };
+}
+
+async function rolloverIfBehindMonth(
+  deps: OpsCostMonitorDeps,
+  current: { budget: OpsBudgetConfig; state: CostMonitorStateDoc },
+  targetMonth: string,
+  triggeredAlerts: OpsAlertItem[],
+): Promise<{ budget: OpsBudgetConfig; state: CostMonitorStateDoc }> {
+  if (targetMonth <= current.budget.currentMonth && targetMonth <= current.state.month) {
+    return current;
+  }
+  return rolloverBudgetAndStateToMonth(deps, targetMonth, triggeredAlerts);
 }
 
 /** 执行单日成本估算、月度结转、80%/100% 阈值保护与免费环境到期检查。 */
 export async function evaluateDailyCostAndFreeEnv(
   deps: OpsCostMonitorDeps,
-  options: { beijingDate?: string; force?: boolean; nowMs?: number } = {},
+  options: {
+    beijingDate?: string;
+    force?: boolean;
+    nowMs?: number;
+    precomputedMetrics?: DailyHumanCostMetrics;
+  } = {},
 ): Promise<EvaluateDailyCostResult> {
   const nowMs = options.nowMs ?? deps.now();
+  const todayDate = formatBeijingDate(nowMs);
   const targetDate = options.beijingDate ?? previousBeijingDate(nowMs);
+  if (targetDate > todayDate) {
+    throw new AppError('BAD_REQUEST', '估算日期不能晚于当前北京时间日期');
+  }
+
+  const calendarMonth = todayDate.slice(0, 7);
   const targetMonth = targetDate.slice(0, 7);
-  const calendarMonth = formatBeijingMonth(nowMs);
+  const cappedTargetMonth = targetMonth < calendarMonth ? targetMonth : calendarMonth;
   const triggeredAlerts: OpsAlertItem[] = [];
 
-  let budget = await readBudgetConfig(deps.switchRepository, nowMs);
-  let state = await readCostMonitorState(deps.switchRepository, budget.currentMonth);
-  if (targetMonth > budget.currentMonth) {
-    const rolled = await rolloverBudgetAndStateToMonth(deps, targetMonth, triggeredAlerts);
-    budget = rolled.budget;
-    state = rolled.state;
-  }
+  let current = await loadOrInitBudgetAndState(deps, calendarMonth, nowMs);
+  current = await rolloverIfBehindMonth(deps, current, cappedTargetMonth, triggeredAlerts);
 
   let evaluated = false;
   let snapshot: OpsDailyCostSnapshot | null =
-    state.dailySnapshots.find((s) => s.beijingDate === targetDate) ?? null;
+    current.state.dailySnapshots.find((s) => s.beijingDate === targetDate) ?? null;
 
-  if (options.force === true || state.lastEvaluatedDate !== targetDate) {
-    const evalOut = await runSingleDayCostEvaluation(
-      deps,
-      budget,
+  if (options.force === true || current.state.lastEvaluatedDate !== targetDate) {
+    const evalOut = await runSingleDayCostEvaluation(deps, {
+      budget: current.budget,
       targetDate,
+      force: options.force === true,
       nowMs,
       triggeredAlerts,
-    );
+      precomputedMetrics: options.precomputedMetrics,
+    });
     snapshot = evalOut.snapshot;
-    state = evalOut.state;
+    current = { budget: current.budget, state: evalOut.state };
     evaluated = true;
   }
 
-  if (calendarMonth > budget.currentMonth) {
-    const rolled = await rolloverBudgetAndStateToMonth(deps, calendarMonth, triggeredAlerts);
-    budget = rolled.budget;
-    state = rolled.state;
-  }
-
+  current = await rolloverIfBehindMonth(deps, current, calendarMonth, triggeredAlerts);
   await evaluateFreeEnvExpiry(deps, nowMs, triggeredAlerts);
-  return { evaluated, snapshot, cost: buildCostSummary(budget, state), budget, triggeredAlerts };
+  return {
+    evaluated,
+    snapshot,
+    cost: buildCostSummary(current.budget, current.state),
+    budget: current.budget,
+    triggeredAlerts,
+  };
 }
 
 function computeUpdatedBudgetCap(

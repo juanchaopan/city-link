@@ -40,11 +40,24 @@ export type DailyMaintenanceSubStage =
   | 'players'
   | 'border_pairs';
 
+export type DailyCostMonitorStage = 'online_humans' | 'active_cities' | 'sync_audits' | 'evaluate';
+
+export interface DailyCostMonitorCursor {
+  beijingDate: string;
+  stage: DailyCostMonitorStage;
+  afterId?: string;
+  humanDau: number;
+  humanActiveCities: number;
+  humanSyncCount: number;
+  activeRegionIds: string[];
+}
+
 export interface DailyMaintenanceCursor {
   phase: DailyMaintenancePhase;
   afterId?: string;
   countrySeqAfter?: number;
   subStage?: DailyMaintenanceSubStage;
+  costMonitor?: DailyCostMonitorCursor;
 }
 
 export interface DailyMaintenanceInput {
@@ -105,6 +118,13 @@ const VALID_DAILY_MAINT_SUBSTAGES = new Set<string>([
   'border_pairs',
 ]);
 
+const VALID_COST_MONITOR_STAGES = new Set<string>([
+  'online_humans',
+  'active_cities',
+  'sync_audits',
+  'evaluate',
+]);
+
 export function parseAccountDeleteCursor(raw: unknown): AccountDeleteCursor | undefined {
   if (typeof raw !== 'object' || raw === null) return undefined;
   const phase = (raw as Record<string, unknown>).phase;
@@ -133,6 +153,52 @@ function readOptionalNonEmptyString(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined;
 }
 
+function isValidBeijingDateString(value: string | undefined): value is string {
+  return value !== undefined && /^\d{4}-\d{2}-\d{2}$/.test(value);
+}
+
+function parseUniqueStringArray(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (typeof item === 'string' && item.length > 0) seen.add(item);
+  }
+  return Array.from(seen);
+}
+
+function parseCostMonitorCounts(
+  record: Record<string, unknown>,
+): { humanDau: number; humanActiveCities: number; humanSyncCount: number } | undefined {
+  const humanDau = readOptionalNonNegInt(record.humanDau);
+  const humanActiveCities = readOptionalNonNegInt(record.humanActiveCities);
+  const humanSyncCount = readOptionalNonNegInt(record.humanSyncCount);
+  if (humanDau === undefined || humanActiveCities === undefined || humanSyncCount === undefined) {
+    return undefined;
+  }
+  return { humanDau, humanActiveCities, humanSyncCount };
+}
+
+function parseDailyCostMonitorCursor(raw: unknown): DailyCostMonitorCursor | undefined {
+  if (typeof raw !== 'object' || raw === null) return undefined;
+  const record = raw as Record<string, unknown>;
+  const beijingDate = readOptionalNonEmptyString(record.beijingDate);
+  const stage = readOptionalNonEmptyString(record.stage);
+  if (!isValidBeijingDateString(beijingDate) || !stage || !VALID_COST_MONITOR_STAGES.has(stage)) {
+    return undefined;
+  }
+  const counts = parseCostMonitorCounts(record);
+  const activeRegionIds = parseUniqueStringArray(record.activeRegionIds);
+  if (!counts || !activeRegionIds) return undefined;
+  const afterId = readOptionalNonEmptyString(record.afterId);
+  return {
+    beijingDate,
+    stage: stage as DailyCostMonitorStage,
+    ...(afterId ? { afterId } : {}),
+    ...counts,
+    activeRegionIds,
+  };
+}
+
 export function parseDailyMaintenanceCursor(raw: unknown): DailyMaintenanceCursor | undefined {
   if (typeof raw !== 'object' || raw === null) return undefined;
   const record = raw as Record<string, unknown>;
@@ -143,11 +209,13 @@ export function parseDailyMaintenanceCursor(raw: unknown): DailyMaintenanceCurso
   const afterId = readOptionalNonEmptyString(record.afterId);
   const seq = readOptionalNonNegInt(record.countrySeqAfter);
   const subStage = readOptionalNonEmptyString(record.subStage);
+  const costMonitor = parseDailyCostMonitorCursor(record.costMonitor);
   if (afterId) cursor.afterId = afterId;
   if (seq !== undefined) cursor.countrySeqAfter = seq;
   if (subStage && VALID_DAILY_MAINT_SUBSTAGES.has(subStage)) {
     cursor.subStage = subStage as DailyMaintenanceSubStage;
   }
+  if (costMonitor) cursor.costMonitor = costMonitor;
   return cursor;
 }
 

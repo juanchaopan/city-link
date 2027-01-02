@@ -24,7 +24,7 @@ export function canonicalJsonStringify(value) {
 
 /** 构造管理通道 HMAC 签名原串（移除顶层 adminAuth 与 undefined 后计算规范 JSON 的 SHA-256）。 */
 export function buildAdminSigningString(payload, { actor, timestamp, nonce, action }) {
-  const cleanPayload = {};
+  const cleanPayload = Object.create(null);
   for (const [key, value] of Object.entries(payload)) {
     if (key !== 'adminAuth' && value !== undefined) {
       cleanPayload[key] = value;

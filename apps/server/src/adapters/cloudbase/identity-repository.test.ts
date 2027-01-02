@@ -155,6 +155,26 @@ describe('云开发 identity 仓储', () => {
     expect(queries).toEqual([{ _id: { $in: ['player-a', 'player-b', 'missing'] } }]);
   });
 
+  it('findPlayersByIds 超过 100 个 ID 时按 100 条分片查询且不截断结果', async () => {
+    const repo = createCloudbaseIdentityRepository();
+    const ids: string[] = [];
+    for (let i = 0; i < 205; i += 1) {
+      const id = `player_chunk_${String(i).padStart(3, '0')}`;
+      ids.push(id);
+      fake.table('player').set(id, { ...makeSamplePlayer(id), _id: id });
+    }
+
+    const batchSizes: number[] = [];
+    fake.onCall = ({ where }) => {
+      const inList = (where?._id as { $in?: unknown[] } | undefined)?.$in;
+      if (Array.isArray(inList)) batchSizes.push(inList.length);
+    };
+
+    const found = await repo.findPlayersByIds([...ids, ids[0] ?? '']);
+    expect(found).toHaveLength(205);
+    expect(batchSizes).toEqual([100, 100, 5]);
+  });
+
   it('findPlayerById 与 findPlayerByOpenidHash 兼容缺失 levels_rewarded 与 guide_connect_done 的旧文档', async () => {
     const repo = createCloudbaseIdentityRepository();
     const legacy = makeSamplePlayer('player-legacy');

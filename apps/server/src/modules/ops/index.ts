@@ -37,6 +37,8 @@ export {
   type AccountDeletePhase,
   type BorderDeadlinesTickInput,
   type BorderDeadlinesTickOutcome,
+  type DailyCostMonitorCursor,
+  type DailyCostMonitorStage,
   type DailyHumanCostMetrics,
   type DailyHumanCostMetricsLoader,
   type DailyMaintenanceCursor,
@@ -66,4 +68,8 @@ export {
   type TickOptions,
   type TickResult,
 } from './service/ops-service';
-export { computeDailyCostSnapshot } from './service/ops-cost-monitor';
+export {
+  beijingDateRangeMs,
+  computeDailyCostSnapshot,
+  previousBeijingDate,
+} from './service/ops-cost-monitor';

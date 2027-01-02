@@ -73,6 +73,8 @@ import {
   type AccountDeleteJobInput,
   type AccountDeleteJobOutcome,
   type AccountDeletePhase,
+  type DailyCostMonitorCursor,
+  type DailyCostMonitorStage,
   type DailyMaintenanceCursor,
   type DailyMaintenanceInput,
   type DailyMaintenanceOutcome,
@@ -94,6 +96,8 @@ export type {
   AccountDeleteJobInput,
   AccountDeleteJobOutcome,
   AccountDeletePhase,
+  DailyCostMonitorCursor,
+  DailyCostMonitorStage,
   DailyHumanCostMetrics,
   DailyHumanCostMetricsLoader,
   DailyMaintenanceCursor,
@@ -279,7 +283,11 @@ export interface OpsService {
     beijingDate?: string;
     force?: boolean;
   }): Promise<OpsRunCostCheckResult>;
-  runDailyCostMonitor(input?: { nowMs?: number }): Promise<EvaluateDailyCostResult>;
+  runDailyCostMonitor(input?: {
+    nowMs?: number;
+    beijingDate?: string;
+    precomputedMetrics?: DailyHumanCostMetrics;
+  }): Promise<EvaluateDailyCostResult>;
   invalidateSwitchCache(): void;
   enqueueJob(kind: JobKind, key: string, payload?: Record<string, unknown>): Promise<JobDoc>;
   enqueueCityEndJob(cityId: string, endReason: string): Promise<JobDoc>;

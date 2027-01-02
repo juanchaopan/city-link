@@ -197,7 +197,7 @@ export function buildAdminSigningString(
   payload: Record<string, unknown>,
   params: { actor: string; timestamp: number; nonce: string; action: string },
 ): string {
-  const withoutAuth: Record<string, unknown> = {};
+  const withoutAuth = Object.create(null) as Record<string, unknown>;
   for (const [key, value] of Object.entries(payload)) {
     if (key === 'adminAuth' || value === undefined) continue;
     withoutAuth[key] = value;

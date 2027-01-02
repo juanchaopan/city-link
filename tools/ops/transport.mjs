@@ -31,7 +31,9 @@ function readRequiredSecret(env) {
   return secret;
 }
 
-/** 校验并规范化 OPS_ENDPOINT_URL：支持直接传完整 `/ops` 地址或基础域名（自动补 `/ops`）。 */
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+
+/** 校验并规范化 OPS_ENDPOINT_URL：支持直接传完整 `/ops` 地址或基础域名（自动补 `/ops`）；非本机地址强制 https。 */
 export function resolveOpsEndpointUrl(rawUrl) {
   let parsed;
   try {
@@ -41,6 +43,11 @@ export function resolveOpsEndpointUrl(rawUrl) {
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error('环境变量 OPS_ENDPOINT_URL 必须使用 http 或 https 协议');
+  }
+  if (parsed.protocol === 'http:' && !LOOPBACK_HOSTS.has(parsed.hostname)) {
+    throw new Error(
+      '环境变量 OPS_ENDPOINT_URL 仅允许对本机回环地址使用 http 协议，远端地址必须使用 https',
+    );
   }
   if (!/\/ops\/?$/.test(parsed.pathname)) {
     const basePath = parsed.pathname.replace(/\/+$/, '');
@@ -122,6 +129,26 @@ async function parseHttpJsonResponse(response) {
   }
 }
 
+function collectUrlSecrets(rawUrl) {
+  const parsed = new URL(rawUrl);
+  const secrets = [];
+  if (parsed.search.length > 0) {
+    secrets.push(parsed.search);
+    const rawQuery = parsed.search.slice(1);
+    if (rawQuery.length > 0) secrets.push(rawQuery);
+  }
+  if (parsed.password.length > 0) {
+    secrets.push(parsed.password);
+    try {
+      const decoded = decodeURIComponent(parsed.password);
+      if (decoded.length > 0) secrets.push(decoded);
+    } catch {
+      // 忽略非标准百分比编码
+    }
+  }
+  return secrets;
+}
+
 async function invokeHttpTransport(payload, { endpointUrl, secret, options }) {
   const url = resolveOpsEndpointUrl(endpointUrl);
   const timeoutMs = options.timeoutMs ?? DEFAULT_OPS_HTTP_TIMEOUT_MS;
@@ -131,7 +158,7 @@ async function invokeHttpTransport(payload, { endpointUrl, secret, options }) {
     timestamp: options.now ? options.now() : undefined,
     nonce: options.nonce,
   });
-  const sensitive = [secret, signed.adminAuth.signature];
+  const sensitive = [secret, signed.adminAuth.signature, ...collectUrlSecrets(url)];
 
   let response;
   try {
@@ -139,6 +166,7 @@ async function invokeHttpTransport(payload, { endpointUrl, secret, options }) {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(signed),
+      redirect: 'error',
       signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (error) {

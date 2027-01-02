@@ -69,6 +69,48 @@ describe('tools/ops/sign.mjs 与服务端 hmac.ts 逐字节一致', () => {
     );
   });
 
+  it('顶层 __proto__ 属性参与规范签名且与服务端逐字节一致，注入 __proto__ 会导致服务端拒绝', async () => {
+    const base = JSON.parse('{"protocolVersion":17,"action":"ops.getStatus"}');
+    const withNullProto = JSON.parse(
+      '{"__proto__":null,"protocolVersion":17,"action":"ops.getStatus"}',
+    );
+    const withEvilProto = JSON.parse(
+      '{"__proto__":{"evil":true},"protocolVersion":17,"action":"ops.getStatus"}',
+    );
+    const params = {
+      actor: 'admin',
+      timestamp: FIXED_NOW_MS,
+      nonce: 'nonce-proto-0001',
+      action: 'ops.getStatus',
+    };
+
+    expect(buildAdminSigningString(withNullProto, params)).toBe(
+      serverBuildAdminSigningString(withNullProto, params),
+    );
+    expect(buildAdminSigningString(withEvilProto, params)).toBe(
+      serverBuildAdminSigningString(withEvilProto, params),
+    );
+    expect(buildAdminSigningString(withNullProto, params)).not.toBe(
+      buildAdminSigningString(base, params),
+    );
+    expect(buildAdminSigningString(withEvilProto, params)).not.toBe(
+      buildAdminSigningString(base, params),
+    );
+
+    const server = createMemoryServer({
+      now: () => FIXED_NOW_MS,
+      pregenerateInitialRegion: false,
+      adminHmacSecret: TEST_SECRET,
+    });
+    const signed = signAdminRequest(base, {
+      secret: TEST_SECRET,
+      timestamp: FIXED_NOW_MS,
+      nonce: 'nonce-proto-0002',
+    });
+    const tampered = JSON.parse(JSON.stringify(signed).replace('{', '{"__proto__":{"evil":true},'));
+    expect(await server.callAdmin(tampered)).toMatchObject({ ok: false, code: 'UNAUTHORIZED' });
+  });
+
   it('缺少或空白 secret 时抛错且不泄露密钥', () => {
     expect(() =>
       signAdminRequest({ protocolVersion: 17, action: 'ops.getStatus' }, { secret: '   ' }),
@@ -256,7 +298,7 @@ describe('tools/ops/cli.mjs 全 7 条子命令端到端测试（内存后端）'
 });
 
 describe('HTTP 通道（OPS_ENDPOINT_URL）与安全脱敏', () => {
-  it('自动补全 /ops 路径、支持完整 /ops 地址并拒绝非法协议', () => {
+  it('自动补全 /ops 路径、支持本机回环 http，拒绝非回环明文 http 与非法协议', () => {
     expect(resolveOpsEndpointUrl('https://ops.example.com')).toBe('https://ops.example.com/ops');
     expect(resolveOpsEndpointUrl('https://ops.example.com/api/')).toBe(
       'https://ops.example.com/api/ops',
@@ -264,11 +306,16 @@ describe('HTTP 通道（OPS_ENDPOINT_URL）与安全脱敏', () => {
     expect(resolveOpsEndpointUrl('https://ops.example.com/ops')).toBe(
       'https://ops.example.com/ops',
     );
+    expect(resolveOpsEndpointUrl('http://127.0.0.1:8080')).toBe('http://127.0.0.1:8080/ops');
+    expect(resolveOpsEndpointUrl('http://localhost:3000/ops')).toBe('http://localhost:3000/ops');
+    expect(resolveOpsEndpointUrl('http://[::1]:8080')).toBe('http://[::1]:8080/ops');
+    expect(() => resolveOpsEndpointUrl('http://ops.example.com/ops')).toThrow('必须使用 https');
+    expect(() => resolveOpsEndpointUrl('http://10.0.0.1:8080/ops')).toThrow('必须使用 https');
     expect(() => resolveOpsEndpointUrl('ftp://ops.example.com')).toThrow('http 或 https');
     expect(() => resolveOpsEndpointUrl('not-a-url')).toThrow('OPS_ENDPOINT_URL');
   });
 
-  it('发送 HMAC 签名 JSON 并与服务端 handleAdminHttp 完整互通', async () => {
+  it('发送 HMAC 签名 JSON（显式 redirect=error）并与服务端 handleAdminHttp 完整互通', async () => {
     const server = createMemoryServer({
       now: () => FIXED_NOW_MS,
       pregenerateInitialRegion: false,
@@ -304,13 +351,16 @@ describe('HTTP 通道（OPS_ENDPOINT_URL）与安全脱敏', () => {
     expect(result.exitCode).toBe(0);
     expect(calls[0].url).toBe('https://ops.example.com/v1/ops');
     expect(calls[0].init.method).toBe('POST');
+    expect(calls[0].init.redirect).toBe('error');
     expect(result.stdout).toContain('=== CityLink 运营状态');
   });
 
-  it('超时、非 2xx HTTP 状态、非法 JSON 与网络报错均不泄露密钥或签名', async () => {
+  it('超时、非 2xx HTTP 状态、非法 JSON 与网络报错均不泄露密钥、签名、URL 密码或查询令牌', async () => {
+    const urlPassword = 'url-secret-pass-999';
+    const urlToken = 'url-query-token-888';
     const env = {
       ADMIN_HMAC_SECRET: TEST_SECRET,
-      OPS_ENDPOINT_URL: 'https://ops.example.com/ops',
+      OPS_ENDPOINT_URL: `https://opsuser:${urlPassword}@ops.example.com/ops?token=${urlToken}`,
     };
 
     const timeoutFetch = vi.fn(() => {
@@ -353,10 +403,12 @@ describe('HTTP 通道（OPS_ENDPOINT_URL）与安全脱敏', () => {
     expect(errBadJson.message).toContain('非法的 JSON');
     expect(errBadJson.message).not.toContain(TEST_SECRET);
 
-    const leakyFetch = vi.fn((_url, init) => {
+    const leakyFetch = vi.fn((url, init) => {
       const parsed = JSON.parse(init.body);
       return Promise.reject(
-        new Error(`ECONNREFUSED secret=${TEST_SECRET} sig=${parsed.adminAuth.signature}`),
+        new Error(
+          `ECONNREFUSED url=${url} secret=${TEST_SECRET} sig=${parsed.adminAuth.signature}`,
+        ),
       );
     });
     const errLeaky = await sendOpsRequest(
@@ -364,6 +416,8 @@ describe('HTTP 通道（OPS_ENDPOINT_URL）与安全脱敏', () => {
       { env, fetchImpl: leakyFetch },
     ).catch((reason) => reason);
     expect(errLeaky.message).not.toContain(TEST_SECRET);
+    expect(errLeaky.message).not.toContain(urlPassword);
+    expect(errLeaky.message).not.toContain(urlToken);
     expect(errLeaky.message).toContain('[REDACTED]');
   });
 });

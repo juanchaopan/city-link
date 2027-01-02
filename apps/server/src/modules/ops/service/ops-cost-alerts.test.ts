@@ -8,12 +8,14 @@ import {
   createMemoryOpsSwitchRepository,
 } from '../../../adapters/memory/ops-repository';
 import { createMemoryDatabase } from '../../../adapters/memory/store';
+import { runDailyMaintenanceJob } from '../../../app-maintenance';
 import { collectDailyHumanCostMetrics } from '../../../app-ops-collectors';
 import { createMemoryServer } from '../../../memory';
 import { DAY_MS } from '../../shared';
 import { createCityForPlayer, mustPresent } from '../../../testing/account-city-test-helpers';
 import { OPS_ALERTS_STATE_KEY } from './ops-alerts';
 import { computeDailyCostSnapshot, FREE_ENV_CONFIG_KEY } from './ops-cost-monitor';
+import { parseDailyMaintenanceCursor } from './ops-job-runners';
 import { createOpsService, type TickHandlers } from './ops-service';
 
 function makeSilentHandlers(overrides: Partial<TickHandlers> = {}): TickHandlers {
@@ -555,5 +557,347 @@ describe('运营成本估算、预算保护、免费环境与告警监控', () =
     expect(metrics).toMatchObject({ humanDau: 1, humanActiveCities: 1, activeRegions: 1 });
 
     warnSpy.mockRestore();
+  });
+
+  it('首月从未调用 ops.setBudget 时，进入次月仍正确结转月份、清空月累计、发 ad_revenue_missing 并恢复次月阈值监控', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const db = createMemoryDatabase();
+    const switchRepo = createMemoryOpsSwitchRepository(db);
+    let nowMs = Date.UTC(2027, 0, 19, 20, 5, 0); // 2027-01-20 04:05 CST
+    let currentMetrics = {
+      humanDau: 50_000, // 首月触发超限告警
+      humanActiveCities: 100,
+      humanSyncCount: 1_000,
+      activeRegions: 10,
+    };
+    const ops = createOpsService({
+      now: () => nowMs,
+      switchRepository: switchRepo,
+      loadDailyHumanCostMetrics: () => Promise.resolve(currentMetrics),
+    });
+
+    // 1. 首月运行（从未调用 setBudget）：持久化 cost_budget_config 并触发 2027-01 超限告警
+    const janRun = await ops.runDailyCostMonitor();
+    expect(janRun.budget.currentMonth).toBe('2027-01');
+    expect(janRun.cost.monthToDateFen).toBeGreaterThanOrEqual(10_000);
+    expect(
+      (await ops.getAdminStatus()).activeAlerts.some((a) => a.id === 'cost_limit_exceeded:2027-01'),
+    ).toBe(true);
+
+    // 维护者在首月解锁停新
+    await ops.setOpsSwitch('new_player_paused', false);
+
+    // 2. 进入次月（2027-02-02 04:05 CST）：必须结转到 2027-02、发 ad_revenue_missing:2027-01、清首月超限告警并准确累加次月费用
+    nowMs = Date.UTC(2027, 1, 1, 20, 5, 0);
+    currentMetrics = {
+      humanDau: 1_000,
+      humanActiveCities: 1_000,
+      humanSyncCount: 10_000,
+      activeRegions: 200,
+    };
+    const febDay1 = await ops.runDailyCostMonitor();
+    expect(febDay1.budget.currentMonth).toBe('2027-02');
+    expect(febDay1.cost.month).toBe('2027-02');
+    expect(febDay1.cost.daysEvaluated).toBe(1);
+    expect(febDay1.cost.monthToDateFen).toBe(491);
+    expect(febDay1.triggeredAlerts.some((a) => a.id === 'ad_revenue_missing:2027-01')).toBe(true);
+    const febStatus = await ops.getAdminStatus();
+    expect(febStatus.activeAlerts.some((a) => a.id === 'cost_limit_exceeded:2027-01')).toBe(false);
+    expect(febStatus.cost.monthToDateFen).toBe(491);
+
+    // 3. 次月次日高费用超限 -> 自动停新与告警正常工作
+    nowMs = Date.UTC(2027, 1, 2, 20, 5, 0);
+    currentMetrics = {
+      humanDau: 50_000,
+      humanActiveCities: 100,
+      humanSyncCount: 1_000,
+      activeRegions: 10,
+    };
+    const febDay2 = await ops.runDailyCostMonitor();
+    expect(febDay2.cost.monthToDateFen).toBeGreaterThanOrEqual(10_000);
+    expect(await ops.isNewPlayerPaused()).toBe(true);
+    expect(febDay2.triggeredAlerts.some((a) => a.id === 'cost_limit_exceeded:2027-02')).toBe(true);
+
+    warnSpy.mockRestore();
+    errorSpy.mockRestore();
+  });
+
+  it('runCostCheck 拒绝未来日期，且回溯过去月份或旧日期不倒退 lastEvaluatedDate、不重新锁回维护者手动解锁的 new_player_paused', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const db = createMemoryDatabase();
+    const switchRepo = createMemoryOpsSwitchRepository(db);
+    // 2027-01-15 04:05 CST（今日 2027-01-15，昨日 2027-01-14）
+    const nowMs = Date.UTC(2027, 0, 14, 20, 5, 0);
+    const ops = createOpsService({
+      now: () => nowMs,
+      switchRepository: switchRepo,
+      loadDailyHumanCostMetrics: () =>
+        Promise.resolve({
+          humanDau: 50_000,
+          humanActiveCities: 0,
+          humanSyncCount: 0,
+          activeRegions: 0,
+        }),
+    });
+
+    // 1. 未来日期 -> BAD_REQUEST
+    await expect(ops.runManualCostCheck({ beijingDate: '2027-01-16' })).rejects.toMatchObject({
+      code: 'BAD_REQUEST',
+    });
+
+    // 2. 正常评估 2027-01-14 触发自动停新，随后维护者手动解锁 new_player_paused = false
+    const jan14 = await ops.runDailyCostMonitor();
+    expect(jan14.cost.lastEvaluatedDate).toBe('2027-01-14');
+    expect(await ops.isNewPlayerPaused()).toBe(true);
+    await ops.setOpsSwitch('new_player_paused', false);
+    expect(await ops.isNewPlayerPaused()).toBe(false);
+
+    // 3. 回溯估算上月 2026-12-31（无论是否 force）-> lastEvaluatedDate 保持 2027-01-14 且不重新锁回停新
+    const dec31 = await ops.runManualCostCheck({ beijingDate: '2026-12-31', force: true });
+    expect(dec31.cost.lastEvaluatedDate).toBe('2027-01-14');
+    expect(await ops.isNewPlayerPaused()).toBe(false);
+
+    // 4. 非 force 回溯当月更早日期 2027-01-10 -> lastEvaluatedDate 保持 2027-01-14 且不重新锁回停新
+    const jan10 = await ops.runManualCostCheck({ beijingDate: '2027-01-10' });
+    expect(jan10.cost.lastEvaluatedDate).toBe('2027-01-14');
+    expect(await ops.isNewPlayerPaused()).toBe(false);
+
+    warnSpy.mockRestore();
+    errorSpy.mockRestore();
+  });
+
+  it('告警恢复路径回归：调高预算自动解除成本告警、任务第 4 次重试成功自动清除 job_failure、已确认告警超 7 天自动清理', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const db = createMemoryDatabase();
+    const switchRepo = createMemoryOpsSwitchRepository(db);
+    const jobRepo = createMemoryJobQueueRepository(db);
+    let nowMs = Date.UTC(2027, 0, 10, 20, 5, 0); // 2027-01-11 04:05 CST
+    let currentDau = 2_000; // 400 分/天，预测 12,400 >= 8,000（80% 预警，未超 10,000）
+    const ops = createOpsService({
+      now: () => nowMs,
+      switchRepository: switchRepo,
+      jobRepository: jobRepo,
+      generateId: createMemoryIdGenerator('ops-recovery'),
+      loadDailyHumanCostMetrics: () =>
+        Promise.resolve({
+          humanDau: currentDau,
+          humanActiveCities: 0,
+          humanSyncCount: 0,
+          activeRegions: 0,
+        }),
+    });
+
+    // 1a. 触发 cost_near_limit 后调高预算上限 -> 自动解除 cost_near_limit
+    await ops.runDailyCostMonitor();
+    expect(
+      (await ops.getAdminStatus()).activeAlerts.some((a) => a.id === 'cost_near_limit:2027-01'),
+    ).toBe(true);
+    await ops.setBudgetConfig({ manualCapOverrideFen: 30_000 });
+    expect(
+      (await ops.getAdminStatus()).activeAlerts.some((a) => a.id === 'cost_near_limit:2027-01'),
+    ).toBe(false);
+
+    // 1b. 次日触发 cost_limit_exceeded 后调高预算上限 -> 自动解除 cost_limit_exceeded
+    nowMs += DAY_MS;
+    currentDau = 120_000; // >= 30,000 分上限
+    await ops.runDailyCostMonitor();
+    expect(
+      (await ops.getAdminStatus()).activeAlerts.some((a) => a.id === 'cost_limit_exceeded:2027-01'),
+    ).toBe(true);
+    await ops.setBudgetConfig({ manualCapOverrideFen: 2_000_000 });
+    expect(
+      (await ops.getAdminStatus()).activeAlerts.some(
+        (a) => a.id === 'cost_limit_exceeded:2027-01' || a.id === 'cost_near_limit:2027-01',
+      ),
+    ).toBe(false);
+
+    // 2. job_queue 任务前 3 次失败触发 warn 告警，第 4 次成功自动清除 job_failure:<jobId>
+    await ops.enqueueJob('city_move_in', 'recover_on_4th', {});
+    let attempts = 0;
+    const flakyHandlers = makeSilentHandlers({
+      runCityMoveIn: () => {
+        attempts += 1;
+        if (attempts <= 3) return Promise.reject(new Error('transient'));
+        return Promise.resolve();
+      },
+    });
+    for (let i = 0; i < 3; i += 1) {
+      await ops.runTick({ budgetMs: 5_000 }, flakyHandlers);
+      nowMs += 2_000_000;
+    }
+    expect(
+      (await ops.getAdminStatus()).activeAlerts.some(
+        (a) => a.id === 'job_failure:city_move_in_recover_on_4th' && a.severity === 'warn',
+      ),
+    ).toBe(true);
+
+    await ops.runTick({ budgetMs: 5_000 }, flakyHandlers);
+    expect(attempts).toBe(4);
+    expect(db.jobs.get('city_move_in_recover_on_4th')?.state).toBe('done');
+    expect(
+      (await ops.getAdminStatus()).activeAlerts.some(
+        (a) => a.id === 'job_failure:city_move_in_recover_on_4th',
+      ),
+    ).toBe(false);
+
+    // 3. 已确认的不相关告警（job_failure）在 7 天内保留、超过 7 天后在下一次告警状态更新时自动清理出持久化列表
+    await ops.enqueueJob('city_move_in', 'stale_ack_job', {});
+    const alwaysFailHandlers = makeSilentHandlers({
+      runCityMoveIn: () => Promise.reject(new Error('persistent')),
+    });
+    for (let i = 0; i < 3; i += 1) {
+      await ops.runTick({ budgetMs: 5_000 }, alwaysFailHandlers);
+      nowMs += 2_000_000;
+    }
+    const staleAlertId = 'job_failure:city_move_in_stale_ack_job';
+    const acked = await ops.acknowledgeAlerts({ alertIds: [staleAlertId] });
+    expect(acked.acknowledgedCount).toBe(1);
+
+    // 6 天后仍在保留期内
+    nowMs += 6 * DAY_MS;
+    expect((await ops.getAdminStatus()).activeAlerts.some((a) => a.id === staleAlertId)).toBe(true);
+
+    // 超过 7 天后触发另一条不相关告警写入，已确认超期告警必须自动从持久化列表清理
+    nowMs += DAY_MS + 60_000;
+    await ops.setFreeEnvConfig({
+      plan: 'free',
+      expiresAt: nowMs + 3 * DAY_MS,
+      remindDaysBefore: 7,
+    });
+    const storedAlertsDoc = (await switchRepo.getSwitch(OPS_ALERTS_STATE_KEY))?.value as
+      { alerts?: OpsAlertItem[] } | undefined;
+    expect(storedAlertsDoc?.alerts?.some((a) => a.id === staleAlertId)).toBe(false);
+    expect((await ops.getAdminStatus()).activeAlerts.some((a) => a.id === staleAlertId)).toBe(
+      false,
+    );
+
+    warnSpy.mockRestore();
+    errorSpy.mockRestore();
+  });
+
+  it('cost_monitor 阶段命中 budgetDeadlineMs 时分段暂停并保存游标，后续 tick 续跑产出与一次性采集完全一致的费用估算', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    // 2027-01-11 04:05 CST，昨日为 2027-01-10
+    const baseNowMs = Date.UTC(2027, 0, 10, 20, 5, 0);
+    const yesterdayNoonMs = Date.UTC(2027, 0, 10, 4, 0, 0);
+    let clockMs = baseNowMs;
+    const server = createMemoryServer({ now: () => clockMs });
+
+    const h1 = await createCityForPlayer(server, 'cost-resume-h1', '真人一城');
+    const h2 = await createCityForPlayer(server, 'cost-resume-h2', '真人二城');
+    const b1 = await createCityForPlayer(server, 'cost-resume-b1', '机器一城');
+    mustPresent(server.database.players.get(h1.playerId), 'h1').last_online_at = yesterdayNoonMs;
+    mustPresent(server.database.players.get(h2.playerId), 'h2').last_online_at = yesterdayNoonMs;
+    const botPlayer = mustPresent(server.database.players.get(b1.playerId), 'b1');
+    botPlayer.kind = 'bot';
+    botPlayer.last_online_at = yesterdayNoonMs;
+
+    server.database.syncAudits.set(`${h1.cityId}_1`, {
+      id: `${h1.cityId}_1`,
+      city_id: h1.cityId,
+      game_date: 1,
+      checks: 150,
+      clips: 0,
+      clipped_money: 0,
+      clipped_tax: 0,
+      clipped_xp: 0,
+      last_reasons: [],
+      updated_at: yesterdayNoonMs,
+    });
+    server.database.syncAudits.set(`${b1.cityId}_1`, {
+      id: `${b1.cityId}_1`,
+      city_id: b1.cityId,
+      game_date: 1,
+      checks: 88_888,
+      clips: 0,
+      clipped_money: 0,
+      clipped_tax: 0,
+      clipped_xp: 0,
+      last_reasons: [],
+      updated_at: yesterdayNoonMs,
+    });
+
+    // 先算一次性采集的基准指标
+    const expectedMetrics = await collectDailyHumanCostMetrics(
+      { identity: server.app.identity, city: server.app.city },
+      {
+        dayStartMs: Date.UTC(2027, 0, 9, 16, 0, 0),
+        dayEndMs: Date.UTC(2027, 0, 10, 16, 0, 0),
+      },
+    );
+
+    // 每次阶段扫描推进虚拟时钟 1,000 ms，迫使单次 1,000 ms 预算必然中途暂停并走游标续跑
+    const origOnline = server.app.identity.listHumanPlayersOnlineInRange.bind(server.app.identity);
+    const origActive = server.app.identity.listHumanPlayersWithActiveCity.bind(server.app.identity);
+    const origAudits = server.app.city.listSyncAuditsInTimeRange.bind(server.app.city);
+    const spy1 = vi
+      .spyOn(server.app.identity, 'listHumanPlayersOnlineInRange')
+      .mockImplementation(async (inp) => {
+        const res = await origOnline(inp);
+        clockMs += 1_000;
+        return res;
+      });
+    const spy2 = vi
+      .spyOn(server.app.identity, 'listHumanPlayersWithActiveCity')
+      .mockImplementation(async (limit, afterId) => {
+        const res = await origActive(limit, afterId);
+        clockMs += 1_000;
+        return res;
+      });
+    const spy3 = vi
+      .spyOn(server.app.city, 'listSyncAuditsInTimeRange')
+      .mockImplementation(async (inp) => {
+        const res = await origAudits(inp);
+        clockMs += 1_000;
+        return res;
+      });
+
+    const deps = {
+      identity: server.app.identity,
+      city: server.app.city,
+      world: server.app.world,
+      trade: server.app.trade,
+      ops: server.app.ops,
+      now: () => clockMs,
+    };
+
+    let cursor = parseDailyMaintenanceCursor({ phase: 'cost_monitor' });
+    let steps = 0;
+    let completed = false;
+    while (!completed && steps < 10) {
+      steps += 1;
+      const outcome = await runDailyMaintenanceJob(deps, {
+        nowMs: baseNowMs,
+        budgetDeadlineMs: clockMs + 1_000,
+        cursor,
+      });
+      completed = outcome.completed;
+      if (!completed) {
+        expect(outcome.nextCursor?.phase).toBe('cost_monitor');
+        expect(outcome.nextCursor?.costMonitor).toBeDefined();
+        // 经 JSON 往返和游标解析器验证可持久化到 job_queue
+        cursor = parseDailyMaintenanceCursor(JSON.parse(JSON.stringify(outcome.nextCursor)));
+        expect(cursor).toEqual(outcome.nextCursor);
+      }
+    }
+
+    spy1.mockRestore();
+    spy2.mockRestore();
+    spy3.mockRestore();
+    warnSpy.mockRestore();
+
+    expect(completed).toBe(true);
+    expect(steps).toBeGreaterThan(1);
+    const status = await server.app.ops.getAdminStatus();
+    expect(status.cost.latestDaily).toMatchObject({
+      beijingDate: '2027-01-10',
+      humanDau: expectedMetrics.humanDau,
+      humanActiveCities: expectedMetrics.humanActiveCities,
+      humanSyncCount: expectedMetrics.humanSyncCount,
+      activeRegions: expectedMetrics.activeRegions,
+    });
   });
 });

@@ -11,6 +11,7 @@ import type {
 } from '../../modules/identity/repository/identity-repository';
 import {
   CLOUDBASE_MAX_LIMIT,
+  findDocsByIds,
   getDatabase,
   getDocOrNull,
   isCollectionNotExistError,
@@ -29,27 +30,37 @@ interface PlayerOpenidRecord {
   player_id: string;
 }
 
-interface StoredPlayerRecord extends Omit<
+type RawPlayerFields = Omit<
   NewPlayerRecord,
   'privacy_version' | 'privacy_agreed_at' | 'levels_rewarded' | 'guide_connect_done'
-> {
-  _id: string;
+> & {
   privacy_version?: number;
   privacy_agreed_at?: number | null;
   levels_rewarded?: number[];
   guide_connect_done?: boolean;
+};
+
+interface StoredPlayerRecord extends RawPlayerFields {
+  _id: string;
+}
+
+interface RawPlayerDoc extends RawPlayerFields {
+  id: string;
+}
+
+function normalizePlayerDoc(doc: RawPlayerDoc): PlayerDoc {
+  return {
+    ...doc,
+    privacy_version: doc.privacy_version ?? 0,
+    privacy_agreed_at: doc.privacy_agreed_at ?? null,
+    levels_rewarded: Array.isArray(doc.levels_rewarded) ? [...doc.levels_rewarded] : [],
+    guide_connect_done: Boolean(doc.guide_connect_done),
+  };
 }
 
 function toPlayerDoc(record: StoredPlayerRecord): PlayerDoc {
   const { _id, ...fields } = record;
-  return {
-    id: _id,
-    ...fields,
-    privacy_version: fields.privacy_version ?? 0,
-    privacy_agreed_at: fields.privacy_agreed_at ?? null,
-    levels_rewarded: Array.isArray(fields.levels_rewarded) ? [...fields.levels_rewarded] : [],
-    guide_connect_done: Boolean(fields.guide_connect_done),
-  };
+  return normalizePlayerDoc({ id: _id, ...fields });
 }
 
 async function findPlayerByHash(openidHash: string): Promise<PlayerDoc | null> {
@@ -351,15 +362,8 @@ export function createCloudbaseIdentityRepository(): IdentityRepository {
       return result.data[0] ? toPlayerDoc(result.data[0]) : null;
     },
     async findPlayersByIds(playerIds) {
-      if (playerIds.length === 0) return [];
-      const uniqueIds = Array.from(new Set(playerIds));
-      const db = getDatabase();
-      const result = await db
-        .collection(PLAYER_COLLECTION)
-        .where({ _id: db.command.in(uniqueIds) })
-        .limit(CLOUDBASE_MAX_LIMIT)
-        .get<StoredPlayerRecord>();
-      return result.data.map(toPlayerDoc);
+      const docs = await findDocsByIds<RawPlayerDoc>(getDatabase(), PLAYER_COLLECTION, playerIds);
+      return docs.map(normalizePlayerDoc);
     },
     createPlayerWithOpenid: createPlayerTx,
     async updateLastOnlineAt(playerId, lastOnlineAt) {

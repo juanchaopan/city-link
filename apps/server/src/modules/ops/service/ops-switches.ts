@@ -154,14 +154,18 @@ async function normalizePauseBorderDeadlinesInput(
   nowMs: number,
 ): Promise<OpsPauseBorderDeadlinesValue> {
   if (typeof value === 'boolean') {
-    if (value) return { active: true, pausedAt: nowMs };
     const current = parsePauseBorderDeadlinesSwitch(
       (await switchRepository.getSwitch(PAUSE_BORDER_DEADLINES_KEY))?.value,
     );
-    return { active: false, pausedAt: current.pausedAt };
+    return value
+      ? { active: true, pausedAt: current.pausedAt ?? nowMs }
+      : { active: false, pausedAt: current.pausedAt };
   }
   if (value.active && value.pausedAt === null) {
-    return { active: true, pausedAt: nowMs };
+    const current = parsePauseBorderDeadlinesSwitch(
+      (await switchRepository.getSwitch(PAUSE_BORDER_DEADLINES_KEY))?.value,
+    );
+    return { active: true, pausedAt: current.pausedAt ?? nowMs };
   }
   return value;
 }

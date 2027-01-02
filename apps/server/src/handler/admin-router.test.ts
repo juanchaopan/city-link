@@ -60,7 +60,7 @@ describe('无 openid HMAC 管理通道与鉴权路由', () => {
     // 3. 重放已成功使用的 nonce -> UNAUTHORIZED
     expect(await server.callAdmin(valid)).toMatchObject({ ok: false, code: 'UNAUTHORIZED' });
 
-    // 4. 篡改请求体字段 -> UNAUTHORIZED
+    // 4. 篡改请求体字段 -> UNAUTHORIZED（含注入顶层 __proto__）
     const signedSwitch = signAdminRequest(
       {
         action: 'ops.setSwitch',
@@ -74,6 +74,22 @@ describe('无 openid HMAC 管理通道与鉴权路由', () => {
       ok: false,
       code: 'UNAUTHORIZED',
     });
+
+    const protoNullRaw = JSON.stringify(signedSwitch).replace('{', '{"__proto__":null,');
+    const protoObjRaw = JSON.stringify(signedSwitch).replace('{', '{"__proto__":{"evil":true},');
+    expect(
+      await server.callAdmin(JSON.parse(protoNullRaw) as Record<string, unknown>),
+    ).toMatchObject({ ok: false, code: 'UNAUTHORIZED' });
+    expect(
+      await server.callAdmin(JSON.parse(protoObjRaw) as Record<string, unknown>),
+    ).toMatchObject({ ok: false, code: 'UNAUTHORIZED' });
+    const protoHttp = await server.handleAdminHttp({
+      httpMethod: 'POST',
+      path: '/ops',
+      body: protoObjRaw,
+    });
+    expect(protoHttp.statusCode).toBe(200);
+    expect(JSON.parse(protoHttp.body)).toMatchObject({ ok: false, code: 'UNAUTHORIZED' });
 
     // 5. 超出 ±5 分钟时间窗（过旧与过新）-> UNAUTHORIZED
     const tooOld = signAdminRequest(
@@ -178,7 +194,7 @@ describe('无 openid HMAC 管理通道与鉴权路由', () => {
     );
     expect(await server.callAdmin(badBudget)).toMatchObject({ ok: false, code: 'BAD_REQUEST' });
 
-    // 5. HTTP POST /ops 请求体超过 64 KB -> HTTP 413 + BAD_REQUEST
+    // 5. HTTP POST /ops 请求体超过 64 KB（明文与 base64）-> HTTP 413；非法 base64 与非法填充 -> HTTP 400
     const hugeBody = JSON.stringify({
       action: 'ops.getStatus',
       protocolVersion: PROTOCOL_VERSION,
@@ -191,6 +207,43 @@ describe('无 openid HMAC 管理通道与鉴权路由', () => {
     });
     expect(tooLarge.statusCode).toBe(413);
     expect(JSON.parse(tooLarge.body)).toMatchObject({ ok: false, code: 'BAD_REQUEST' });
+
+    const oversizedBase64Exact = Buffer.alloc(MAX_ADMIN_HTTP_BODY_BYTES + 1, 0x61).toString(
+      'base64',
+    );
+    expect(
+      await server.handleAdminHttp({
+        httpMethod: 'POST',
+        path: '/ops',
+        body: oversizedBase64Exact,
+        isBase64Encoded: true,
+      }),
+    ).toMatchObject({ statusCode: 413 });
+
+    const invalidBase64Cases = ['not-base64!', '', 'AA=A', 'AA==AAAA', 'AAA'];
+    for (const badB64 of invalidBase64Cases) {
+      const res = await server.handleAdminHttp({
+        httpMethod: 'POST',
+        path: '/ops',
+        body: badB64,
+        isBase64Encoded: true,
+      });
+      expect(res.statusCode).toBe(400);
+      expect(JSON.parse(res.body)).toMatchObject({ ok: false, code: 'BAD_REQUEST' });
+    }
+
+    // 6. ops.runCostCheck 传入晚于当前北京时间的未来日期 -> BAD_REQUEST
+    const futureCheck = await server.callAdmin(
+      signAdminRequest(
+        {
+          action: 'ops.runCostCheck',
+          protocolVersion: PROTOCOL_VERSION,
+          beijingDate: '2027-01-16',
+        },
+        { secret: SECRET, timestamp: nowMs, nonce: 'nonce_future_01' },
+      ),
+    );
+    expect(futureCheck).toMatchObject({ ok: false, code: 'BAD_REQUEST' });
 
     infoSpy.mockRestore();
     warnSpy.mockRestore();

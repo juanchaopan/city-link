@@ -652,13 +652,30 @@ describe('运营服务', () => {
     expect(await ops.isAdEnabled()).toBe(true);
     expect(getSpy).toHaveBeenCalledTimes(3);
 
-    // pause_border_deadlines: true 记录 pausedAt，false 保留 pausedAt 供 tick 补回期限
+    // pause_border_deadlines: true 记录 pausedAt，重复开启/关闭再重开均保留原 pausedAt 供 tick 补回完整暂停时长
     nowMs = 210_000;
     const paused = await ops.setOpsSwitch('pause_border_deadlines', true);
     expect(paused).toEqual({
       key: 'pause_border_deadlines',
       value: { active: true, pausedAt: 210_000 },
       updatedAt: 210_000,
+    });
+    nowMs = 230_000;
+    const repeatedPause = await ops.setOpsSwitch('pause_border_deadlines', true);
+    expect(repeatedPause).toEqual({
+      key: 'pause_border_deadlines',
+      value: { active: true, pausedAt: 210_000 },
+      updatedAt: 230_000,
+    });
+    nowMs = 240_000;
+    const repeatedObjPause = await ops.setOpsSwitch('pause_border_deadlines', {
+      active: true,
+      pausedAt: null,
+    });
+    expect(repeatedObjPause).toEqual({
+      key: 'pause_border_deadlines',
+      value: { active: true, pausedAt: 210_000 },
+      updatedAt: 240_000,
     });
     nowMs = 250_000;
     const resumed = await ops.setOpsSwitch('pause_border_deadlines', false);
@@ -667,8 +684,15 @@ describe('运营服务', () => {
       value: { active: false, pausedAt: 210_000 },
       updatedAt: 250_000,
     });
+    nowMs = 260_000;
+    const rePausedBeforeTick = await ops.setOpsSwitch('pause_border_deadlines', true);
+    expect(rePausedBeforeTick).toEqual({
+      key: 'pause_border_deadlines',
+      value: { active: true, pausedAt: 210_000 },
+      updatedAt: 260_000,
+    });
     expect(await ops.getPauseBorderDeadlinesState()).toEqual({
-      active: false,
+      active: true,
       pausedAt: 210_000,
     });
 

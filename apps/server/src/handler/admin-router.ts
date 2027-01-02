@@ -78,29 +78,45 @@ function base64CharValue(ch: string, allowPad: boolean): number {
   return BASE64_ALPHABET.indexOf(ch);
 }
 
-function decodeBase64Quad(cleaned: string, offset: number, out: number[]): boolean {
+function decodeBase64Quad(
+  cleaned: string,
+  offset: number,
+  isLastQuad: boolean,
+  out: number[],
+): boolean {
   const ch2 = cleaned.charAt(offset + 2);
   const ch3 = cleaned.charAt(offset + 3);
+  if (ch2 === '=' && ch3 !== '=') return false;
   const c0 = base64CharValue(cleaned.charAt(offset), false);
   const c1 = base64CharValue(cleaned.charAt(offset + 1), false);
-  const c2 = base64CharValue(ch2, true);
-  const c3 = base64CharValue(ch3, true);
+  const c2 = base64CharValue(ch2, isLastQuad);
+  const c3 = base64CharValue(ch3, isLastQuad);
   if ((c0 | c1 | c2 | c3) < 0) return false;
   const triple = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
   out.push((triple >> 16) & 0xff);
   if (ch2 !== '=') out.push((triple >> 8) & 0xff);
   if (ch3 !== '=') out.push(triple & 0xff);
-  return out.length <= MAX_ADMIN_HTTP_BODY_BYTES;
+  return true;
 }
 
-function decodeBase64ToBytes(encoded: string): Uint8Array | null {
+type Base64DecodeResult = { ok: true; bytes: Uint8Array } | { ok: false; statusCode: 400 | 413 };
+
+function decodeBase64ToBytes(encoded: string): Base64DecodeResult {
   const cleaned = encoded.replace(/\s+/g, '');
-  if (cleaned.length % 4 !== 0) return null;
+  if (cleaned.length === 0 || cleaned.length % 4 !== 0) {
+    return { ok: false, statusCode: 400 };
+  }
   const out: number[] = [];
   for (let i = 0; i < cleaned.length; i += 4) {
-    if (!decodeBase64Quad(cleaned, i, out)) return null;
+    const isLastQuad = i + 4 === cleaned.length;
+    if (!decodeBase64Quad(cleaned, i, isLastQuad, out)) {
+      return { ok: false, statusCode: 400 };
+    }
+    if (out.length > MAX_ADMIN_HTTP_BODY_BYTES) {
+      return { ok: false, statusCode: 413 };
+    }
   }
-  return new Uint8Array(out);
+  return { ok: true, bytes: new Uint8Array(out) };
 }
 
 function decodeUtf8Bytes(bytes: Uint8Array): string {
@@ -110,33 +126,42 @@ function decodeUtf8Bytes(bytes: Uint8Array): string {
 type ParseHttpBodyResult =
   { ok: true; payload: Record<string, unknown> } | { ok: false; statusCode: 400 | 413 };
 
+function decodeAdminHttpBodyText(
+  body: string,
+  isBase64Encoded: unknown,
+): { ok: true; text: string } | { ok: false; statusCode: 400 | 413 } {
+  if (isBase64Encoded === true) {
+    const maxEncodedLen = Math.ceil((MAX_ADMIN_HTTP_BODY_BYTES * 4) / 3) + 16;
+    if (body.length > maxEncodedLen) return { ok: false, statusCode: 413 };
+    const decoded = decodeBase64ToBytes(body);
+    if (!decoded.ok) return decoded;
+    return { ok: true, text: decodeUtf8Bytes(decoded.bytes) };
+  }
+  if (body.length > MAX_ADMIN_HTTP_BODY_BYTES || utf8ByteLength(body) > MAX_ADMIN_HTTP_BODY_BYTES) {
+    return { ok: false, statusCode: 413 };
+  }
+  return { ok: true, text: body };
+}
+
 function parseAdminHttpBody(event: Record<string, unknown>): ParseHttpBodyResult {
   const { body, isBase64Encoded } = event;
   if (isPlainRecord(body)) {
     const serialized = JSON.stringify(body);
-    if (utf8ByteLength(serialized) > MAX_ADMIN_HTTP_BODY_BYTES) {
+    if (
+      serialized.length > MAX_ADMIN_HTTP_BODY_BYTES ||
+      utf8ByteLength(serialized) > MAX_ADMIN_HTTP_BODY_BYTES
+    ) {
       return { ok: false, statusCode: 413 };
     }
     return { ok: true, payload: body };
   }
   if (typeof body !== 'string') return { ok: false, statusCode: 400 };
 
-  let rawText: string;
-  if (isBase64Encoded === true) {
-    const maxEncodedLen = Math.ceil((MAX_ADMIN_HTTP_BODY_BYTES * 4) / 3) + 16;
-    if (body.length > maxEncodedLen) return { ok: false, statusCode: 413 };
-    const decoded = decodeBase64ToBytes(body);
-    if (!decoded) return { ok: false, statusCode: 413 };
-    rawText = decodeUtf8Bytes(decoded);
-  } else {
-    if (utf8ByteLength(body) > MAX_ADMIN_HTTP_BODY_BYTES) {
-      return { ok: false, statusCode: 413 };
-    }
-    rawText = body;
-  }
+  const textResult = decodeAdminHttpBodyText(body, isBase64Encoded);
+  if (!textResult.ok) return textResult;
 
   try {
-    const parsed: unknown = JSON.parse(rawText);
+    const parsed: unknown = JSON.parse(textResult.text);
     return isPlainRecord(parsed) ? { ok: true, payload: parsed } : { ok: false, statusCode: 400 };
   } catch {
     return { ok: false, statusCode: 400 };

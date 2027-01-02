@@ -109,4 +109,39 @@ describe('纯 TS SHA-256、HMAC-SHA256 与规范化 JSON 签名工具', () => {
     expect(s1).toBe(s2);
     expect(utf8ByteLength('城市A🚀')).toBe(11);
   });
+
+  it('顶层 __proto__ 属性保留为自有键参与规范化排序与哈希计算，严禁因原型赋值被静默丢弃', () => {
+    const params = {
+      actor: 'admin',
+      timestamp: 1_750_000_000_000,
+      nonce: 'nonce_proto_0001',
+      action: 'ops.getStatus',
+    };
+    const base = JSON.parse('{"protocolVersion":17,"action":"ops.getStatus"}') as Record<
+      string,
+      unknown
+    >;
+    const withNullProto = JSON.parse(
+      '{"__proto__":null,"protocolVersion":17,"action":"ops.getStatus"}',
+    ) as Record<string, unknown>;
+    const withObjProto = JSON.parse(
+      '{"__proto__":{"evil":true},"protocolVersion":17,"action":"ops.getStatus"}',
+    ) as Record<string, unknown>;
+
+    const sBase = buildAdminSigningString(base, params);
+    const sNull = buildAdminSigningString(withNullProto, params);
+    const sObj = buildAdminSigningString(withObjProto, params);
+
+    expect(sNull).not.toBe(sBase);
+    expect(sObj).not.toBe(sBase);
+    expect(sObj).not.toBe(sNull);
+
+    // 验证 __proto__ 按字典序排在 action 之前（ASCII '_' = 95 < 'a' = 97）
+    const nullProtoMap = Object.create(null) as Record<string, unknown>;
+    nullProtoMap.action = 'ops.getStatus';
+    Object.defineProperty(nullProtoMap, '__proto__', { value: null, enumerable: true });
+    expect(canonicalJsonStringify(nullProtoMap)).toBe(
+      '{"__proto__":null,"action":"ops.getStatus"}',
+    );
+  });
 });

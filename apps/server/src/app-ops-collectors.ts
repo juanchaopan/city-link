@@ -1,9 +1,14 @@
 import type { CityService } from './modules/city';
 import type { IdentityService } from './modules/identity';
-import type { DailyHumanCostMetrics, OverdueRegionRef } from './modules/ops';
+import type {
+  DailyCostMonitorCursor,
+  DailyHumanCostMetrics,
+  OverdueRegionRef,
+} from './modules/ops';
 import type { WorldService } from './modules/world';
 
 const COST_SCAN_PAGE_SIZE = 1_000;
+const COST_STEP_CITY_BATCH = 100;
 const MAX_SCAN_PAGES = 100;
 
 async function collectAllPages<T extends { id: string }>(
@@ -160,6 +165,174 @@ export async function collectDailyHumanCostMetrics(
     humanActiveCities: humanActiveCityIds.size,
     humanSyncCount,
     activeRegions,
+  };
+}
+
+export interface StepDailyHumanCostMetricsInput {
+  cursor: DailyCostMonitorCursor;
+  dayStartMs: number;
+  dayEndMs: number;
+  budgetDeadlineMs: number;
+  now: () => number;
+}
+
+export type StepDailyHumanCostMetricsOutcome =
+  | { completed: true; metrics: DailyHumanCostMetrics; nextCursor: DailyCostMonitorCursor }
+  | { completed: false; nextCursor: DailyCostMonitorCursor };
+
+function buildCostCursorSnapshot(
+  state: DailyCostMonitorCursor,
+  regionIds: ReadonlySet<string>,
+): DailyCostMonitorCursor {
+  return {
+    beijingDate: state.beijingDate,
+    stage: state.stage,
+    ...(state.afterId ? { afterId: state.afterId } : {}),
+    humanDau: state.humanDau,
+    humanActiveCities: state.humanActiveCities,
+    humanSyncCount: state.humanSyncCount,
+    activeRegionIds: Array.from(regionIds),
+  };
+}
+
+async function stepOnlineHumansCostStage(
+  deps: { identity: IdentityService; city: CityService },
+  input: StepDailyHumanCostMetricsInput,
+  state: DailyCostMonitorCursor,
+  regionIds: Set<string>,
+): Promise<boolean> {
+  while (input.now() < input.budgetDeadlineMs) {
+    const batch = await deps.identity.listHumanPlayersOnlineInRange({
+      startMs: input.dayStartMs,
+      endMs: input.dayEndMs,
+      limit: COST_STEP_CITY_BATCH,
+      afterId: state.afterId,
+    });
+    if (batch.length === 0) {
+      state.stage = 'active_cities';
+      state.afterId = undefined;
+      return true;
+    }
+    state.humanDau += batch.length;
+    const cityIds = Array.from(
+      new Set(batch.map((p) => p.city_id).filter((id): id is string => id !== null)),
+    );
+    if (cityIds.length > 0) {
+      const cities = await deps.city.findCitiesByIds(cityIds);
+      for (const city of cities) regionIds.add(city.region_id);
+    }
+    state.afterId = batch[batch.length - 1]?.id;
+    if (batch.length < COST_STEP_CITY_BATCH) {
+      state.stage = 'active_cities';
+      state.afterId = undefined;
+      return true;
+    }
+  }
+  return false;
+}
+
+async function stepActiveCitiesCostStage(
+  deps: { identity: IdentityService },
+  input: StepDailyHumanCostMetricsInput,
+  state: DailyCostMonitorCursor,
+): Promise<boolean> {
+  while (input.now() < input.budgetDeadlineMs) {
+    const batch = await deps.identity.listHumanPlayersWithActiveCity(
+      COST_SCAN_PAGE_SIZE,
+      state.afterId,
+    );
+    if (batch.length === 0) {
+      state.stage = 'sync_audits';
+      state.afterId = undefined;
+      return true;
+    }
+    for (const player of batch) {
+      if (player.city_id !== null) state.humanActiveCities += 1;
+    }
+    state.afterId = batch[batch.length - 1]?.id;
+    if (batch.length < COST_SCAN_PAGE_SIZE) {
+      state.stage = 'sync_audits';
+      state.afterId = undefined;
+      return true;
+    }
+  }
+  return false;
+}
+
+async function stepSyncAuditsCostStage(
+  deps: { identity: IdentityService; city: CityService },
+  input: StepDailyHumanCostMetricsInput,
+  state: DailyCostMonitorCursor,
+  regionIds: Set<string>,
+): Promise<boolean> {
+  while (input.now() < input.budgetDeadlineMs) {
+    const batch = await deps.city.listSyncAuditsInTimeRange({
+      startMs: input.dayStartMs,
+      endMs: input.dayEndMs,
+      limit: COST_STEP_CITY_BATCH,
+      afterId: state.afterId,
+    });
+    if (batch.length === 0) {
+      state.stage = 'evaluate';
+      state.afterId = undefined;
+      return true;
+    }
+    const cityIds = Array.from(new Set(batch.map((a) => a.city_id)));
+    const cities = cityIds.length > 0 ? await deps.city.findCitiesByIds(cityIds) : [];
+    const cityById = new Map(cities.map((c) => [c.id, c]));
+    const playerIds = Array.from(new Set(cities.map((c) => c.player_id)));
+    const players = playerIds.length > 0 ? await deps.identity.findPlayersByIds(playerIds) : [];
+    const humanPlayerIds = new Set(players.filter((p) => p.kind === 'human').map((p) => p.id));
+    for (const audit of batch) {
+      const city = cityById.get(audit.city_id);
+      if (!city || !humanPlayerIds.has(city.player_id)) continue;
+      state.humanSyncCount += Math.max(0, Math.trunc(audit.checks));
+      regionIds.add(city.region_id);
+    }
+    state.afterId = batch[batch.length - 1]?.id;
+    if (batch.length < COST_STEP_CITY_BATCH) {
+      state.stage = 'evaluate';
+      state.afterId = undefined;
+      return true;
+    }
+  }
+  return false;
+}
+
+/** 分段可重入收集指定北京时间自然日的真实人类玩家指标：受 `budgetDeadlineMs` 约束，按批暂停并保留游标。 */
+export async function stepDailyHumanCostMetrics(
+  deps: { identity: IdentityService; city: CityService },
+  input: StepDailyHumanCostMetricsInput,
+): Promise<StepDailyHumanCostMetricsOutcome> {
+  const state: DailyCostMonitorCursor = { ...input.cursor };
+  const regionIds = new Set<string>(input.cursor.activeRegionIds);
+
+  if (state.stage === 'online_humans') {
+    if (!(await stepOnlineHumansCostStage(deps, input, state, regionIds))) {
+      return { completed: false, nextCursor: buildCostCursorSnapshot(state, regionIds) };
+    }
+  }
+  if (state.stage === 'active_cities') {
+    if (!(await stepActiveCitiesCostStage(deps, input, state))) {
+      return { completed: false, nextCursor: buildCostCursorSnapshot(state, regionIds) };
+    }
+  }
+  if (state.stage === 'sync_audits') {
+    if (!(await stepSyncAuditsCostStage(deps, input, state, regionIds))) {
+      return { completed: false, nextCursor: buildCostCursorSnapshot(state, regionIds) };
+    }
+  }
+
+  const nextCursor = buildCostCursorSnapshot(state, regionIds);
+  return {
+    completed: true,
+    nextCursor,
+    metrics: {
+      humanDau: state.humanDau,
+      humanActiveCities: state.humanActiveCities,
+      humanSyncCount: state.humanSyncCount,
+      activeRegions: regionIds.size,
+    },
   };
 }
 

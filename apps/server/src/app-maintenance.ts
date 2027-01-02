@@ -1,12 +1,16 @@
+import { stepDailyHumanCostMetrics } from './app-ops-collectors';
 import type { BorderPairDoc, CityDoc, CityService } from './modules/city';
 import type { IdentityService, PlayerDoc } from './modules/identity';
-import type {
-  DailyMaintenanceCursor,
-  DailyMaintenanceInput,
-  DailyMaintenanceOutcome,
-  DailyMaintenancePhase,
-  DailyMaintenanceSubStage,
-  OpsService,
+import {
+  beijingDateRangeMs,
+  previousBeijingDate,
+  type DailyCostMonitorCursor,
+  type DailyMaintenanceCursor,
+  type DailyMaintenanceInput,
+  type DailyMaintenanceOutcome,
+  type DailyMaintenancePhase,
+  type DailyMaintenanceSubStage,
+  type OpsService,
 } from './modules/ops';
 import { DAY_MS } from './modules/shared';
 import type { TradeService } from './modules/trade';
@@ -527,14 +531,45 @@ interface MaintenanceStageEntry {
   ) => Promise<DailyMaintenanceOutcome | null>;
 }
 
+function initialCostMonitorCursor(nowMs: number): DailyCostMonitorCursor {
+  return {
+    beijingDate: previousBeijingDate(nowMs),
+    stage: 'online_humans',
+    humanDau: 0,
+    humanActiveCities: 0,
+    humanSyncCount: 0,
+    activeRegionIds: [],
+  };
+}
+
 async function runCostMonitorPhase(
   deps: DailyMaintenanceOrchestratorDeps,
   input: DailyMaintenanceInput,
+  cursor?: DailyMaintenanceCursor,
 ): Promise<DailyMaintenanceOutcome | null> {
+  const costCursor = cursor?.costMonitor ?? initialCostMonitorCursor(input.nowMs);
   if (deps.now() >= input.budgetDeadlineMs) {
-    return paused({ phase: 'cost_monitor' });
+    return paused({ phase: 'cost_monitor', costMonitor: costCursor });
   }
-  await deps.ops.runDailyCostMonitor({ nowMs: input.nowMs });
+  const { dayStartMs, dayEndMs } = beijingDateRangeMs(costCursor.beijingDate);
+  const stepRes = await stepDailyHumanCostMetrics(
+    { identity: deps.identity, city: deps.city },
+    {
+      cursor: costCursor,
+      dayStartMs,
+      dayEndMs,
+      budgetDeadlineMs: input.budgetDeadlineMs,
+      now: deps.now,
+    },
+  );
+  if (!stepRes.completed || deps.now() >= input.budgetDeadlineMs) {
+    return paused({ phase: 'cost_monitor', costMonitor: stepRes.nextCursor });
+  }
+  await deps.ops.runDailyCostMonitor({
+    nowMs: input.nowMs,
+    beijingDate: stepRes.nextCursor.beijingDate,
+    precomputedMetrics: stepRes.metrics,
+  });
   return null;
 }
 
@@ -567,7 +602,7 @@ const MAINTENANCE_STAGE_TABLE: readonly MaintenanceStageEntry[] = [
   {
     minPhase: 'cost_monitor',
     maxPhase: 'cost_monitor',
-    run: (deps, input) => runCostMonitorPhase(deps, input),
+    run: (deps, input, c) => runCostMonitorPhase(deps, input, c),
   },
 ];
 
