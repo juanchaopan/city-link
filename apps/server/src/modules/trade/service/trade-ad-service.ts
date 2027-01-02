@@ -15,8 +15,8 @@ import { BALANCE_CONFIG_V1, computeVideoMoneyAmount } from '@city-link/sim';
 import type { PlayerDoc } from '../../identity';
 import {
   AppError,
-  BEIJING_OFFSET_MS,
   DEFAULT_FREE_GRANT_LIMITS,
+  formatBeijingDate,
   isAppError,
   LIMITED_AD_GRANT_PURPOSES,
   MAIL_RETENTION_MS,
@@ -124,14 +124,7 @@ interface ExecutionOutputFields {
   cityEndEnqueued?: boolean;
 }
 
-/** 将时间戳转换为北京时间 YYYY-MM-DD 日期串（显式按 UTC+8，不依赖容器时区）。 */
-export function formatBeijingDate(timestampMs: number): string {
-  const shifted = new Date(timestampMs + BEIJING_OFFSET_MS);
-  const year = String(shifted.getUTCFullYear());
-  const month = String(shifted.getUTCMonth() + 1).padStart(2, '0');
-  const day = String(shifted.getUTCDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
-}
+export { formatBeijingDate };
 
 /** 将领域 CreditDoc 转换为协议 PendingCredit。 */
 export function toPendingCredit(doc: CreditDoc): PendingCredit {

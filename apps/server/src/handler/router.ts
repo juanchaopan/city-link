@@ -23,6 +23,7 @@ import type { OpsService } from '../modules/ops';
 import { AppError, isAppError, utf8ByteLength } from '../modules/shared';
 import type { TradeService } from '../modules/trade';
 import type { WorldService } from '../modules/world';
+import { toSafeLogAction } from './log-utils';
 import { createSlidingWindowRateLimiter, type RateLimiter } from './rate-limiter';
 
 export interface Caller {
@@ -193,16 +194,10 @@ function logError(action: string, { requestId }: Caller, openidHash: string, err
   );
 }
 
-const SAFE_LOG_ACTION_PATTERN = /^[a-zA-Z0-9._-]{1,48}$/;
-
 function extractRawAction(event: unknown): string {
   if (typeof event !== 'object' || event === null) return '';
   const action = (event as Record<string, unknown>).action;
   return typeof action === 'string' ? action : '';
-}
-
-function toSafeLogAction(rawAction: string): string {
-  return SAFE_LOG_ACTION_PATTERN.test(rawAction) ? rawAction : 'unknown';
 }
 
 function resolveLogOpenidHash(caller: Caller, services: Services): string {

@@ -4,8 +4,9 @@ import type {
   OpsAlertKind,
   OpsAlertSeverity,
 } from '@city-link/protocol';
-import { AppError, DAY_MS } from '../../shared';
+import { DAY_MS, isPlainRecord } from '../../shared';
 import type { AlertNotifier, OpsSwitchRepository } from '../repository/ops-repository';
+import { mutateSwitchDocCas } from './ops-switch-cas';
 
 export const OPS_ALERTS_STATE_KEY = 'ops_alerts_state';
 export const OPS_ALERT_CONFIG_KEY = 'ops_alert_config';
@@ -14,7 +15,6 @@ const MAX_STORED_ALERTS = 100;
 const ACK_ALERT_RETENTION_MS = 7 * DAY_MS;
 const DEFAULT_SETTLEMENT_DELAY_CYCLES = 2;
 const DEFAULT_JOB_RETRY_WARN_THRESHOLD = 3;
-const MAX_CAS_RETRIES = 5;
 
 export interface OpsAlertConfig {
   settlementDelayCycles: number;
@@ -40,15 +40,37 @@ export interface UpsertAlertInput {
   severity: OpsAlertSeverity;
   message: string;
   metrics?: OpsAlertItem['metrics'];
-  /** 新建该告警 ID 时是否触发通知（默认 true；跨日非里程碑刷新时可显式置 false）。 */
-  notifyOnCreate?: boolean;
-  /** 即使已有相同 ID 且级别未升级，也强制通知（用于里程碑提醒）。 */
-  forceNotify?: boolean;
+  /** 新建该告警 ID 时是否触发通知（默认 true；传入函数时基于本轮变更前的活动告警判定）。 */
+  notifyOnCreate?: boolean | ((priorAlerts: readonly OpsAlertItem[]) => boolean);
 }
 
 export interface UpsertAlertOutcome {
   alert: OpsAlertItem;
   notified: boolean;
+}
+
+export interface ResolveAlertPrefixRule {
+  prefix: string;
+  excludeId?: string;
+}
+
+export interface SettlementCheckMetadataUpdate {
+  nowMs: number;
+  delayedRegionCount: number;
+  maxDelaySec: number;
+}
+
+export interface AlertsBatchInput {
+  resolveIds?: readonly string[];
+  resolvePrefixes?: readonly ResolveAlertPrefixRule[];
+  upserts?: readonly UpsertAlertInput[];
+  settlementCheck?: SettlementCheckMetadataUpdate;
+}
+
+export interface AlertsBatchOutcome {
+  upsertedAlerts: OpsAlertItem[];
+  notifiedAlerts: OpsAlertItem[];
+  removedCount: number;
 }
 
 function emptyAlertsState(): OpsAlertsStateDoc {
@@ -58,10 +80,6 @@ function emptyAlertsState(): OpsAlertsStateDoc {
     lastDelayedRegionCount: 0,
     lastMaxDelaySec: 0,
   };
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function readClampedInt(value: unknown, fallback: number, min: number, max: number): number {
@@ -237,6 +255,7 @@ function mergeAlertIntoList(
   alerts: readonly OpsAlertItem[],
   input: UpsertAlertInput,
   nowMs: number,
+  allowNotifyOnCreate: boolean,
 ): { nextAlerts: OpsAlertItem[]; saved: OpsAlertItem; shouldNotify: boolean } {
   const idx = alerts.findIndex((item) => item.id === input.id);
   if (idx === -1) {
@@ -254,7 +273,7 @@ function mergeAlertIntoList(
     return {
       nextAlerts: capStoredAlerts([...alerts, created]),
       saved: created,
-      shouldNotify: input.notifyOnCreate !== false || input.forceNotify === true,
+      shouldNotify: allowNotifyOnCreate,
     };
   }
 
@@ -278,92 +297,137 @@ function mergeAlertIntoList(
   return {
     nextAlerts,
     saved: updated,
-    shouldNotify: upgraded || input.forceNotify === true,
+    shouldNotify: upgraded,
   };
 }
 
-async function mutateAlertsStateCas<T>(
+function mutateAlertsStateCas<T>(
   deps: OpsAlertsDeps,
   transform: (
     current: OpsAlertsStateDoc,
     nowMs: number,
   ) => { nextState: OpsAlertsStateDoc; result: T; changed: boolean },
 ): Promise<T> {
-  const repo = deps.switchRepository;
-  if (!repo) {
-    return transform(emptyAlertsState(), deps.now()).result;
-  }
-  for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt += 1) {
-    const nowMs = deps.now();
-    const doc = await repo.getSwitch(OPS_ALERTS_STATE_KEY);
-    const expectedUpdatedAt = doc?.updated_at;
-    const current = parseAlertsState(doc?.value, nowMs);
+  return mutateSwitchDocCas(deps.switchRepository, OPS_ALERTS_STATE_KEY, deps.now, (raw, nowMs) => {
+    const current = parseAlertsState(raw, nowMs);
     const { nextState, result, changed } = transform(current, nowMs);
-    if (!changed) return result;
-    const saved = await repo.compareAndSetSwitch(
-      OPS_ALERTS_STATE_KEY,
-      (latestValue) => {
-        if (expectedUpdatedAt === undefined) return latestValue === undefined;
-        return JSON.stringify(latestValue) === JSON.stringify(doc?.value);
-      },
-      nextState,
-      nowMs,
-    );
-    if (saved) return result;
-  }
-  throw new AppError('INTERNAL', '告警状态并发更新冲突，请重试');
+    return { nextValue: nextState, result, changed };
+  });
 }
 
-/** 写入或去重刷新一条活动告警；仅首次触发、级别升级或显式里程碑时输出日志并异步通知。 */
+function isResolvedByRules(
+  alertId: string,
+  resolveIdSet: ReadonlySet<string> | null,
+  resolvePrefixes: readonly ResolveAlertPrefixRule[],
+): boolean {
+  if (resolveIdSet?.has(alertId)) return true;
+  return resolvePrefixes.some(
+    (rule) => alertId.startsWith(rule.prefix) && alertId !== rule.excludeId,
+  );
+}
+
+function applyAlertUpserts(
+  initialAlerts: OpsAlertItem[],
+  priorAlerts: readonly OpsAlertItem[],
+  upserts: readonly UpsertAlertInput[],
+  nowMs: number,
+): { nextAlerts: OpsAlertItem[]; upsertedAlerts: OpsAlertItem[]; notifiedAlerts: OpsAlertItem[] } {
+  let nextAlerts = initialAlerts;
+  const upsertedAlerts: OpsAlertItem[] = [];
+  const notifiedAlerts: OpsAlertItem[] = [];
+  for (const input of upserts) {
+    const allowNotifyOnCreate =
+      typeof input.notifyOnCreate === 'function'
+        ? input.notifyOnCreate(priorAlerts)
+        : input.notifyOnCreate !== false;
+    const merged = mergeAlertIntoList(nextAlerts, input, nowMs, allowNotifyOnCreate);
+    nextAlerts = merged.nextAlerts;
+    upsertedAlerts.push(merged.saved);
+    if (merged.shouldNotify) {
+      notifiedAlerts.push(merged.saved);
+    }
+  }
+  return { nextAlerts, upsertedAlerts, notifiedAlerts };
+}
+
+function hasAnyBatchOperation(batch: AlertsBatchInput): boolean {
+  return (
+    (batch.resolveIds !== undefined && batch.resolveIds.length > 0) ||
+    (batch.resolvePrefixes !== undefined && batch.resolvePrefixes.length > 0) ||
+    (batch.upserts !== undefined && batch.upserts.length > 0) ||
+    batch.settlementCheck !== undefined
+  );
+}
+
+function applyAlertsBatchTransform(
+  current: OpsAlertsStateDoc,
+  batch: AlertsBatchInput,
+  nowMs: number,
+): { nextState: OpsAlertsStateDoc; result: AlertsBatchOutcome; changed: boolean } {
+  const resolveIdSet = batch.resolveIds?.length ? new Set(batch.resolveIds) : null;
+  const resolvePrefixes = batch.resolvePrefixes ?? [];
+  const filtered = current.alerts.filter(
+    (item) => !isResolvedByRules(item.id, resolveIdSet, resolvePrefixes),
+  );
+  const removedCount = current.alerts.length - filtered.length;
+  const { nextAlerts, upsertedAlerts, notifiedAlerts } = applyAlertUpserts(
+    filtered,
+    current.alerts,
+    batch.upserts ?? [],
+    nowMs,
+  );
+  const settlement = batch.settlementCheck;
+  const nextState: OpsAlertsStateDoc = {
+    alerts: nextAlerts,
+    lastSettlementCheckAt: settlement ? settlement.nowMs : current.lastSettlementCheckAt,
+    lastDelayedRegionCount: settlement
+      ? settlement.delayedRegionCount
+      : current.lastDelayedRegionCount,
+    lastMaxDelaySec: settlement ? settlement.maxDelaySec : current.lastMaxDelaySec,
+  };
+  const changed = removedCount > 0 || upsertedAlerts.length > 0 || settlement !== undefined;
+  return {
+    nextState,
+    result: { upsertedAlerts, notifiedAlerts, removedCount },
+    changed,
+  };
+}
+
+/** 在单次 CAS 事务中原子执行多条告警的清除、写入与巡检元数据更新，并在提交后输出日志和通知。 */
+export async function mutateAlertsBatch(
+  deps: OpsAlertsDeps,
+  batch: AlertsBatchInput,
+): Promise<AlertsBatchOutcome> {
+  if (!hasAnyBatchOperation(batch)) {
+    return { upsertedAlerts: [], notifiedAlerts: [], removedCount: 0 };
+  }
+  const outcome = await mutateAlertsStateCas(deps, (current, nowMs) =>
+    applyAlertsBatchTransform(current, batch, nowMs),
+  );
+  for (const alert of outcome.notifiedAlerts) {
+    logOpsAlert(alert);
+    await notifySafely(deps.alertNotifier, alert);
+  }
+  return outcome;
+}
+
+/** 写入或去重刷新一条活动告警；仅首次触发或级别升级时输出日志并异步通知。 */
 export async function upsertAlert(
   deps: OpsAlertsDeps,
   input: UpsertAlertInput,
 ): Promise<UpsertAlertOutcome> {
-  const outcome = await mutateAlertsStateCas(deps, (current, nowMs) => {
-    const merged = mergeAlertIntoList(current.alerts, input, nowMs);
-    return {
-      nextState: { ...current, alerts: merged.nextAlerts },
-      result: { alert: merged.saved, shouldNotify: merged.shouldNotify },
-      changed: true,
-    };
-  });
-  if (outcome.shouldNotify) {
-    logOpsAlert(outcome.alert);
-    await notifySafely(deps.alertNotifier, outcome.alert);
+  const outcome = await mutateAlertsBatch(deps, { upserts: [input] });
+  const alert = outcome.upsertedAlerts[0];
+  if (!alert) {
+    throw new Error('告警写入结果为空');
   }
-  return { alert: outcome.alert, notified: outcome.shouldNotify };
+  return { alert, notified: outcome.notifiedAlerts.length > 0 };
 }
 
 /** 按精确 ID 清除已恢复的告警。 */
 export async function resolveAlertById(deps: OpsAlertsDeps, alertId: string): Promise<boolean> {
-  return mutateAlertsStateCas(deps, (current) => {
-    const filtered = current.alerts.filter((item) => item.id !== alertId);
-    const removed = filtered.length !== current.alerts.length;
-    return {
-      nextState: { ...current, alerts: filtered },
-      result: removed,
-      changed: removed,
-    };
-  });
-}
-
-/** 按前缀批量清除告警（可选保留单个 excludeId）。 */
-export async function resolveAlertsByPrefix(
-  deps: OpsAlertsDeps,
-  prefix: string,
-  excludeId?: string,
-): Promise<number> {
-  return mutateAlertsStateCas(deps, (current) => {
-    const filtered = current.alerts.filter(
-      (item) => !item.id.startsWith(prefix) || (excludeId !== undefined && item.id === excludeId),
-    );
-    const removedCount = current.alerts.length - filtered.length;
-    return {
-      nextState: { ...current, alerts: filtered },
-      result: removedCount,
-      changed: removedCount > 0,
-    };
-  });
+  const outcome = await mutateAlertsBatch(deps, { resolveIds: [alertId] });
+  return outcome.removedCount > 0;
 }
 
 /** 标记指定或全部活动告警为已确认（7 天后自动清理）。 */
@@ -386,21 +450,4 @@ export async function acknowledgeAlerts(
       changed: acknowledgedCount > 0,
     };
   });
-}
-
-/** 记录最近一次结算延迟巡检的时间戳与健康指标，供 10 分钟节流与 ops.getStatus 使用。 */
-export async function recordSettlementCheckResult(
-  deps: OpsAlertsDeps,
-  input: { nowMs: number; delayedRegionCount: number; maxDelaySec: number },
-): Promise<void> {
-  await mutateAlertsStateCas(deps, (current) => ({
-    nextState: {
-      ...current,
-      lastSettlementCheckAt: input.nowMs,
-      lastDelayedRegionCount: input.delayedRegionCount,
-      lastMaxDelaySec: input.maxDelaySec,
-    },
-    result: undefined,
-    changed: true,
-  }));
 }

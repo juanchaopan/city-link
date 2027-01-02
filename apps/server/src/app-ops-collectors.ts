@@ -21,46 +21,88 @@ async function collectAllPages<T extends { id: string }>(
   return all;
 }
 
-async function resolveExtraHumanCityIds(
-  deps: { identity: IdentityService; city: CityService },
-  unknownCityIds: readonly string[],
-): Promise<{ humanCityIds: Set<string>; regionIds: Set<string> }> {
-  const humanCityIds = new Set<string>();
-  const regionIds = new Set<string>();
-  if (unknownCityIds.length === 0) return { humanCityIds, regionIds };
-
-  const cities = await deps.city.findCitiesByIds(unknownCityIds);
-  const playerIds = Array.from(new Set(cities.map((c) => c.player_id)));
-  const players = playerIds.length > 0 ? await deps.identity.findPlayersByIds(playerIds) : [];
-  const humanPlayerIds = new Set(players.filter((p) => p.kind === 'human').map((p) => p.id));
-
-  for (const city of cities) {
-    if (humanPlayerIds.has(city.player_id)) {
-      humanCityIds.add(city.id);
-      regionIds.add(city.region_id);
-    }
-  }
-  return { humanCityIds, regionIds };
-}
-
-function tallyHumanAuditsAndCityIds(params: {
-  onlineHumans: readonly { id: string; city_id: string | null }[];
-  syncAudits: readonly { id: string; city_id: string; checks: number }[];
+function collectCityLookupSets(params: {
+  onlineHumans: readonly { city_id: string | null }[];
+  syncAudits: readonly { city_id: string }[];
   humanActiveCityIds: ReadonlySet<string>;
-  extraHumanCityIds: ReadonlySet<string>;
-}): { humanSyncCount: number; activeRegionCityIds: Set<string> } {
-  let humanSyncCount = 0;
-  const activeRegionCityIds = new Set<string>();
+}): {
+  unknownAuditCityIds: Set<string>;
+  knownActiveRegionCityIds: Set<string>;
+  allCityIds: string[];
+} {
+  const unknownAuditCityIds = new Set<string>();
+  const knownActiveRegionCityIds = new Set<string>();
   for (const player of params.onlineHumans) {
-    if (player.city_id) activeRegionCityIds.add(player.city_id);
+    if (player.city_id) knownActiveRegionCityIds.add(player.city_id);
   }
   for (const audit of params.syncAudits) {
-    const isActiveHuman = params.humanActiveCityIds.has(audit.city_id);
-    if (!isActiveHuman && !params.extraHumanCityIds.has(audit.city_id)) continue;
-    humanSyncCount += Math.max(0, Math.trunc(audit.checks));
-    if (isActiveHuman) activeRegionCityIds.add(audit.city_id);
+    if (params.humanActiveCityIds.has(audit.city_id)) {
+      knownActiveRegionCityIds.add(audit.city_id);
+    } else {
+      unknownAuditCityIds.add(audit.city_id);
+    }
   }
-  return { humanSyncCount, activeRegionCityIds };
+  const merged = new Set<string>([...knownActiveRegionCityIds, ...unknownAuditCityIds]);
+  return {
+    unknownAuditCityIds,
+    knownActiveRegionCityIds,
+    allCityIds: Array.from(merged),
+  };
+}
+
+async function resolveExtraHumanCityIds(
+  identity: IdentityService,
+  unknownAuditCityIds: ReadonlySet<string>,
+  cityById: ReadonlyMap<string, { id: string; player_id: string; region_id: string }>,
+): Promise<Set<string>> {
+  const extraHumanCityIds = new Set<string>();
+  if (unknownAuditCityIds.size === 0) return extraHumanCityIds;
+
+  const unknownCities: { id: string; player_id: string; region_id: string }[] = [];
+  const playerIdSet = new Set<string>();
+  for (const cityId of unknownAuditCityIds) {
+    const city = cityById.get(cityId);
+    if (!city) continue;
+    unknownCities.push(city);
+    playerIdSet.add(city.player_id);
+  }
+  if (playerIdSet.size === 0) return extraHumanCityIds;
+
+  const players = await identity.findPlayersByIds(Array.from(playerIdSet));
+  const humanPlayerIds = new Set(players.filter((p) => p.kind === 'human').map((p) => p.id));
+  for (const city of unknownCities) {
+    if (humanPlayerIds.has(city.player_id)) extraHumanCityIds.add(city.id);
+  }
+  return extraHumanCityIds;
+}
+
+function aggregateHumanSyncAndRegions(params: {
+  syncAudits: readonly { city_id: string; checks: number }[];
+  humanActiveCityIds: ReadonlySet<string>;
+  extraHumanCityIds: ReadonlySet<string>;
+  knownActiveRegionCityIds: ReadonlySet<string>;
+  cityById: ReadonlyMap<string, { region_id: string }>;
+}): { humanSyncCount: number; activeRegions: number } {
+  let humanSyncCount = 0;
+  for (const audit of params.syncAudits) {
+    if (
+      !params.humanActiveCityIds.has(audit.city_id) &&
+      !params.extraHumanCityIds.has(audit.city_id)
+    ) {
+      continue;
+    }
+    humanSyncCount += Math.max(0, Math.trunc(audit.checks));
+  }
+  const activeRegionIds = new Set<string>();
+  for (const cityId of params.knownActiveRegionCityIds) {
+    const city = params.cityById.get(cityId);
+    if (city) activeRegionIds.add(city.region_id);
+  }
+  for (const cityId of params.extraHumanCityIds) {
+    const city = params.cityById.get(cityId);
+    if (city) activeRegionIds.add(city.region_id);
+  }
+  return { humanSyncCount, activeRegions: activeRegionIds.size };
 }
 
 /** 聚合指定北京时间自然日的真实人类玩家指标（严格排除 kind === 'bot'，全部分页批量查询）。 */
@@ -93,28 +135,31 @@ export async function collectDailyHumanCostMetrics(
   const humanActiveCityIds = new Set(
     activeCityHumans.map((p) => p.city_id).filter((id): id is string => id !== null),
   );
-  const unknownAuditCityIds = Array.from(
-    new Set(syncAudits.map((a) => a.city_id).filter((cityId) => !humanActiveCityIds.has(cityId))),
-  );
-  const extraHuman = await resolveExtraHumanCityIds(deps, unknownAuditCityIds);
-  const tallied = tallyHumanAuditsAndCityIds({
+  const { unknownAuditCityIds, knownActiveRegionCityIds, allCityIds } = collectCityLookupSets({
     onlineHumans,
     syncAudits,
     humanActiveCityIds,
-    extraHumanCityIds: extraHuman.humanCityIds,
   });
-
-  const activeRegionIds = new Set<string>(extraHuman.regionIds);
-  if (tallied.activeRegionCityIds.size > 0) {
-    const cities = await deps.city.findCitiesByIds(Array.from(tallied.activeRegionCityIds));
-    for (const city of cities) activeRegionIds.add(city.region_id);
-  }
+  const cities = allCityIds.length > 0 ? await deps.city.findCitiesByIds(allCityIds) : [];
+  const cityById = new Map(cities.map((c) => [c.id, c]));
+  const extraHumanCityIds = await resolveExtraHumanCityIds(
+    deps.identity,
+    unknownAuditCityIds,
+    cityById,
+  );
+  const { humanSyncCount, activeRegions } = aggregateHumanSyncAndRegions({
+    syncAudits,
+    humanActiveCityIds,
+    extraHumanCityIds,
+    knownActiveRegionCityIds,
+    cityById,
+  });
 
   return {
     humanDau: onlineHumans.length,
     humanActiveCities: humanActiveCityIds.size,
-    humanSyncCount: tallied.humanSyncCount,
-    activeRegions: activeRegionIds.size,
+    humanSyncCount,
+    activeRegions,
   };
 }
 

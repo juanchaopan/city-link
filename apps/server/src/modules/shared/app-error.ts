@@ -72,9 +72,23 @@ export function isCityEndedOrEnding(
   return city.status !== 'active' || city.last_batch_result?.cityEndReason != null;
 }
 
+/** 判断值是否为非数组普通对象记录。 */
+export function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 /** 计算给定时间戳对应的北京时间自然日编号（显式按 UTC+8 计算，不依赖容器本地时区）。 */
 export function beijingCalendarDay(timestampMs: number): number {
   return Math.floor((timestampMs + BEIJING_OFFSET_MS) / DAY_MS);
+}
+
+/** 将时间戳按 UTC+8 格式化为北京时间 `YYYY-MM-DD` 日期串（不依赖容器本地时区）。 */
+export function formatBeijingDate(timestampMs: number): string {
+  const shifted = new Date(timestampMs + BEIJING_OFFSET_MS);
+  const year = String(shifted.getUTCFullYear());
+  const month = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(shifted.getUTCDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
 }
 
 /** 显式按 UTC+8 换算北京时间日期键（YYYYMMDD）与小时键（YYYYMMDDHH），不依赖容器本地时区。 */

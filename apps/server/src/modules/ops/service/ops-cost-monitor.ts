@@ -10,15 +10,16 @@ import {
   type OpsSetFreeEnvResult,
   type OpsSwitchKey,
 } from '@city-link/protocol';
-import { AppError, BEIJING_OFFSET_MS, DAY_MS } from '../../shared';
-import type { OpsSwitchRepository } from '../repository/ops-repository';
 import {
-  getAlertsState,
-  resolveAlertById,
-  resolveAlertsByPrefix,
-  upsertAlert,
-  type OpsAlertsDeps,
-} from './ops-alerts';
+  AppError,
+  BEIJING_OFFSET_MS,
+  DAY_MS,
+  formatBeijingDate,
+  isPlainRecord,
+} from '../../shared';
+import type { OpsSwitchRepository } from '../repository/ops-repository';
+import { mutateAlertsBatch, type OpsAlertsDeps, type UpsertAlertInput } from './ops-alerts';
+import { mutateSwitchDocCas, type SwitchCasStepResult } from './ops-switch-cas';
 
 export const COST_BUDGET_CONFIG_KEY = 'cost_budget_config';
 export const COST_MONITOR_STATE_KEY = 'cost_monitor_state';
@@ -28,7 +29,6 @@ const DEFAULT_WARN_RATIO = 0.8;
 const DEFAULT_REMIND_DAYS_BEFORE = 7;
 const MAX_REVENUE_MONTHS = 6;
 const MAX_DAILY_SNAPSHOTS = 31;
-const MAX_CAS_RETRIES = 5;
 const FREE_ENV_MILESTONE_DAYS = new Set<number>([7, 3, 1, 0]);
 
 export interface CostMonitorStateDoc {
@@ -81,32 +81,19 @@ export interface EvaluateDailyCostResult {
   triggeredAlerts: OpsAlertItem[];
 }
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 function ceilDiv(numerator: number, denominator: number): number {
   if (numerator <= 0) return 0;
   return Math.floor((numerator + denominator - 1) / denominator);
 }
 
-/** 显式按 UTC+8 格式化北京时间日期 `YYYY-MM-DD`。 */
-export function formatBeijingDateDashed(timestampMs: number): string {
-  const shifted = new Date(timestampMs + BEIJING_OFFSET_MS);
-  const year = String(shifted.getUTCFullYear());
-  const month = String(shifted.getUTCMonth() + 1).padStart(2, '0');
-  const day = String(shifted.getUTCDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
-}
-
 /** 显式按 UTC+8 格式化北京时间月份 `YYYY-MM`。 */
 export function formatBeijingMonth(timestampMs: number): string {
-  return formatBeijingDateDashed(timestampMs).slice(0, 7);
+  return formatBeijingDate(timestampMs).slice(0, 7);
 }
 
 /** 计算给定时间戳对应的昨日北京时间 `YYYY-MM-DD`。 */
 export function previousBeijingDate(timestampMs: number): string {
-  return formatBeijingDateDashed(timestampMs - DAY_MS);
+  return formatBeijingDate(timestampMs - DAY_MS);
 }
 
 /** 计算 `YYYY-MM` 的上一个月 `YYYY-MM`。 */
@@ -367,33 +354,6 @@ function computeWarnThresholdFen(budget: OpsBudgetConfig): number {
   return ceilDiv(budget.currentCapFen * warnRatioBps, 10_000);
 }
 
-async function mutateSwitchDocCas<T>(
-  repo: OpsSwitchRepository | undefined,
-  key: string,
-  now: () => number,
-  transform: (currentRaw: unknown, nowMs: number) => { nextValue: unknown; result: T },
-): Promise<T> {
-  if (!repo) {
-    return transform(undefined, now()).result;
-  }
-  for (let attempt = 0; attempt < MAX_CAS_RETRIES; attempt += 1) {
-    const nowMs = now();
-    const doc = await repo.getSwitch(key);
-    const { nextValue, result } = transform(doc?.value, nowMs);
-    const saved = await repo.compareAndSetSwitch(
-      key,
-      (latestValue) => {
-        if (!doc) return latestValue === undefined;
-        return JSON.stringify(latestValue) === JSON.stringify(doc.value);
-      },
-      nextValue,
-      nowMs,
-    );
-    if (saved) return result;
-  }
-  throw new AppError('INTERNAL', `${key} 并发更新冲突，请重试`);
-}
-
 function resolveRolloverCap(
   budget: OpsBudgetConfig,
   nextMonth: string,
@@ -429,25 +389,31 @@ async function syncRolloverAlerts(
   targetMonth: string,
   triggeredAlerts: OpsAlertItem[],
 ): Promise<void> {
+  const resolveIds: string[] = [];
   if (rollover.oldMonth !== targetMonth) {
-    await resolveAlertById(deps, `cost_near_limit:${rollover.oldMonth}`);
-    await resolveAlertById(deps, `cost_limit_exceeded:${rollover.oldMonth}`);
+    resolveIds.push(`cost_near_limit:${rollover.oldMonth}`);
+    resolveIds.push(`cost_limit_exceeded:${rollover.oldMonth}`);
   }
   if (rollover.resolvedPrevMonth) {
-    await resolveAlertById(deps, `ad_revenue_missing:${rollover.resolvedPrevMonth}`);
+    resolveIds.push(`ad_revenue_missing:${rollover.resolvedPrevMonth}`);
   }
-  if (rollover.missingPrevMonth) {
-    const out = await upsertAlert(deps, {
-      id: `ad_revenue_missing:${rollover.missingPrevMonth}`,
-      kind: 'ad_revenue_missing',
-      severity: 'warn',
-      message: `未找到 ${rollover.missingPrevMonth} 广告收入，本月沿用上限 ${(rollover.budget.currentCapFen / 100).toFixed(2)} 元，请通过 ops.setBudget 手动录入`,
-      metrics: {
-        missingMonth: rollover.missingPrevMonth,
-        currentCapFen: rollover.budget.currentCapFen,
-      },
-    });
-    triggeredAlerts.push(out.alert);
+  const upserts: UpsertAlertInput[] = rollover.missingPrevMonth
+    ? [
+        {
+          id: `ad_revenue_missing:${rollover.missingPrevMonth}`,
+          kind: 'ad_revenue_missing',
+          severity: 'warn',
+          message: `未找到 ${rollover.missingPrevMonth} 广告收入，本月沿用上限 ${(rollover.budget.currentCapFen / 100).toFixed(2)} 元，请通过 ops.setBudget 手动录入`,
+          metrics: {
+            missingMonth: rollover.missingPrevMonth,
+            currentCapFen: rollover.budget.currentCapFen,
+          },
+        },
+      ]
+    : [];
+  const outcome = await mutateAlertsBatch(deps, { resolveIds, upserts });
+  for (const alert of outcome.upsertedAlerts) {
+    triggeredAlerts.push(alert);
   }
 }
 
@@ -455,7 +421,7 @@ function computeBudgetRolloverStep(
   raw: unknown,
   targetMonth: string,
   nowMs: number,
-): { nextValue: OpsBudgetConfig; result: BudgetRolloverCasResult } {
+): SwitchCasStepResult<BudgetRolloverCasResult> {
   const current = parseBudgetConfig(raw, nowMs);
   if (targetMonth <= current.currentMonth) {
     return {
@@ -466,6 +432,7 @@ function computeBudgetRolloverStep(
         missingPrevMonth: null,
         resolvedPrevMonth: null,
       },
+      changed: false,
     };
   }
   const rolled = resolveRolloverCap(current, targetMonth);
@@ -483,6 +450,7 @@ function computeBudgetRolloverStep(
       missingPrevMonth: rolled.missingPrevMonth,
       resolvedPrevMonth: rolled.prevRevenueFound ? previousMonthOf(targetMonth) : null,
     },
+    changed: true,
   };
 }
 
@@ -505,7 +473,7 @@ async function rolloverBudgetAndStateToMonth(
     (raw) => {
       const current = parseMonitorState(raw, targetMonth);
       if (current.month === targetMonth) {
-        return { nextValue: current, result: current };
+        return { nextValue: current, result: current, changed: false };
       }
       const next: CostMonitorStateDoc = {
         ...current,
@@ -515,7 +483,7 @@ async function rolloverBudgetAndStateToMonth(
         daysEvaluated: 0,
         autoPausedMonth: null,
       };
-      return { nextValue: next, result: next };
+      return { nextValue: next, result: next, changed: true };
     },
   );
 
@@ -550,6 +518,20 @@ function upsertSnapshotAndRecomputeMonth(
   };
 }
 
+function markAutoPausedMonth(
+  deps: OpsCostMonitorDeps,
+  month: string,
+): Promise<CostMonitorStateDoc> {
+  return mutateSwitchDocCas(deps.switchRepository, COST_MONITOR_STATE_KEY, deps.now, (raw) => {
+    const current = parseMonitorState(raw, month);
+    if (current.autoPausedMonth === month) {
+      return { nextValue: current, result: current, changed: false };
+    }
+    const next: CostMonitorStateDoc = { ...current, autoPausedMonth: month };
+    return { nextValue: next, result: next, changed: true };
+  });
+}
+
 async function applyCostThresholds(
   deps: OpsCostMonitorDeps,
   budget: OpsBudgetConfig,
@@ -560,56 +542,50 @@ async function applyCostThresholds(
   const warnThresholdFen = computeWarnThresholdFen(budget);
   const nearId = `cost_near_limit:${month}`;
   const exceededId = `cost_limit_exceeded:${month}`;
+  const sharedMetrics = {
+    month,
+    monthToDateFen: state.monthToDateFen,
+    projectedMonthlyFen: state.projectedMonthlyFen,
+    currentCapFen: budget.currentCapFen,
+  };
 
   if (state.monthToDateFen >= budget.currentCapFen) {
     await deps.setOpsSwitch('new_player_paused', true);
-    const updatedState = await mutateSwitchDocCas(
-      deps.switchRepository,
-      COST_MONITOR_STATE_KEY,
-      deps.now,
-      (raw) => {
-        const current = parseMonitorState(raw, month);
-        const next: CostMonitorStateDoc = { ...current, autoPausedMonth: month };
-        return { nextValue: next, result: next };
-      },
-    );
-    await resolveAlertById(deps, nearId);
-    const out = await upsertAlert(deps, {
-      id: exceededId,
-      kind: 'cost_limit_exceeded',
-      severity: 'critical',
-      message: `本月累计估算费用 ${(state.monthToDateFen / 100).toFixed(2)} 元已达上限 ${(budget.currentCapFen / 100).toFixed(2)} 元，已自动开启 new_player_paused`,
-      metrics: {
-        month,
-        monthToDateFen: state.monthToDateFen,
-        projectedMonthlyFen: state.projectedMonthlyFen,
-        currentCapFen: budget.currentCapFen,
-      },
+    const updatedState = await markAutoPausedMonth(deps, month);
+    const outcome = await mutateAlertsBatch(deps, {
+      resolveIds: [nearId],
+      upserts: [
+        {
+          id: exceededId,
+          kind: 'cost_limit_exceeded',
+          severity: 'critical',
+          message: `本月累计估算费用 ${(state.monthToDateFen / 100).toFixed(2)} 元已达上限 ${(budget.currentCapFen / 100).toFixed(2)} 元，已自动开启 new_player_paused`,
+          metrics: sharedMetrics,
+        },
+      ],
     });
-    triggeredAlerts.push(out.alert);
+    for (const alert of outcome.upsertedAlerts) triggeredAlerts.push(alert);
     return updatedState;
   }
 
   if (Math.max(state.monthToDateFen, state.projectedMonthlyFen) >= warnThresholdFen) {
-    await resolveAlertById(deps, exceededId);
-    const out = await upsertAlert(deps, {
-      id: nearId,
-      kind: 'cost_near_limit',
-      severity: 'warn',
-      message: `本月费用接近上限：累计 ${(state.monthToDateFen / 100).toFixed(2)} 元、全月预测 ${(state.projectedMonthlyFen / 100).toFixed(2)} 元（上限 ${(budget.currentCapFen / 100).toFixed(2)} 元）`,
-      metrics: {
-        month,
-        monthToDateFen: state.monthToDateFen,
-        projectedMonthlyFen: state.projectedMonthlyFen,
-        currentCapFen: budget.currentCapFen,
-      },
+    const outcome = await mutateAlertsBatch(deps, {
+      resolveIds: [exceededId],
+      upserts: [
+        {
+          id: nearId,
+          kind: 'cost_near_limit',
+          severity: 'warn',
+          message: `本月费用接近上限：累计 ${(state.monthToDateFen / 100).toFixed(2)} 元、全月预测 ${(state.projectedMonthlyFen / 100).toFixed(2)} 元（上限 ${(budget.currentCapFen / 100).toFixed(2)} 元）`,
+          metrics: sharedMetrics,
+        },
+      ],
     });
-    triggeredAlerts.push(out.alert);
+    for (const alert of outcome.upsertedAlerts) triggeredAlerts.push(alert);
     return state;
   }
 
-  await resolveAlertById(deps, nearId);
-  await resolveAlertById(deps, exceededId);
+  await mutateAlertsBatch(deps, { resolveIds: [nearId, exceededId] });
   return state;
 }
 
@@ -618,24 +594,21 @@ export async function evaluateFreeEnvExpiry(
   deps: OpsAlertsDeps,
   nowMs: number,
   triggeredAlerts: OpsAlertItem[],
+  preloadedFreeEnv?: OpsFreeEnvConfig,
 ): Promise<OpsFreeEnvConfig> {
-  const freeEnv = await readFreeEnvConfig(deps.switchRepository, nowMs);
+  const freeEnv = preloadedFreeEnv ?? (await readFreeEnvConfig(deps.switchRepository, nowMs));
   if (freeEnv.plan !== 'free' || freeEnv.expiresAt === null) {
-    await resolveAlertsByPrefix(deps, 'free_env_expiring:');
+    await mutateAlertsBatch(deps, { resolvePrefixes: [{ prefix: 'free_env_expiring:' }] });
     return freeEnv;
   }
   const daysLeft = Math.ceil((freeEnv.expiresAt - nowMs) / DAY_MS);
   if (daysLeft > freeEnv.remindDaysBefore) {
-    await resolveAlertsByPrefix(deps, 'free_env_expiring:');
+    await mutateAlertsBatch(deps, { resolvePrefixes: [{ prefix: 'free_env_expiring:' }] });
     return freeEnv;
   }
 
-  const today = formatBeijingDateDashed(nowMs);
+  const today = formatBeijingDate(nowMs);
   const alertId = `free_env_expiring:${today}`;
-  const alertsBefore = await getAlertsState(deps.switchRepository, nowMs);
-  const hadPriorFreeEnvAlert = alertsBefore.alerts.some((a) =>
-    a.id.startsWith('free_env_expiring:'),
-  );
   const severity = daysLeft <= 0 ? 'critical' : 'warn';
   const isMilestone = daysLeft <= 0 || FREE_ENV_MILESTONE_DAYS.has(daysLeft);
   const message =
@@ -643,16 +616,21 @@ export async function evaluateFreeEnvExpiry(
       ? `免费云环境已到期（已超期 ${String(Math.abs(daysLeft))} 天），请立即转为付费环境`
       : `免费云环境将于 ${String(daysLeft)} 天后到期，请尽快转为付费环境`;
 
-  await resolveAlertsByPrefix(deps, 'free_env_expiring:', alertId);
-  const out = await upsertAlert(deps, {
-    id: alertId,
-    kind: 'free_env_expiring',
-    severity,
-    message,
-    metrics: { daysRemaining: daysLeft, expiresAt: freeEnv.expiresAt },
-    notifyOnCreate: !hadPriorFreeEnvAlert || isMilestone,
+  const outcome = await mutateAlertsBatch(deps, {
+    resolvePrefixes: [{ prefix: 'free_env_expiring:', excludeId: alertId }],
+    upserts: [
+      {
+        id: alertId,
+        kind: 'free_env_expiring',
+        severity,
+        message,
+        metrics: { daysRemaining: daysLeft, expiresAt: freeEnv.expiresAt },
+        notifyOnCreate: (priorAlerts) =>
+          isMilestone || !priorAlerts.some((a) => a.id.startsWith('free_env_expiring:')),
+      },
+    ],
   });
-  triggeredAlerts.push(out.alert);
+  for (const alert of outcome.upsertedAlerts) triggeredAlerts.push(alert);
   return freeEnv;
 }
 
@@ -690,7 +668,7 @@ async function runSingleDayCostEvaluation(
     (raw) => {
       const current = parseMonitorState(raw, budget.currentMonth);
       const updated = upsertSnapshotAndRecomputeMonth(current, snapshot);
-      return { nextValue: updated, result: updated };
+      return { nextValue: updated, result: updated, changed: true };
     },
   );
   state = await applyCostThresholds(deps, budget, state, triggeredAlerts);
@@ -802,24 +780,26 @@ export async function executeSetBudgetConfig(
         revenueByMonth: nextRevenue,
         updatedAt: nowMs,
       };
-      return { nextValue: next, result: next };
+      return { nextValue: next, result: next, changed: true };
     },
   );
 
+  const resolveIds: string[] = [];
   if (input.month !== undefined) {
-    await resolveAlertById(deps, `ad_revenue_missing:${input.month}`);
+    resolveIds.push(`ad_revenue_missing:${input.month}`);
   }
   const state = await readCostMonitorState(deps.switchRepository, budget.currentMonth);
   if (state.month === budget.currentMonth) {
     if (state.monthToDateFen < budget.currentCapFen) {
-      await resolveAlertById(deps, `cost_limit_exceeded:${budget.currentMonth}`);
+      resolveIds.push(`cost_limit_exceeded:${budget.currentMonth}`);
     }
     if (
       Math.max(state.monthToDateFen, state.projectedMonthlyFen) < computeWarnThresholdFen(budget)
     ) {
-      await resolveAlertById(deps, `cost_near_limit:${budget.currentMonth}`);
+      resolveIds.push(`cost_near_limit:${budget.currentMonth}`);
     }
   }
+  await mutateAlertsBatch(deps, { resolveIds });
   return { budget, updatedAt: budget.updatedAt };
 }
 
@@ -845,7 +825,7 @@ export async function executeSetFreeEnvConfig(
     updatedAt: nowMs,
   };
   await deps.switchRepository.setSwitch(FREE_ENV_CONFIG_KEY, stored, nowMs);
-  const triggered: OpsAlertItem[] = [];
-  const freeEnv = await evaluateFreeEnvExpiry(deps, nowMs, triggered);
+  const preloadedFreeEnv = parseFreeEnvConfig(stored, nowMs);
+  const freeEnv = await evaluateFreeEnvExpiry(deps, nowMs, [], preloadedFreeEnv);
   return { freeEnv, updatedAt: nowMs };
 }

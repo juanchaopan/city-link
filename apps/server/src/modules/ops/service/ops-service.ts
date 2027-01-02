@@ -206,7 +206,6 @@ export interface TickHandlers {
   runCityEnd?: (cityId: string, endReason: string, budgetDeadlineMs?: number) => Promise<boolean>;
   runAccountDelete?: (input: AccountDeleteJobInput) => Promise<AccountDeleteJobOutcome>;
   loadHourlyNotificationWork?: (nowMs: number) => Promise<HourlyNotificationWork>;
-  loadOverdueRegionsForAlert?: OverdueRegionsAlertLoader;
 }
 
 export interface TickOptions {
@@ -814,17 +813,13 @@ interface RunTickInternalDeps {
 
 async function runSettlementDelayCheckStage(params: {
   adminDeps: OpsAdminDeps;
-  handlers: TickHandlers;
   now: () => number;
   budgetDeadlineMs: number;
 }): Promise<void> {
   const currentMs = params.now();
   if (currentMs >= params.budgetDeadlineMs) return;
   try {
-    await runSettlementDelayCheck(params.adminDeps, {
-      nowMs: currentMs,
-      loader: params.handlers.loadOverdueRegionsForAlert,
-    });
+    await runSettlementDelayCheck(params.adminDeps, { nowMs: currentMs });
   } catch (error) {
     logTickStageError('settlement_delay_check', error);
   }
@@ -925,7 +920,6 @@ async function runTickWithDeps(
   });
   await runSettlementDelayCheckStage({
     adminDeps: deps.adminDeps,
-    handlers,
     now: deps.now,
     budgetDeadlineMs,
   });

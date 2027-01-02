@@ -1,4 +1,5 @@
 import { createDecipheriv, createHash, timingSafeEqual } from 'node:crypto';
+import { isPlainRecord } from '../modules/shared';
 import type { TradeService } from '../modules/trade';
 
 const TEXT_HEADERS: Record<string, string> = { 'content-type': 'text/plain; charset=utf-8' };
@@ -75,10 +76,6 @@ interface ExtractedCallbackFields {
   adGrantId: string;
   playerId: string;
   transactionId: string;
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 function pickNonEmptyString(...candidates: unknown[]): string | null {

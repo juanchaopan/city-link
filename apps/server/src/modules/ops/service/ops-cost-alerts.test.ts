@@ -8,10 +8,12 @@ import {
   createMemoryOpsSwitchRepository,
 } from '../../../adapters/memory/ops-repository';
 import { createMemoryDatabase } from '../../../adapters/memory/store';
+import { collectDailyHumanCostMetrics } from '../../../app-ops-collectors';
 import { createMemoryServer } from '../../../memory';
 import { DAY_MS } from '../../shared';
 import { createCityForPlayer, mustPresent } from '../../../testing/account-city-test-helpers';
-import { computeDailyCostSnapshot } from './ops-cost-monitor';
+import { OPS_ALERTS_STATE_KEY } from './ops-alerts';
+import { computeDailyCostSnapshot, FREE_ENV_CONFIG_KEY } from './ops-cost-monitor';
 import { createOpsService, type TickHandlers } from './ops-service';
 
 function makeSilentHandlers(overrides: Partial<TickHandlers> = {}): TickHandlers {
@@ -492,5 +494,66 @@ describe('运营成本估算、预算保护、免费环境与告警监控', () =
       });
       warnSpy.mockRestore();
     }
+  });
+
+  it('告警状态按操作合并为单次 CAS 写入且 setFreeEnv 不回读刚写入的配置；成本采集仅批量查一次城市', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const db = createMemoryDatabase();
+    const switchRepo = createMemoryOpsSwitchRepository(db);
+    const casSpy = vi.spyOn(switchRepo, 'compareAndSetSwitch');
+    const getSpy = vi.spyOn(switchRepo, 'getSwitch');
+    const nowMs = Date.UTC(2027, 0, 10, 4, 0, 0);
+    const ops = createOpsService({
+      now: () => nowMs,
+      switchRepository: switchRepo,
+      loadOverdueRegionsForAlert: () =>
+        Promise.resolve([{ regionId: 'c_1_1', nextSettleAt: nowMs - 4_000_000 }]),
+    });
+
+    // 1. setFreeEnvConfig：零回读 free_env_config 且仅 1 次 ops_alerts_state CAS
+    casSpy.mockClear();
+    getSpy.mockClear();
+    await ops.setFreeEnvConfig({
+      plan: 'free',
+      expiresAt: nowMs + 3 * DAY_MS,
+      remindDaysBefore: 7,
+    });
+    expect(getSpy.mock.calls.filter(([k]) => k === FREE_ENV_CONFIG_KEY)).toHaveLength(0);
+    expect(casSpy.mock.calls.filter(([k]) => k === OPS_ALERTS_STATE_KEY)).toHaveLength(1);
+
+    // 2. 结算延迟检查：记录元数据 + 清旧前缀 + 写新告警合并为 1 次 CAS
+    casSpy.mockClear();
+    await ops.runTick({ budgetMs: 2_000 }, makeSilentHandlers());
+    expect(casSpy.mock.calls.filter(([k]) => k === OPS_ALERTS_STATE_KEY)).toHaveLength(1);
+
+    // 3. collectDailyHumanCostMetrics：同时存在活跃真人城与未知审计城市时，仅调用 1 次 findCitiesByIds
+    const server = createMemoryServer({ now: () => nowMs });
+    const human = await createCityForPlayer(server, 'human-batch-1', '批量城');
+    const bot = await createCityForPlayer(server, 'bot-batch-1', '机器批量城');
+    mustPresent(server.database.players.get(human.playerId), 'human').last_online_at = nowMs;
+    const botPlayer = mustPresent(server.database.players.get(bot.playerId), 'bot');
+    botPlayer.kind = 'bot';
+    botPlayer.last_online_at = nowMs;
+    server.database.syncAudits.set(`${bot.cityId}_1`, {
+      id: `${bot.cityId}_1`,
+      city_id: bot.cityId,
+      game_date: 1,
+      checks: 42,
+      clips: 0,
+      clipped_money: 0,
+      clipped_tax: 0,
+      clipped_xp: 0,
+      last_reasons: [],
+      updated_at: nowMs,
+    });
+    const findCitiesSpy = vi.spyOn(server.app.city, 'findCitiesByIds');
+    const metrics = await collectDailyHumanCostMetrics(
+      { identity: server.app.identity, city: server.app.city },
+      { dayStartMs: nowMs - 1_000, dayEndMs: nowMs + 1_000 },
+    );
+    expect(findCitiesSpy).toHaveBeenCalledTimes(1);
+    expect(metrics).toMatchObject({ humanDau: 1, humanActiveCities: 1, activeRegions: 1 });
+
+    warnSpy.mockRestore();
   });
 });

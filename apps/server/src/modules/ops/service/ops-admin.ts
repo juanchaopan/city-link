@@ -7,21 +7,18 @@ import type {
   OpsSettlementHealth,
   OpsSwitchesSnapshot,
 } from '@city-link/protocol';
-import { AppError } from '../../shared';
+import { AppError, formatBeijingDate } from '../../shared';
 import type { JobQueueRepository } from '../repository/ops-repository';
 import {
   getAlertsState,
+  mutateAlertsBatch,
   readAlertConfig,
-  recordSettlementCheckResult,
   resolveAlertById,
-  resolveAlertsByPrefix,
-  upsertAlert,
   type OpsAlertsDeps,
 } from './ops-alerts';
 import {
   buildCostSummary,
   evaluateDailyCostAndFreeEnv,
-  formatBeijingDateDashed,
   readBudgetConfig,
   readCostMonitorState,
   readFreeEnvConfig,
@@ -82,10 +79,12 @@ async function resolveSettlementCheckContext(
   ]);
   if (!settlementEnabled) return null;
 
-  const alertsState = await getAlertsState(deps.switchRepository, nowMs);
-  if (!bypassThrottle && isWithinSettlementCheckWindow(alertsState.lastSettlementCheckAt, nowMs)) {
-    deps.lastSettlementCheckInstanceRef.value = alertsState.lastSettlementCheckAt;
-    return null;
+  if (!bypassThrottle) {
+    const alertsState = await getAlertsState(deps.switchRepository, nowMs);
+    if (isWithinSettlementCheckWindow(alertsState.lastSettlementCheckAt, nowMs)) {
+      deps.lastSettlementCheckInstanceRef.value = alertsState.lastSettlementCheckAt;
+      return null;
+    }
   }
   const alertConfig = await readAlertConfig(deps.switchRepository);
   return { settlementCycleSec, delayCycles: alertConfig.settlementDelayCycles };
@@ -96,12 +95,11 @@ export async function runSettlementDelayCheck(
   deps: OpsAdminDeps,
   options: {
     nowMs: number;
-    loader?: OverdueRegionsAlertLoader;
     bypassThrottle?: boolean;
     triggeredAlerts?: OpsAlertItem[];
   },
 ): Promise<void> {
-  const loader = options.loader ?? deps.loadOverdueRegionsForAlert;
+  const loader = deps.loadOverdueRegionsForAlert;
   if (!loader) return;
   const checkCtx = await resolveSettlementCheckContext(
     deps,
@@ -117,31 +115,39 @@ export async function runSettlementDelayCheck(
     (max, item) => Math.max(max, Math.max(0, Math.floor((nowMs - item.nextSettleAt) / 1_000))),
     0,
   );
-  await recordSettlementCheckResult(deps, {
-    nowMs,
-    delayedRegionCount: overdue.length,
-    maxDelaySec,
-  });
-  deps.lastSettlementCheckInstanceRef.value = nowMs;
+  const settlementCheck = { nowMs, delayedRegionCount: overdue.length, maxDelaySec };
 
   if (overdue.length === 0) {
-    await resolveAlertsByPrefix(deps, 'settlement_delay:');
+    await mutateAlertsBatch(deps, {
+      settlementCheck,
+      resolvePrefixes: [{ prefix: 'settlement_delay:' }],
+    });
+    deps.lastSettlementCheckInstanceRef.value = nowMs;
     return;
   }
-  const alertId = `settlement_delay:${formatBeijingDateDashed(nowMs)}`;
-  await resolveAlertsByPrefix(deps, 'settlement_delay:', alertId);
-  const out = await upsertAlert(deps, {
-    id: alertId,
-    kind: 'settlement_delay',
-    severity: 'warn',
-    message: `有 ${String(overdue.length)} 个活跃地区结算延迟超过 ${String(checkCtx.delayCycles)} 个周期（最大延迟 ${String(maxDelaySec)} 秒）`,
-    metrics: {
-      delayedRegionCount: overdue.length,
-      maxDelaySec,
-      delayThresholdCycles: checkCtx.delayCycles,
-    },
+
+  const alertId = `settlement_delay:${formatBeijingDate(nowMs)}`;
+  const outcome = await mutateAlertsBatch(deps, {
+    settlementCheck,
+    resolvePrefixes: [{ prefix: 'settlement_delay:', excludeId: alertId }],
+    upserts: [
+      {
+        id: alertId,
+        kind: 'settlement_delay',
+        severity: 'warn',
+        message: `有 ${String(overdue.length)} 个活跃地区结算延迟超过 ${String(checkCtx.delayCycles)} 个周期（最大延迟 ${String(maxDelaySec)} 秒）`,
+        metrics: {
+          delayedRegionCount: overdue.length,
+          maxDelaySec,
+          delayThresholdCycles: checkCtx.delayCycles,
+        },
+      },
+    ],
   });
-  options.triggeredAlerts?.push(out.alert);
+  deps.lastSettlementCheckInstanceRef.value = nowMs;
+  for (const alert of outcome.upsertedAlerts) {
+    options.triggeredAlerts?.push(alert);
+  }
 }
 
 /** 汇总 `ops.getStatus` 全量运营概览：开关、预算、费用、免费环境、活动告警、结算健康与任务队列。 */

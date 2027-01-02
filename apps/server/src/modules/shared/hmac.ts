@@ -16,6 +16,7 @@ const SHA256_INIT = [
 ] as const;
 
 const HMAC_BLOCK_BYTES = 64;
+const UTF8_ENCODER = new TextEncoder();
 
 function rotr32(value: number, bits: number): number {
   return (value >>> bits) | (value << (32 - bits));
@@ -23,51 +24,11 @@ function rotr32(value: number, bits: number): number {
 
 /** 计算字符串按 UTF-8 编码后的字节长度（无 Node 依赖，兼容浏览器与云函数）。 */
 export function utf8ByteLength(str: string): number {
-  let bytes = 0;
-  for (let i = 0; i < str.length; i += 1) {
-    const code = str.charCodeAt(i);
-    if (code <= 0x7f) {
-      bytes += 1;
-    } else if (code <= 0x7ff) {
-      bytes += 2;
-    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
-      bytes += 4;
-      i += 1;
-    } else {
-      bytes += 3;
-    }
-  }
-  return bytes;
+  return UTF8_ENCODER.encode(str).byteLength;
 }
 
-/** 将 JS 字符串编码为 UTF-8 字节数组（纯 TS 实现，兼容浏览器与 Node）。 */
-export function utf8ToBytes(str: string): Uint8Array {
-  const out: number[] = [];
-  for (let i = 0; i < str.length; i += 1) {
-    let code = str.charCodeAt(i);
-    if (code <= 0x7f) {
-      out.push(code);
-    } else if (code <= 0x7ff) {
-      out.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
-    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < str.length) {
-      const next = str.charCodeAt(i + 1);
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        code = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
-        out.push(
-          0xf0 | (code >> 18),
-          0x80 | ((code >> 12) & 0x3f),
-          0x80 | ((code >> 6) & 0x3f),
-          0x80 | (code & 0x3f),
-        );
-        i += 1;
-      } else {
-        out.push(0xef, 0xbf, 0xbd);
-      }
-    } else {
-      out.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
-    }
-  }
-  return new Uint8Array(out);
+function utf8ToBytes(str: string): Uint8Array {
+  return UTF8_ENCODER.encode(str);
 }
 
 function padSha256Input(data: Uint8Array): Uint8Array {
@@ -139,8 +100,7 @@ function compressSha256Block(h: Uint32Array, w: Uint32Array): void {
   h[7] = (readU32(h, 7) + hh) >>> 0;
 }
 
-/** 计算输入字节的 SHA-256 摘要（32 字节，纯 TS 无平台依赖）。 */
-export function sha256Bytes(data: Uint8Array): Uint8Array {
+function sha256Bytes(data: Uint8Array): Uint8Array {
   const padded = padSha256Input(data);
   const view = new DataView(padded.buffer);
   const h = new Uint32Array(SHA256_INIT);

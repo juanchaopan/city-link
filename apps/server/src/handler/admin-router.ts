@@ -8,11 +8,11 @@ import {
   type OpsAdminRequest,
 } from '@city-link/protocol';
 import type { OpsService } from '../modules/ops';
-import { isAppError, utf8ByteLength } from '../modules/shared';
+import { isAppError, isPlainRecord, utf8ByteLength } from '../modules/shared';
 import type { AdminAuthVerifier } from './admin-auth';
+import { toSafeLogAction } from './log-utils';
 
 const ADMIN_HTTP_PATH_PATTERN = /\/ops\/?$/;
-const SAFE_LOG_ACTION_PATTERN = /^[a-zA-Z0-9._-]{1,48}$/;
 const JSON_HEADERS: Record<string, string> = { 'content-type': 'application/json' };
 const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
@@ -37,10 +37,6 @@ export interface AdminRouterDeps {
   ops: OpsService;
   verifier: AdminAuthVerifier;
   now: () => number;
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 /** 识别无 openid 的云函数直调管理事件（携带非空 adminAuth 字段）。 */
@@ -74,7 +70,7 @@ function jsonHttpResponse(statusCode: number, bodyObj: GameResponse): AdminHttpR
 
 function extractSafeAction(event: unknown): string {
   if (!isPlainRecord(event) || typeof event.action !== 'string') return 'unknown';
-  return SAFE_LOG_ACTION_PATTERN.test(event.action) ? event.action : 'unknown';
+  return toSafeLogAction(event.action);
 }
 
 function base64CharValue(ch: string, allowPad: boolean): number {
@@ -107,44 +103,8 @@ function decodeBase64ToBytes(encoded: string): Uint8Array | null {
   return new Uint8Array(out);
 }
 
-function readByte(bytes: Uint8Array, index: number): number {
-  return bytes[index] ?? 0;
-}
-
-function decodeUtf8Step(bytes: Uint8Array, i: number): { text: string; advance: number } {
-  const b0 = readByte(bytes, i);
-  if (b0 < 0x80) return { text: String.fromCharCode(b0), advance: 1 };
-  if ((b0 & 0xe0) === 0xc0) {
-    const code = ((b0 & 0x1f) << 6) | (readByte(bytes, i + 1) & 0x3f);
-    return { text: String.fromCharCode(code), advance: 2 };
-  }
-  if ((b0 & 0xf0) === 0xe0) {
-    const code =
-      ((b0 & 0x0f) << 12) |
-      ((readByte(bytes, i + 1) & 0x3f) << 6) |
-      (readByte(bytes, i + 2) & 0x3f);
-    return { text: String.fromCharCode(code), advance: 3 };
-  }
-  const cp =
-    (((b0 & 0x07) << 18) |
-      ((readByte(bytes, i + 1) & 0x3f) << 12) |
-      ((readByte(bytes, i + 2) & 0x3f) << 6) |
-      (readByte(bytes, i + 3) & 0x3f)) -
-    0x10000;
-  return { text: String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff)), advance: 4 };
-}
-
 function decodeUtf8Bytes(bytes: Uint8Array): string {
-  if (typeof TextDecoder === 'function') {
-    return new TextDecoder('utf-8').decode(bytes);
-  }
-  let result = '';
-  for (let i = 0; i < bytes.length;) {
-    const step = decodeUtf8Step(bytes, i);
-    result += step.text;
-    i += step.advance;
-  }
-  return result;
+  return new TextDecoder('utf-8').decode(bytes);
 }
 
 type ParseHttpBodyResult =
