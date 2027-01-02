@@ -70,6 +70,7 @@ flowchart LR
 | 协议库           | `libs/protocol` | TypeScript、zod                                  | 接口定义、错误码和协议版本                                       | 无                               | 类型和校验器                                | 无                                   |
 | 规则库           | `libs/sim`      | TypeScript、fflate                               | 手机模拟、服务端校验、存档/已核数据编解码和地区结算共用的规则    | 无                               | 函数、编解码器和配置表                      | `libs/protocol`                      |
 | 地形库           | `libs/terrain`  | TypeScript、fflate                               | 河网骨架、地形生成（服务端）与独立轻量二进制编解码（`@city-link/terrain/codec`，两端共用） | 无 | 函数与编解码器 | 无 |
+| 运维工具         | `tools/ops`     | Node.js ESM（复用根目录 `miniprogram-ci`）       | 维护者 CLI：经 HMAC 管理通道查费用估算、告警、开关与预算（不含留存脚本，见 REQ-028） | 无 | 无 | `game` 云函数（直调 / HTTP / 内存） |
 | 机器人（计划中） | `tools/bots`    | TypeScript、云开发 Node SDK                      | 内测用：下载存档、无界面模拟、按规则造城、同步、上传             | 无                               | 无                                          | `game` 云函数、`libs/sim`            |
 
 服务端模块：
@@ -81,7 +82,7 @@ flowchart LR
 | `terrain`  | REQ-033、REQ-034                                                                                               | `river_network`、地形文件                                                                                                             |
 | `city`     | REQ-003 到 REQ-010、REQ-013、REQ-019、REQ-020、REQ-021、REQ-022、REQ-035、REQ-040、REQ-041、REQ-045 到 REQ-047 | `city`、`city_inbox`、`city_summary`、`city_snapshot`、`border_pair`、`sync_audit`、完整存档、已核数据、参观快照                      |
 | `trade`    | REQ-014、REQ-015、REQ-016、REQ-019（离线收益）、REQ-027、REQ-036、REQ-038、REQ-042                             | `region_result`、`national_demand`、`foreign_market`、`credit`、`credit_counter`、`ad_grant`、`free_grant`、`offline_claim`、`reward` |
-| `ops`      | REQ-026、REQ-027（开关）、REQ-043、REQ-044                                                                     | `mail`、`wx_notify_quota`、`job_queue`、`ops_switch`                                                                                  |
+| `ops`      | REQ-026、REQ-027（开关、成本保护）、REQ-028、REQ-043、REQ-044                                                  | `mail`、`wx_notify_quota`、`job_queue`、`ops_switch`（含预算、成本估算与告警状态，ADR-0029）                                          |
 
 模块只通过公开接口互相调用，不直接读写其他模块的集合。表的字段和 `_id` 规则见 `.docs/design/data-model.md` 和它的附录。留存和来源看微信小游戏后台自带的数据分析，“第一笔税用了多久”用微信自定义事件上报，服务端不另存（REQ-028）。
 
@@ -202,7 +203,7 @@ flowchart TB
 | 入账                         | trade                | `credit`、`credit_counter`、`offline_claim`、`reward` | `_id` 是“来源:来源编号”，天然防重；seq 不留空洞；离线维护费在盖章时直接从城市资金扣，协议 v13 用 `offline.collect` 记下玩家收下了哪张离线记录（见 ADR-0025）                                                                  | 已计入超过 7 天的 credit 删掉                                                                     |
 | 激励广告和直接领取           | trade                | `ad_grant`、`free_grant`                              | `transaction_id` 唯一；`free_grant` 的 `_id` 带日期和次数；协议 v12 新增 `ad.begin` / `ad.complete` / `ad.freeClaim` / `ad.status` 与 HTTP `adCallback`，支持退路（默认）与 SSV 双模式，且两者的加速记录共同计入工期核验（见 ADR-0024） | 注销时去掉 player_id                                                                              |
 | 站内信和订阅额度             | ops                  | `mail`、`wx_notify_quota`                             | 写信时给收信玩家的 city_inbox.mail_version 加一                                                                  | 已读、已解决的信 30 天后删，待处理和未领取的不删                                                  |
-| 分段任务和运营开关           | ops                  | `job_queue`、`ops_switch`                             | 以 lease_until 和 owner 取租约；开关在实例里缓存 60 秒                                                           | 长期                                                                                              |
+| 分段任务、运营开关与成本告警 | ops                  | `job_queue`、`ops_switch`                             | 以 lease_until 和 owner 取租约；开关在实例里缓存 60 秒；成本预算、免费环境到期配置、每日成本估算与活动告警按固定键复用 `ops_switch`（ADR-0029） | 长期                                                                                              |
 | 素材包                       | 客户端发布流程       | 云存储                                                | 版本化，不可变                                                                                                   | 仓库可重建                                                                                        |
 
 存放原则（ADR-0006）：服务端要读的字段放云数据库；地形、完整存档、已核数据和参观快照放云存储文件；只有手机用的状态（引导进度、看过的“新”标签、最近日账、月度统计）只放在完整存档里。资金由手机写，只有离线维护费在结离线段时（ADR-0025）和 30 天内付费改名费在 `city.rename` 事务里（ADR-0026）由服务端直接扣：服务端往 `credit` 里写入账记录，手机按 seq 顺序计入；核不上时服务端返回调整量，手机当作一笔更正静默计入。
@@ -302,7 +303,9 @@ flowchart TB
 | `OPEN_REGION_BATCH_SIZE`                              | 开地区分段任务每次生成的地形块数（默认 `1`，兼容免费版 3 秒超时；升级 60 秒套餐后可调至 `4`）         | 微信云函数 `game` 环境变量          | 默认值内置，按套餐在控制台调整（#27 接入） |
 | `WX_SUBSCRIBE_TMPL_BORDER` / `WX_SUBSCRIBE_TMPL_BANKRUPT` | 微信服务通知双模板 ID（线头期限提醒、破产保护提醒；未配置时安全跳过真实云调用，详见 ADR-0022） | 微信云函数 `game` 环境变量          | 维护者在微信公众平台申请模板后填入（#35 接入，#45 启用） |
 | `AD_CALLBACK_TOKEN` / `AD_CALLBACK_AES_KEY`           | 微信激励广告服务端回调（`adCallback`）SHA-256 验签与 AES-256-CBC 解密密钥（可选；未配置时拒绝 SSV 回调，第一版默认走退路模式不依赖，详见 ADR-0024） | 微信云函数 `game` 环境变量          | 未来具备备案域名并开通流量主 SSV 后在微信公众平台后台生成并填入（#37 接入） |
-| `ADMIN_HMAC_SECRET`（计划中）                         | 维护者与机器人无 openid 调用的 HMAC 签名密钥         | 微信云函数环境变量 + GitHub Secrets | 随机生成（#43 / #44 接入）               |
+| `ADMIN_HMAC_SECRET`                                   | 维护者与机器人无 openid 管理通道的 HMAC-SHA256 签名密钥（未配置时拒绝全部管理调用，见 ADR-0029） | 微信云函数 `game` 环境变量 + 维护者本机 / GitHub Secrets | 随机生成（#43 接入，#44 复用）           |
+| `OPS_ALERT_WEBHOOK_URL`                               | 维护者运营告警可选 Webhook 地址（费用接近/超限、免费环境到期、结算延迟、任务失败；未配置时安全跳过，单次调用 ≤500 ms 超时，见 ADR-0029） | 微信云函数 `game` 环境变量          | 维护者按需提供（#43 接入，可选）         |
+| `OPS_ENDPOINT_URL`                                    | `tools/ops` 通过 HTTP 访问服务调用管理通道时的可选地址（缺省走 `MINIPROGRAM_PRIVATE_KEY_PATH` 直调云函数，见 ADR-0029） | 维护者本机 / CI 环境变量            | 维护者按需提供（#43 接入，可选）         |
 
 ## 关键场景
 
@@ -458,11 +461,11 @@ sequenceDiagram
 | 配置和密钥       | 云函数环境变量和仓库 secrets：`OPENID_HASH_SALT`（openid 加盐哈希盐值）、广告回调的 Token 和 EncodingAESKey、HMAC 密钥、miniprogram-ci 私钥（只在 GitHub `production` environment secrets）；规则数值放在 `libs/sim` 的配置表（Q-006），两端读同一份，存档只存配置版本号                                                                                                                                                                                                    |
 | 时间             | 所有时刻以服务端为准：进入和同步的响应带服务端时间，手机算偏移，在线时用单调时钟往前走，切后台回来按服务端时间偏移重校（#25 实测切后台几秒后 JS 挂起）；“天”按北京时间，云函数容器为 UTC+0，代码显式按 UTC+8 换算并配幂等键（如 `daily_maint_<YYYYMMDD>`）；服务端的结算和汇总按国家日历，城里的事按城市日历 |
 | 共用规则         | 只用整数和定点数，lint 禁用浮点函数、随机数和本地时间；跨引擎金标准测试见“代码结构与分层”                                                                                                                                                                                                                                                                                                                                                                                       |
-| 日志、指标、追踪 | 每个请求生成 requestId 写结构化日志，日志里 openid 只写哈希；sync_audit 每游戏日记核了几次、截断了几次；ops 记地区结算延迟和 job_queue 重试，超过阈值时告警                                                                                                                                                                                                                                                                                                                     |
+| 日志、指标、追踪 | 每个请求生成 requestId 写结构化日志，日志里 openid 只写 `openidHash`（严禁打印原始 openid 或密钥）；sync_audit 每游戏日记核了几次、截断了几次；ops 每日估算费用并监控地区结算延迟与 job_queue 失败重试，超过阈值时落持久化告警与日志并按需推 Webhook（ADR-0029） |
 | 错误处理         | 错误码定义在 `libs/protocol`：会话过期、城市已结束、同步冲突、配置版本太旧、协议不兼容、截断、修线头被拒；可重试和不可重试分开；未知错误只返回 requestId                                                                                                                                                                                                                                                                                                                        |
 | 限流和幂等       | 云函数实例内存滑窗限流（按 openid 哈希桶限制每玩家每分钟请求次数，默认 60 次/分钟，支持 `ops_switch` 动态调参并设桶数上限防内存膨胀，零额外数据库读写费用；详见 ADR-0013）；同步带 batch_id，同一批次重发时按 last_batch_result 返回上次的结果，当场确认的操作按记下的清单原样回复；盖章以后的写入没做完时，下一次进入游戏或同步先照 last_batch_result 补建离线记录、启动城市结束任务、重做当场确认的操作，其余接口和城市摘要由下一次同步重判、重写；盖章以后的事务看到 sync_seq 已被更新的同步盖过、或城市已不在用，就停手；入账按“来源:来源编号”防重；广告回调按 transaction_id 防重；直接领取按“玩家_用途_日期_第几次”防重 |
 | API 版本         | 请求带协议版本，服务端兼容当前和上一版；过旧版本提示更新小游戏，协议不兼容时整屏只有“重启”                                                                                                                                                                                                                                                                                                                                                                                      |
-| 功能开关         | `ops_switch`：广告直接领取和每种用途每天的次数、新手引导、各视频触点、暂停新玩家进入、同步间隔（默认 2 分钟）、结算周期（默认 1 个游戏日）、结算总开关、暂停全部接口期限、最低客户端版本；函数实例里缓存 60 秒，改了一分钟内生效                                                                                                                                                                                                                                                |
+| 功能开关         | `ops_switch`：暂停新玩家进入（仅限首城新玩家，已有玩家不受影响）、邀请开关、广告总开关与直接领取/每种用途每天次数/各视频触点禁用、新手引导、同步间隔（默认 2 分钟）、结算周期（默认 1 个游戏日）、结算总开关、暂停全部接口期限、最低客户端版本与维护模式；函数实例里缓存 60 秒，改了一分钟内生效（ADR-0029） |
 
 ## 定时任务
 
@@ -508,4 +511,4 @@ sequenceDiagram
 - 10 级以后的内容（摩天楼、高铁）：等级表和配置表按版本扩展。
 - Cocos Creator：ADR-0003 真机验证失败时，`libs/*`、`net` 和服务端可以保留，只换掉 `render`、`ui` 和 `platform`。
 
-Last changed: #41 (2027-01-01)
+Last changed: #43 (2027-01-01)
